@@ -7,6 +7,19 @@ GPUs-in-use and queue-depth staircases the timeline figure draws (on one shared 
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections.abc import Sequence
+
+# Tunables for the queue-contention measurements in :func:`contention_metrics` (queue_len, queue_gpus,
+# queue_gputime and the three *_growth_rate fields). They are read at call time, so they can be changed
+# at runtime (e.g. ``metrics.QUEUE_COUNT_SELF = False``).
+
+# When True, jobs submitted at the exact same timestamp as job i are included in its metrics.
+QUEUE_COUNT_SIMULTANEOUS_SUBMISSIONS = True
+
+# When True, job i itself is counted in its own metrics.
+QUEUE_COUNT_SELF = True
+
 
 def cumulative_steps(events: list[tuple[float, float]], t_end: float) -> tuple[list[float], list[float]]:
     """Turn ``(time, change)`` events into a step line ``(times, values)``.
@@ -103,3 +116,247 @@ def node_activity(intervals: list[tuple[float, float, int]], t0: float, t_end: f
         prev_t = time
     idle = (t_end - t0) - busy_wall
     return peak, idle if idle > 0.0 else 0.0
+
+
+def _build_cumulative(times: list[float], weights: list[float]) -> tuple[list[float], list[float]]:
+    """Build a sorted time axis and a lst_cumulative sum array over arbitrary per-event weights.
+
+    Sorts ``(time, weight)`` pairs by time and returns:
+    - ``sorted_times``: the sorted event timestamps.
+    - ``lst_cumulative``: cumulative weight sums with ``lst_cumulative[0] = 0``, so
+      ``lst_cumulative[k]`` = sum of weights for the first ``k`` events.
+
+    Range query: ``lst_cumulative[b] - lst_cumulative[a]`` = total weight for events
+    whose time falls in the slice ``(sorted_times[a-1], sorted_times[b-1]]``.
+
+    The weights can be anything -- GPU counts, GPU-time (gpus * duration_s), etc.
+    No multiplication is performed here; pass pre-computed weights.
+    """
+    pairs = sorted(zip(times, weights))
+    sorted_times = [t for t, _ in pairs]
+    lst_cumulative = [0]
+    for _, w in pairs:
+        lst_cumulative.append(lst_cumulative[-1] + w)
+    return sorted_times, lst_cumulative
+
+# --------------------------------------
+# >> Wait Decomposition
+# --------------------------------------
+# queue_len         (at job head_of_queue_s)
+# queue_gpus        (at job head_of_queue_s)
+# queue_gpu_growth_rate (at job submit_s)
+# gpu_deficit       (at job head_of_queue_s, captured in engine.py)
+# gpu_fit_ratio     (at job head_of_queue_s)
+# --------------------------------------
+def contention_metrics(
+    jobs: list[tuple[float, float, float, int, float, tuple[tuple[int, int], ...], int]],
+    capacity: int,
+    window_m: float,
+    node_gpus: int | Sequence[int],
+) -> list[tuple[int, float, float, float, float, float, float, float, float]]:
+    """Queue- and resource-contention measurements for every job, in O(n log n).
+
+    ``jobs`` are ``(submit_s, start_s, end_s, gpus, head_of_queue_s, nodes_assignment, req_nodes)`` tuples;
+    the result is aligned with the input and holds
+    ``(queue_len, queue_gpus, queue_gpu_growth_rate, gpu_deficit, gpu_fit_ratio, gpu_fit_ratio_spread,
+    queue_gputime, queue_gputime_growth_rate, queue_len_growth_rate)`` per job.
+
+    Queue depth is measured at the job's ``submit_s`` (``t``). By default the job itself is counted (it
+    is pending at its own submit time unless it starts at that same instant), and so are other jobs
+    submitted at exactly ``t``; the module flags ``QUEUE_COUNT_SELF`` and
+    ``QUEUE_COUNT_SIMULTANEOUS_SUBMISSIONS`` switch each of those out of every queue measurement below
+    (both pending counts and growth rates, removing a job's submission *and* its start from the window).
+    Dependencies are ignored: a job waiting on a dependency is pending from its ``submit_s``.
+
+    - ``queue_len``: jobs pending at ``t`` (``submit_k <= t < start_k``).
+    - ``queue_gpus``: GPUs requested by those pending jobs.
+    - ``queue_gputime``: GPU-time (gpus * duration_s) of those pending jobs.
+
+    Queue growth is also measured at ``t``, over the look-back window ``(t - window_s, t]`` where
+    ``window_s = window_m * 60``. Each rate is a net inflow divided by ``window_s``, so it is per second:
+
+    - ``queue_gpu_growth_rate``: (GPUs submitted - GPUs started) / ``window_s``, in GPUs/s. Positive
+      means the queue is growing.
+    - ``queue_gputime_growth_rate``: (GPU-time submitted - GPU-time started) / ``window_s``.
+    - ``queue_len_growth_rate``: (jobs submitted - jobs started) / ``window_s``, in jobs/s.
+
+    Resource contention is measured when the job reaches the head of the queue (``h = head_of_queue_s``):
+
+    - ``gpu_deficit``: ``gpus - idle_gpus(h)`` where ``idle_gpus(h) = capacity - GPUs of the other
+      jobs running at h`` (``start_k <= h < end_k``). Positive means resource contention.
+
+    - ``gpu_fit_ratio``: ``count(nodes where gpu_slack_per_node >= 0) / job_nodes``
+      where ``gpu_slack_per_node = node_idle_gpus - job_gpus_per_node``, evaluated at ``h``.
+      A ratio of 1.0 means every node the job landed on had enough idle GPUs; 0.0 means none did.
+
+    Same-instant events are order-independent: a job starting at ``t`` is no longer pending, and a job
+    ending at ``h`` has already released its GPUs.
+
+    ``node_gpus`` is the per-node GPU count: an int for a homogeneous cluster, or a sequence indexed
+    by node id for a heterogeneous one.
+    """
+    def _cap(node_id: int) -> int:
+        return node_gpus if isinstance(node_gpus, int) else node_gpus[node_id]
+
+    submits  = [job[0] for job in jobs]
+    starts   = [job[1] for job in jobs]
+    ends     = [job[2] for job in jobs]
+    gpu_list = [job[3] for job in jobs]
+    gpu_times = [gpu * (end - start) for gpu, start, end in zip(gpu_list, starts, ends)]  # gpus * duration_s per job
+
+    # submit_gpus_cumulative[k] = sum of weights for the first k jobs sorted by that event time;
+    # submit_gpus_cumulative[b] - submit_gpus_cumulative[a] = total weight for jobs whose event time falls in the slice (a, b].
+    submit_times_idxs,  submit_gpus_cumulative   = _build_cumulative(submits, gpu_list)
+    start_times_idxs,   start_gpus_cumulative    = _build_cumulative(starts,  gpu_list)
+    end_times_idxs,     end_gpus_cumulative      = _build_cumulative(ends,    gpu_list)
+    # same structure, weight = 1 per job (for counting jobs in a window).
+    ones = [1.0] * len(jobs)
+    _,             submit_ones_cumulative    = _build_cumulative(submits, ones)
+    _,             start_ones_cumulative     = _build_cumulative(starts,  ones)
+    # same structure, weight = gpus * duration_s instead of gpus.
+    _,             submit_gputime_cumulative = _build_cumulative(submits, gpu_times)
+    _,             start_gputime_cumulative  = _build_cumulative(starts,  gpu_times)
+    # Note: job[6] is req_nodes (requested node count from the input spec, placement-independent).
+
+    window_s = window_m*60
+
+    # Per-submit-timestamp aggregates, so excluding same-instant jobs is O(1) per job. For each distinct
+    # submit time t, three [count, gpus, gpu_time] weight vectors summed over the jobs submitted at t:
+    #   [0] submitted - every job in the group
+    #   [1] pending   - those still waiting after t (start > t)
+    #   [2] started   - those that start at t (start <= t, so inside the growth window's "started" slice)
+    groups: dict[float, tuple[list[float], list[float], list[float]]] = {}
+    for (g_submit, g_start, *_rest), g_gpus, g_gputime in zip(jobs, gpu_list, gpu_times):
+        group = groups.setdefault(g_submit, ([0, 0, 0], [0, 0, 0], [0, 0, 0]))
+        for vec in (group[0], group[1] if g_start > g_submit else group[2]):
+            vec[0] += 1
+            vec[1] += g_gpus
+            vec[2] += g_gputime
+
+    # Per-node event lists for M10: (time, delta_gpus) on each node, built from all job placements.
+    # Keyed by node_id; used to compute idle GPUs on every cluster node at an arbitrary time.
+    node_events: dict[int, list[tuple[float, int]]] = {}
+    for _sub, start, end, _gpus, _head, nodes, _rn in jobs:
+        for node_id, count in nodes:
+            if node_id not in node_events:
+                node_events[node_id] = []
+            node_events[node_id].append((start, count))
+            node_events[node_id].append((end, -count))
+    # Pre-sort each node's event list once.
+    for evs in node_events.values():
+        evs.sort()
+    all_node_ids = sorted(node_events.keys())
+
+    def _node_busy_at(node_id: int, h: float) -> int:
+        """GPUs in use on ``node_id`` at time ``h`` (open interval: events at exactly h not counted)."""
+        busy = 0
+        for t, delta in node_events.get(node_id, []):
+            if t >= h:
+                break
+            busy += delta
+        return max(busy, 0)
+
+    def _pending_sum(submit_prefix: list, start_prefix: list, t: float) -> float:
+        """Sum of weights for jobs submitted but not yet started by time ``t`` (open interval on start)."""
+        return submit_prefix[bisect_right(submit_times_idxs, t)] - start_prefix[bisect_right(start_times_idxs, t)]
+
+    def _window_sum(submit_prefix: list, start_prefix: list, t_lo: float, t_hi: float) -> tuple[float, float]:
+        """Sum of weights for jobs submitted / started in the window ``(t_lo, t_hi]``."""
+        submitted = submit_prefix[bisect_right(submit_times_idxs, t_hi)] - submit_prefix[bisect_right(submit_times_idxs, t_lo)]
+        started   = start_prefix[bisect_right(start_times_idxs,  t_hi)] - start_prefix[bisect_right(start_times_idxs,  t_lo)]
+        return submitted, started
+
+    out: list[tuple[int, float, float, float, float, float, float, float, float]] = []
+    for (submit, start, end, gpus, head, nodes, req_nodes), gpu_time in zip(jobs, gpu_times):
+        # Jobs to leave out of this job's queue measurements, as [count, gpus, gpu_time] weight vectors:
+        # their submission (ex_submitted), their pending contribution (ex_pending) and their start inside
+        # the window (ex_started). A job is pending at t iff it starts after t; one that starts at t is not.
+        me = (1, gpus, gpu_time)
+        me_pending = start > submit
+        ex_submitted = [0, 0, 0]
+        ex_pending = [0, 0, 0]
+        ex_started = [0, 0, 0]
+        if not QUEUE_COUNT_SIMULTANEOUS_SUBMISSIONS:  # the other jobs submitted at exactly `submit`
+            grp_submitted, grp_pending, grp_started = groups[submit]
+            for k in range(3):
+                ex_submitted[k] += grp_submitted[k] - me[k]
+                ex_pending[k] += grp_pending[k] - (me[k] if me_pending else 0)
+                ex_started[k] += grp_started[k] - (0 if me_pending else me[k])
+        if not QUEUE_COUNT_SELF:  # job i itself
+            for k in range(3):
+                ex_submitted[k] += me[k]
+                ex_pending[k] += me[k] if me_pending else 0
+                ex_started[k] += 0 if me_pending else me[k]
+
+        # queue_len / queue_gpus / queue_gputime: snapshot of pending jobs at submit_s.
+        # pending = submitted but not yet started; difference cancels out already-started jobs.
+        idx_submit = bisect_right(submit_times_idxs, submit)
+        idx_start  = bisect_right(start_times_idxs,  submit)
+        queue_len     = idx_submit - idx_start - ex_pending[0]
+        queue_gpus    = _pending_sum(submit_gpus_cumulative,    start_gpus_cumulative,    submit) - ex_pending[1]
+        queue_gputime = _pending_sum(submit_gputime_cumulative, start_gputime_cumulative, submit) - ex_pending[2]
+
+        # queue_len_growth_rate / queue_gpu_growth_rate / queue_gputime_growth_rate: net inflow rate over (window_start, submit].
+        window_start = submit - window_s
+        jobs_submitted,    jobs_started    = _window_sum(submit_ones_cumulative,    start_ones_cumulative,    window_start, submit)
+        gpus_submitted,    gpus_started    = _window_sum(submit_gpus_cumulative,    start_gpus_cumulative,    window_start, submit)
+        gputime_submitted, gputime_started = _window_sum(submit_gputime_cumulative, start_gputime_cumulative, window_start, submit)
+
+        # (jobs_submitted - jobs_started) / window_s (jobs/s)
+        queue_len_growth_rate     = ((jobs_submitted    - ex_submitted[0]) - (jobs_started    - ex_started[0])) / window_s
+        # (gpus_submitted - gpus_started) / window_s (GPUs/s)
+        queue_gpu_growth_rate     = ((gpus_submitted    - ex_submitted[1]) - (gpus_started    - ex_started[1])) / window_s
+        # (gputime_submitted - gputime_started) / window_s (GPU-time/s)
+        queue_gputime_growth_rate = ((gputime_submitted - ex_submitted[2]) - (gputime_started - ex_started[2])) / window_s
+
+        # gpu_deficit: GPUs held by other running jobs at the head-of-queue instant.
+        running = start_gpus_cumulative[bisect_right(start_times_idxs, head)] - end_gpus_cumulative[bisect_right(end_times_idxs, head)]
+        if start <= head < end:
+            running -= gpus
+        idle = (capacity - running)
+        gpu_deficit = gpus - idle
+
+        # M10: gpu_fit_ratio -- cluster-wide snapshot at head_of_queue_s.
+        # Only meaningful when the job waited at the head for GPUs (start > head); defaults to 1.0 otherwise.
+        # Denominator and per-node demand use req_nodes / gpus from the input spec (placement-independent):
+        #   job_gpus_per_node = gpus / req_nodes
+        #   gpu_slack_per_node = node_idle_gpus - job_gpus_per_node
+        #     where node_idle_gpus = node_gpus - GPUs in use on that node at h
+        # Counts across ALL cluster nodes (not the job's final allocation, which is chosen at start_s
+        # and would introduce circularity with wait time).
+        # gpu_fit_ratio = count(nodes where gpu_slack_per_node >= 0) / req_nodes
+        # e.g. 0.6 means 60% of cluster nodes had enough idle GPUs for the job's per-node share.
+        gpu_fit_ratio = None
+        gpu_fit_ratio_spread = None
+        # only for large jobs
+        #if gpus >= 16:
+        if nodes and start > head:
+            job_gpus_per_node = gpus / req_nodes
+            # M10: gpu_fit_ratio -- pack view: count ALL cluster nodes that individually have
+            # enough idle GPUs for the job's per-node share (placement-independent denominator).
+            fit_count = sum(
+                1 for node_id in all_node_ids
+                if (_cap(node_id) - _node_busy_at(node_id, head)) >= job_gpus_per_node
+            )
+            gpu_fit_ratio = min(1.0, fit_count / req_nodes)
+
+            # M11: gpu_fit_ratio_spread -- spread view: mirrors LeastAllocated placement.
+            # Picks the best req_nodes candidates (most idle GPUs first, as spread would) and
+            # counts how many of those top candidates actually clear the per-node threshold.
+            # A ratio < 1.0 means even the most-free nodes in the cluster cannot fully satisfy
+            # the job's per-node demand -- a tighter signal of contention under spread placement.
+            node_idle_at_head = sorted(
+                (_cap(node_id) - _node_busy_at(node_id, head) for node_id in all_node_ids),
+                reverse=True,
+            )
+            top_idle_sum = sum(node_idle_at_head[:req_nodes])
+            gpu_fit_ratio_spread = min(1.0, top_idle_sum / gpus) if gpus > 0 else 1.0
+        else:
+            gpu_fit_ratio = 1.0
+            gpu_fit_ratio_spread = 1.0
+
+        out.append((queue_len, queue_gpus, queue_gpu_growth_rate, gpu_deficit, gpu_fit_ratio, gpu_fit_ratio_spread, queue_gputime, queue_gputime_growth_rate, queue_len_growth_rate))
+    return out
+# --------------------------------------
+# << Wait Decomposition
+# --------------------------------------

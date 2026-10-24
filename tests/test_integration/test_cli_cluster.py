@@ -6,6 +6,7 @@ serialize to [0,10] and [10,20] s, so makespan = 20 s and average wait = (0+10)/
 
 from __future__ import annotations
 
+import csv
 import json
 import subprocess
 import sys
@@ -77,6 +78,19 @@ def test_per_job_csv_has_nodes_column(tmp_path: Path) -> None:
     assert "placement" in header.split(",")
     # The placement column spells the assignment out in words, e.g. "2 GPUs on node 0".
     assert "GPU" in out.read_text().splitlines()[1]
+
+
+def test_per_job_csv_has_contention_columns_and_window_flag(tmp_path: Path) -> None:
+    jobs = _write_jobs(tmp_path)  # two 4-GPU jobs at t=0 on a 4-GPU node
+    out = tmp_path / "per_jobs.csv"
+    args = ["--jobs", str(jobs), "--num-nodes", "1", "--node-gpus", "4"]
+    proc = _run([*args, "--queue-growth-window-m", "1800", "--out", str(out)])
+    assert proc.returncode == 0, proc.stderr
+    rows = list(csv.DictReader(out.read_text().splitlines()))
+    for col in ("queue_len", "queue_gpus", "queue_gpu_growth_rate", "gpu_deficit"):
+        assert col in rows[0]
+    # Second job: head at t=0 while the first holds all 4 GPUs -> gpu_deficit 4.
+    assert rows[1]["gpu_deficit"] == "4"
 
 
 def test_per_node_csv_is_written(tmp_path: Path) -> None:

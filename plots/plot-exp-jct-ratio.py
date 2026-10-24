@@ -48,7 +48,7 @@ def build_reference(results_dir: Path) -> dict[str, float]:
     Returns {"baseline": float, "all": float}.
     "patched" is omitted — at X=0 all jobs are baseline, so no patched reference exists.
     """
-    accum: dict[str, list[float]] = {"baseline": [], "all": []}
+    accum: dict[str, list[float]] = {"non_participant": [], "all": []}
     for seed in SEEDS:
         path = results_dir / f"kavier-X{REFERENCE_PCT}-s{seed}_per_jobs.csv"
         if not path.exists():
@@ -105,7 +105,7 @@ def main() -> None:
     fig, ax = plt.subplots(figsize=(10, 4))
 
     series = [
-        ("baseline", "Baseline jobs", "-"),
+        ("non_participant", "Baseline jobs", "-"),
         ("all",      "All jobs",      "--"),
     ]
 

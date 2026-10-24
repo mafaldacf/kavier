@@ -26,6 +26,7 @@ git clone https://github.com/atlarge-research/kavier.git
 cd kavier
 
 uv sync            # create .venv and install Kavier + dev tools from uv.lock
+uv sync --extra plot
 ```
 
 Run your first simulation against the tiny bundled synthetic example trace:

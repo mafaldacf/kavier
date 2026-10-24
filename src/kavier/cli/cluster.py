@@ -29,6 +29,8 @@ _PER_JOB_FIELDS = (
     "start_s",
     "end_s",
     "wait_s",
+    "wait_behind_jobs_s",
+    "wait_gpus_s",
     "runtime_s",
     "turnaround_s",
     "energy_kwh",
@@ -36,6 +38,15 @@ _PER_JOB_FIELDS = (
     "placement",
     "dependencies",
     "priority",
+    "queue_len",
+    "queue_gpus",
+    "queue_gpu_growth_rate",
+    "queue_gputime",
+    "queue_gputime_growth_rate",
+    "queue_len_growth_rate",
+    "gpu_deficit",
+    "gpu_fit_ratio",
+    "gpu_fit_ratio_spread",
 )
 
 _PER_NODE_FIELDS = (
@@ -50,10 +61,29 @@ _PER_NODE_FIELDS = (
 )
 
 
+def parse_node_capacities(spec: str) -> dict[int, int]:
+    """Parse ``"2x321,8x231"`` (``<gpus-per-node>x<node-count>``, comma-separated) into ``{2: 321, 8: 231}``."""
+    out: dict[int, int] = {}
+    for part in spec.split(","):
+        gpus_s, sep, count_s = part.strip().lower().partition("x")
+        if not sep or not gpus_s.strip().isdigit() or not count_s.strip().isdigit():
+            raise ValueError(f"invalid --node-capacities entry {part.strip()!r}; expected <gpus>x<count>, e.g. 8x231")
+        gpus, count = int(gpus_s), int(count_s)
+        if gpus < 1 or count < 1:
+            raise ValueError(f"invalid --node-capacities entry {part.strip()!r}: gpus and count must be >= 1")
+        if gpus in out:
+            raise ValueError(f"--node-capacities lists {gpus}-GPU nodes more than once")
+        out[gpus] = count
+    return out
+
+
 def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """Add the ``kavier cluster`` flags to ``parser``."""
     parser.add_argument(
-        "--jobs", required=True, help="Jobs CSV: submit_s,gpus,duration_s[,nodes,power_w_per_gpu,job_id]"
+        "--jobs",
+        required=True,
+        help="Jobs CSV: submit_s,gpus,duration_s[,nodes,power_w_per_gpu,job_id]; gpus is the job's total "
+        "GPU count, split evenly over nodes",
     )
     parser.add_argument(
         "--policy",
@@ -65,6 +95,13 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     )
     parser.add_argument("--num-nodes", type=int, default=None, help="Number of nodes in the datacenter")
     parser.add_argument("--node-gpus", type=int, default=None, help="GPUs per node")
+    parser.add_argument(
+        "--node-capacities",
+        default=None,
+        help="Heterogeneous cluster as <gpus>x<count>[,...], e.g. 2x321,8x231 (552 nodes, 2490 GPUs). "
+        "Replaces --num-nodes/--node-gpus, requires a consolidated-* policy, and requires every job to "
+        "give 'nodes' in the jobs CSV (gpus / nodes GPUs per node)",
+    )
     parser.add_argument(
         "--oversized",
         choices=[o.value for o in Oversized],
@@ -89,6 +126,13 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         default=False,
         help="Enable priority-based scheduling (backfill policies only). Requires a 'priority' column in "
         "the jobs CSV. Higher numeric values are scheduled first; ties are broken by submit_s (FIFO).",
+    )
+    parser.add_argument(
+        "--queue-growth-window-m",
+        type=float,
+        default=3600.0,
+        help="Look-back window X (seconds) for the queue-growth measurement (queue_gpu_growth_rate): GPUs "
+        "submitted minus GPUs started over the last X seconds (default: 3600)",
     )
     parser.add_argument("--out", default=None, help="Optional path to write the per-job schedule CSV")
     parser.add_argument("--out-nodes", default=None, help="Optional path to write the per-node CSV")
@@ -217,15 +261,18 @@ def main(argv: Sequence[str] | None = None) -> None:
             for job in jobs
             if "metadata" in job and "job_id" in job
         }
+        node_capacities = parse_node_capacities(args.node_capacities) if args.node_capacities else None
         result = schedule(
             jobs,
             policy=args.policy,
             num_nodes=args.num_nodes,
             node_gpus=args.node_gpus,
+            node_capacities=node_capacities,
             oversized=args.oversized,
             placement=args.placement,
             default_watts_per_gpu=args.watts_per_gpu,
             enable_priorities=args.enable_priorities,
+            queue_growth_window_m=args.queue_growth_window_m,
         )
     except (ValueError, KeyError) as exc:
         parser.error(str(exc))
