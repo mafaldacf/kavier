@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from kavier.sdk.cluster.core import engine
@@ -43,7 +43,8 @@ class JobRecord:
     ``wait_behind_jobs_s`` (M4)
         Time from when the job became ready (``ready_s = max(submit_s, last_dep_end_s)``) until
         it first reached the **head of the queue** -- i.e. no other pending job was ranked ahead
-        of it under the policy's ordering.
+        of it under the policy's ordering. Includes the part spent blocked by the VC quota
+        (``fairshare_behind_s``).
 
         - *FCFS policies*: the head is the oldest pending job.  A job reaches the head the
           moment all earlier-submitted jobs have themselves been started (FCFS head-of-line
@@ -55,12 +56,24 @@ class JobRecord:
 
     ``wait_gpus_s`` (M5)
         Time from reaching the head of the queue until actually starting: ``start_s -
-        head_of_queue_s``.  This reflects waiting for enough free GPUs / node slots.
+        head_of_queue_s``.  This reflects waiting for enough free GPUs / node slots. Includes the
+        part spent blocked by the VC quota (``fairshare_head_s``).
 
         For a backfill job that started without ever reaching the head, this is 0.
 
-    Invariant: ``wait_behind_jobs_s + wait_gpus_s == wait_s`` (up to floating-point rounding).
-    A job that starts the moment it becomes ready has both values at 0.
+    ``fairshare_delay_s`` (M5a)
+        Time the job was held back because its VC had used up its quota (0 when no ``vc_quotas``
+        are given). It is the sum of two parts, each a SUBSET of the bucket it fell in (it is not
+        subtracted from that bucket):
+
+        - ``fairshare_behind_s``: quota time before the job reached the head (backfill only);
+          part of ``wait_behind_jobs_s``.
+        - ``fairshare_head_s``: quota time from the head until the job started; part of
+          ``wait_gpus_s``.
+
+    Invariant: ``wait_behind_jobs_s + wait_gpus_s == wait_s`` (up to floating-point rounding), and
+    ``fairshare_behind_s <= wait_behind_jobs_s``, ``fairshare_head_s <= wait_gpus_s``. A job that
+    starts the moment it becomes ready has all values at 0.
 
     Contention measurements
     -----------------------
@@ -91,20 +104,21 @@ class JobRecord:
     start_s: float
     end_s: float
     wait_s: float  # start - ready_s (time queued after becoming ready)
-    # --------------------------------------
-    # >> Wait Decomposition
-    # --------------------------------------
-    wait_behind_jobs_s: float  # M4: ready_s -> head_of_queue_s (waiting behind other pending jobs)
-    wait_gpus_s: float  # M5: head_of_queue_s -> start_s (waiting for free GPU/node resources)
-    # --------------------------------------
-    # << Wait Decomposition
-    # --------------------------------------
+
+    wait_behind_jobs_s: float  # M4: ready_s -> head_of_queue_s (waiting behind other pending jobs); includes fairshare_behind_s
+    wait_gpus_s: float  # M5: head_of_queue_s -> start_s (waiting for free GPU/node resources); includes fairshare_head_s
+    fairshare_delay_s: float  # M5a: time held back by the VC quota = fairshare_behind_s + fairshare_head_s (a subset of wait_s, not subtracted from M4/M5); 0 when no quota or no quota delay
+    fairshare_behind_s: float  # M5a-i: part of fairshare_delay_s before the job reached the head (backfill only)
+    fairshare_head_s: float  # M5a-ii: part of fairshare_delay_s from the head until the job started
+
+
     runtime_s: float  # end - start (equals the job's duration)
     turnaround_s: float  # end - ready_s (wait + runtime; ready_s = max(submit_s, max dep end_s))
     energy_kwh: float | None  # None when no per-GPU power is known
     nodes: tuple[tuple[int, int], ...]  # ((node_id, gpus_on_node), ...) the job was placed on
     dependencies: tuple[str, ...]  # job_id strings this job depends on (empty when none)
     priority: int = 0  # scheduling priority; higher value = higher priority
+    vc: str = ""  # virtual-cluster label from the input ("" = none)
     # --------------------------------------
     # >> Contention Metrics
     # --------------------------------------
@@ -216,6 +230,7 @@ class ClusterSimResult:
     timeline: Timeline
     dropped: list[Any]
     nodes: list[NodeRecord]
+    drop_reasons: dict[Any, str] = field(default_factory=dict)  # job_id -> why the job was dropped
 
 
 def _expand_capacities(node_capacities: Mapping[int, int] | Sequence[int]) -> list[int]:
@@ -261,6 +276,7 @@ def _normalise(jobs: Any) -> list[dict[str, Any]]:
             power = row.get("power_w_per_gpu")
             job_id = row.get("job_id", index)
             deps_raw = row.get("dependencies")
+            vc = str(row.get("vc") or "")  # optional VC label; "" = no VC (never matches a quota entry)
         elif isinstance(row, (Sequence, tuple)) and not isinstance(row, (str, bytes)):
             submit_s, gpus, duration_s = row[0], row[1], row[2]
             nodes = row[3] if len(row) > 3 else 1
@@ -268,6 +284,7 @@ def _normalise(jobs: Any) -> list[dict[str, Any]]:
             power = None
             job_id = index
             deps_raw = None
+            vc = ""  # tuple rows carry no VC
         else:
             raise TypeError(f"job {index} must be a mapping or a (submit_s, gpus, duration_s[, nodes]) tuple")
         if deps_raw and isinstance(deps_raw, str):
@@ -302,6 +319,7 @@ def _normalise(jobs: Any) -> list[dict[str, Any]]:
                 "power_w_per_gpu": power_f,
                 "dependencies": dependencies,
                 "priority_raw": priority_raw,
+                "vc": vc,
             }
         )
     return out
@@ -343,6 +361,8 @@ def schedule(
     default_watts_per_gpu: float | None = None,
     enable_priorities: bool = False,
     queue_growth_window_m: float = 60.0,
+    vc_quotas: Mapping[str, int] | None = None,
+    vc_queues: bool = False,
 ) -> ClusterSimResult:
     """Simulate ``jobs`` on a homogeneous ``num_nodes x node_gpus`` datacenter and return per-job,
     per-cluster, and per-node metrics.
@@ -373,6 +393,12 @@ def schedule(
     job that cannot fit: ``gpus`` is clamped to ``sum(capacities)``, ``nodes`` is widened until the
     even split fits, and if no width fits ``gpus`` is lowered to the largest value that does
     (``JobRecord.gpus`` is what was actually placed).
+
+    **VC queues.** ``vc_queues=True`` (requires ``vc_quotas``) gives every virtual cluster its own
+    queue instead of one global queue: order, head of queue (so ``wait_behind_jobs_s`` /
+    ``wait_gpus_s``) and the queue measurements (``queue_len``, ``queue_gpus``, ``queue_gputime`` and
+    their growth rates) are per VC, and a blocked job only holds back its own VC. The queues share the
+    cluster's GPUs. With ``vc_queues=False`` (default) quotas only cap each VC's in-flight GPUs.
     """
     if policy not in _POLICIES:
         raise ValueError(f"policy must be one of {_POLICIES}, got {policy!r}")
@@ -380,6 +406,8 @@ def schedule(
         raise ValueError(f"oversized must be one of {_OVERSIZED}, got {oversized!r}")
     if placement not in _PLACEMENTS:
         raise ValueError(f"placement must be one of {_PLACEMENTS}, got {placement!r}")
+    if vc_queues and not vc_quotas:
+        raise ValueError("vc_queues=True requires vc_quotas")
     heterogeneous = node_capacities is not None
     capacities: list[int] = []
     if heterogeneous:
@@ -442,28 +470,43 @@ def schedule(
     id_to_index: dict[str, int] = {str(j["job_id"]): j["index"] for j in norm}
     for j in norm:
         j["dep_indices"] = [id_to_index[d] for d in j["dependencies"]]
+    # normalise quotas to ints; None/empty disables quota enforcement in every kernel
+    vc_quotas_int: dict[str, int] | None = (
+        {k: int(v) for k, v in vc_quotas.items()} if vc_quotas else None
+    )
+    if oversized == Oversized.STRICT and vc_quotas_int:
+        for j in norm:
+            vc_quota = vc_quotas_int.get(j["vc"])
+            if vc_quota is not None and j["gpus"] > vc_quota:
+                raise ValueError(
+                    f"job {j['job_id']!r} requests {j['gpus']} GPUs but VC {j['vc']!r} quota is "
+                    f"{vc_quota}; use oversized='cap' or 'drop' to allow jobs above their VC quota"
+                )
     ejobs = [
         engine.Job(
             j["index"], j["submit_s"], j["gpus"], j["duration_s"], j["nodes"],
-            tuple(j["dep_indices"]), j["priority"],
+            tuple(j["dep_indices"]), j["priority"], j["vc"],
         )
         for j in norm
     ]
 
     spread = placement == PlacementStrategy.SPREAD
     if policy == Policy.DISTRIBUTED_FCFS:
-        placements = engine.run_fcfs(ejobs, num_nodes, node_gpus, oversized)
+        placements = engine.run_fcfs(ejobs, num_nodes, node_gpus, oversized, vc_quotas=vc_quotas_int, vc_queues=vc_queues)
     elif policy == Policy.DISTRIBUTED_BACKFILL:
-        placements = engine.run_backfill(ejobs, node_gpus, num_nodes, oversized, priorities=enable_priorities)
+        placements = engine.run_backfill(
+            ejobs, node_gpus, num_nodes, oversized, priorities=enable_priorities,
+            vc_quotas=vc_quotas_int, vc_queues=vc_queues,
+        )
     elif policy == Policy.CONSOLIDATED_FCFS:
         placements = engine.run_fcfs_consolidated(
             ejobs, num_nodes, node_gpus, oversized, spread=spread,
-            heterogeneous=heterogeneous, capacities=capacities,
+            heterogeneous=heterogeneous, capacities=capacities, vc_quotas=vc_quotas_int, vc_queues=vc_queues,
         )
     else:  # consolidated-backfill
         placements = engine.run_backfill_consolidated(
             ejobs, node_gpus, num_nodes, oversized, spread=spread, priorities=enable_priorities,
-            heterogeneous=heterogeneous, capacities=capacities,
+            heterogeneous=heterogeneous, capacities=capacities, vc_quotas=vc_quotas_int, vc_queues=vc_queues,
         )
 
     placed = {p.idx: p for p in placements}
@@ -476,6 +519,7 @@ def schedule(
     records: list[JobRecord] = []
     head_times: list[float] = []  # clamped head_of_queue_s, aligned with ``records``
     requested_nodes: list[int] = []  # job's requested node count (from input spec), aligned with ``records``
+    record_vcs: list[str] = []  # job's VC, aligned with ``records`` (one queue per VC when vc_queues is set)
     for job in norm:
         placement = placed.get(job["index"])
         if placement is None:
@@ -490,24 +534,26 @@ def schedule(
         ready_s = max(job["submit_s"], *dep_ends) if dep_ends else job["submit_s"]
         power = job["power_w_per_gpu"] if job["power_w_per_gpu"] is not None else default_watts_per_gpu
         energy_kwh = None if power is None else power * gpus * runtime_s / WS_PER_KWH
-        # --------------------------------------
-        # >> Wait Decomposition
-        # --------------------------------------
-        # M4: wait_behind_jobs_s    (computed from head_of_queue_s, captured in engine.py)
-        # M5: wait_gpus_s           (computed from head_of_queue_s, captured in engine.py)
-        # --------------------------------------
+
         # head_of_queue_s: the engine records when this job first reached the head of the queue.
         # Clamp to [ready_s, start_s] so that jobs that arrive after last_start in FCFS are
         # not credited with negative wait_behind_jobs_s.
         head_of_queue_s = max(ready_s, min(placement.head_of_queue_s, start_s))
+
         wait_s = start_s - ready_s
+        # time held back by the VC quota, split by head_of_queue_s: the part before the head is a subset
+        # of wait_behind_jobs_s, the part from the head on is a subset of wait_gpus_s (neither is
+        # subtracted, so wait_behind_jobs_s + wait_gpus_s == wait_s). Clamp each part to the bucket it
+        # belongs to, in case head_of_queue_s was clamped.
+        fairshare_behind_s = max(0.0, min(placement.fairshare_behind_s, head_of_queue_s - ready_s))
+        fairshare_head_s = max(0.0, min(placement.fairshare_head_s, start_s - head_of_queue_s))
+        fairshare_delay_s = fairshare_behind_s + fairshare_head_s
         wait_behind_jobs_s = head_of_queue_s - ready_s
         wait_gpus_s = start_s - head_of_queue_s
         head_times.append(head_of_queue_s)
         requested_nodes.append(job["nodes"])
-        # --------------------------------------
-        # << Wait Decomposition
-        # --------------------------------------
+        record_vcs.append(job["vc"])
+
         records.append(
             JobRecord(
                 job_id=job["job_id"],
@@ -516,20 +562,18 @@ def schedule(
                 start_s=start_s,
                 end_s=end_s,
                 wait_s=wait_s,
-                # --------------------------------------
-                # >> Wait Decomposition
-                # --------------------------------------
                 wait_behind_jobs_s=wait_behind_jobs_s,
                 wait_gpus_s=wait_gpus_s,
-                # --------------------------------------
-                # << Wait Decomposition
-                # --------------------------------------
+                fairshare_delay_s=fairshare_delay_s,
+                fairshare_behind_s=fairshare_behind_s,
+                fairshare_head_s=fairshare_head_s,
                 runtime_s=runtime_s,
                 turnaround_s=end_s - ready_s,
                 energy_kwh=energy_kwh,
                 nodes=placement.nodes,
                 dependencies=tuple(job["dependencies"]),
                 priority=job["priority"],
+                vc=job["vc"],
             )
         )
 
@@ -551,6 +595,7 @@ def schedule(
         capacity,
         queue_growth_window_m,
         capacities if heterogeneous else node_gpus,
+        vcs=record_vcs if vc_quotas_int and vc_queues else None,  # per-VC queue measurements only with VC queues
     )
     records = [
         replace(r, queue_len=queue_len, queue_gpus=queue_gpus, queue_gpu_growth_rate=queue_gpu_growth_rate, gpu_deficit=gpu_deficit, gpu_fit_ratio=gpu_fit_ratio, gpu_fit_ratio_spread=gpu_fit_ratio_spread, queue_gputime=queue_gputime, queue_gputime_growth_rate=queue_gputime_growth_rate, queue_len_growth_rate=queue_len_growth_rate)
@@ -560,10 +605,38 @@ def schedule(
     # << Contention Metrics
     # --------------------------------------
     dropped = [job["job_id"] for job in norm if job["index"] not in placed]
+    # Why each dropped job never ran. With oversized="drop" the engine skips a job that cannot fit an
+    # otherwise-empty cluster (same feasibility test as the engine). With oversized="cap" such a job is
+    # clamped instead, so a later drop can only come from the VC quota: the (capped) request exceeds the
+    # quota, ``vc_in_use + gpus <= quota`` can never hold and the job is never admitted.
+    empty = list(capacities) if heterogeneous else [node_gpus] * num_nodes
+    consolidated = policy in (Policy.CONSOLIDATED_FCFS, Policy.CONSOLIDATED_BACKFILL)
+    drop_reasons: dict[Any, str] = {}
+    for job in norm:
+        if job["index"] in placed:
+            continue
+        if consolidated:
+            infeasible = engine.place_consolidated(empty, job["gpus"], max(1, int(job["nodes"])), node_gpus) is None
+        else:
+            infeasible = job["gpus"] > capacity
+        quota = vc_quotas_int.get(job["vc"]) if vc_quotas_int else None
+        requested = min(job["gpus"], capacity)  # what the engine actually tries to place after capping
+        if infeasible and oversized == Oversized.DROP:
+            drop_reasons[job["job_id"]] = (
+                f"oversized: requests {job['gpus']} GPUs on {job['nodes']} node(s) "
+                f"and cannot fit the cluster (capacity {capacity} GPUs)"
+            )
+        elif quota is not None and requested > quota:
+            drop_reasons[job["job_id"]] = (
+                f"vc quota: requests {requested} GPUs but VC {job['vc']!r} quota is {quota}"
+            )
+        else:
+            drop_reasons[job["job_id"]] = "dropped: could not be scheduled"
     cluster, timeline = _summarise(records, capacity)
     nodes = _node_records(records, capacities if heterogeneous else [node_gpus] * num_nodes)
     return ClusterSimResult(
-        policy=policy, jobs=records, cluster=cluster, timeline=timeline, dropped=dropped, nodes=nodes
+        policy=policy, jobs=records, cluster=cluster, timeline=timeline, dropped=dropped, nodes=nodes,
+        drop_reasons=drop_reasons,
     )
 
 

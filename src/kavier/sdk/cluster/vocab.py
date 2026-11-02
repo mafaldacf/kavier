@@ -27,10 +27,11 @@ class Policy(StrEnum):
 
 
 class Oversized(StrEnum):
-    """How to treat a job requesting more GPUs than the whole cluster.
+    """How to treat a job requesting more GPUs than the whole cluster or than its VC's quota.
 
-    ``"cap"`` clamps the job's GPU count to the cluster total; ``"drop"`` silently skips it;
-    ``"strict"`` raises a :class:`ValueError` before simulation begins if any job exceeds capacity.
+    ``"cap"`` clamps the job's GPU count to the cluster total (and to its VC quota); ``"drop"``
+    silently skips it; ``"strict"`` raises a :class:`ValueError` before simulation begins if any job
+    exceeds capacity or its VC quota.
     """
 
     CAP = "cap"
