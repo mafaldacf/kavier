@@ -39,6 +39,22 @@ class Oversized(StrEnum):
     STRICT = "strict"
 
 
+class Admission(StrEnum):
+    """Admission policy applied to every newly-submitted job (see :mod:`kavier.sdk.cluster.core.admission`).
+
+    ``"none"`` (default) leaves every job as submitted; ``"job-resize"`` re-sizes a job's GPU count
+    to maximise the weighted Jain fairness index across the job categories once the pending
+    queue time of any category passes a threshold; ``"job-halt"`` halts jobs from non-starved categories
+    while a dominant starved category is waiting.
+    """
+
+    NONE = "none"
+    POLICY_JOB_RESIZE = "job-resize"
+    POLICY_JOB_HALT = "job-halt"
+    POLICY_HALT = "job-halt"
+    JAIN_FAIRNESS = "job-resize"
+
+
 class PlacementStrategy(StrEnum):
     """Node-selection strategy for consolidated placement (:func:`place_consolidated`).
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Sequence
+from fractions import Fraction
 
 # Tunables for the queue-contention measurements in :func:`contention_metrics` (queue_len, queue_gpus,
 # queue_gputime and the three *_growth_rate fields). They are read at call time, so they can be changed
@@ -131,12 +132,16 @@ def _build_cumulative(times: list[float], weights: list[float]) -> tuple[list[fl
 
     The weights can be anything -- GPU counts, GPU-time (gpus * duration_s), etc.
     No multiplication is performed here; pass pre-computed weights.
+
+    The running sums are exact (``Fraction``), so two prefix sums over the same jobs added in a different
+    order (submit order vs start order) are identical and their difference is exactly 0 for an empty
+    queue, with no float rounding residue. Callers convert the final value to ``float``.
     """
     pairs = sorted(zip(times, weights))
     sorted_times = [t for t, _ in pairs]
-    lst_cumulative = [0]
+    lst_cumulative = [Fraction(0)]
     for _, w in pairs:
-        lst_cumulative.append(lst_cumulative[-1] + w)
+        lst_cumulative.append(lst_cumulative[-1] + Fraction(w))
     return sorted_times, lst_cumulative
 
 def contention_metrics(
@@ -200,7 +205,8 @@ def contention_metrics(
     starts   = [job[1] for job in jobs]
     ends     = [job[2] for job in jobs]
     gpu_list = [job[3] for job in jobs]
-    gpu_times = [gpu * (end - start) for gpu, start, end in zip(gpu_list, starts, ends)]  # gpus * duration_s per job
+    # gpus * duration_s per job, exact (Fraction) so every GPU-time sum below is order independent
+    gpu_times = [Fraction(gpu) * (Fraction(end) - Fraction(start)) for gpu, start, end in zip(gpu_list, starts, ends)]
 
     # Cluster-wide cumulative arrays (running GPUs, for the resource-contention metrics below).
     # start_gpus_cumulative[k] = sum of weights for the first k jobs sorted by that event time;
@@ -239,7 +245,7 @@ def contention_metrics(
         _, queue["start_gputime"] = _build_cumulative(q_starts, q_gputimes)
         groups: dict[float, tuple[list[float], list[float], list[float]]] = {}
         for i in idxs:
-            group = groups.setdefault(submits[i], ([0, 0, 0], [0, 0, 0], [0, 0, 0]))
+            group = groups.setdefault(submits[i], ([0, 0, Fraction(0)], [0, 0, Fraction(0)], [0, 0, Fraction(0)]))
             for vec in (group[0], group[1] if starts[i] > submits[i] else group[2]):
                 vec[0] += 1
                 vec[1] += gpu_list[i]
@@ -313,6 +319,10 @@ def contention_metrics(
         queue_len     = idx_submit - idx_start - ex_pending[0]
         queue_gpus    = _pending_sum(queue, "submit_gpus",    "start_gpus",    submit) - ex_pending[1]
         queue_gputime = _pending_sum(queue, "submit_gputime", "start_gputime", submit) - ex_pending[2]
+        # All GPU-time sums are exact (Fraction), so this is exactly 0 for an empty queue; a negative value
+        # can only be a bookkeeping bug.
+        if queue_gputime < 0:
+            raise ValueError(f"queue_gputime is negative ({float(queue_gputime)}) (queue_len={queue_len}, submit_s={submit})")
 
         # queue_len_growth_rate / queue_gpu_growth_rate / queue_gputime_growth_rate: net inflow rate over (window_start, submit].
         window_start = submit - window_s
@@ -373,5 +383,7 @@ def contention_metrics(
             gpu_fit_ratio = 1.0
             gpu_fit_ratio_spread = 1.0
 
-        out.append((queue_len, queue_gpus, queue_gpu_growth_rate, gpu_deficit, gpu_fit_ratio, gpu_fit_ratio_spread, queue_gputime, queue_gputime_growth_rate, queue_len_growth_rate))
+        # The prefix sums are exact Fractions; hand back the plain int / float types callers expect.
+        out.append((queue_len, int(queue_gpus), float(queue_gpu_growth_rate), int(gpu_deficit), gpu_fit_ratio, gpu_fit_ratio_spread,
+                    float(queue_gputime), float(queue_gputime_growth_rate), float(queue_len_growth_rate)))
     return out
