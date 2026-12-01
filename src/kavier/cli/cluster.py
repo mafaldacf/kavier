@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import json
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,7 +19,16 @@ from typing import Any
 
 from kavier.cli._shared import FriendlyParser, apply_config
 from kavier.sdk.cluster import schedule
-from kavier.sdk.cluster.core.admission import DEFAULT_CATEGORIES, DEFAULT_PERIOD_S, DEFAULT_THRESHOLD_S
+from kavier.sdk.cluster.core.admission import (
+    DEFAULT_CATEGORIES,
+    DEFAULT_DOMINANT_SHARE,
+    DEFAULT_GROW_TO_CEILING_WHEN_CAPPED,
+    DEFAULT_MAX_GROWTH_FACTOR,
+    DEFAULT_ONE_SIDED_DOMINANT_PENALTY,
+    DEFAULT_PERCENTILE,
+    DEFAULT_BASE_THRESHOLD_S,
+    Recommendation,
+)
 from kavier.sdk.cluster.facade import ClusterSimResult
 from kavier.sdk.cluster.vocab import Admission, Oversized, PlacementStrategy, Policy
 
@@ -136,8 +147,9 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         help="Admission policy applied to every newly-submitted job: none leaves jobs as submitted; "
         "job-resize re-sizes a job's GPU count (at most 2x) and rescales its duration linearly to "
         "maximise the weighted Jain fairness index across the job categories; job-halt halts newly-submitted "
-        "jobs whose category is different from the dominant starved category once the p90 queue time of a "
-        "category passes --admission-threshold-s (default: none)",
+        "jobs whose category is different from the dominant starved category once the queue time percentile "
+        "(--admission-percentile) of a "
+        "category passes --admission-base-threshold-s (default: none)",
     )
     parser.add_argument(
         "--admission-categories",
@@ -148,17 +160,73 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         + ", ".join(f"{name}: {limit}" for name, limit in DEFAULT_CATEGORIES.items()),
     )
     parser.add_argument(
-        "--admission-threshold-s",
-        type=float,
-        default=DEFAULT_THRESHOLD_S,
-        help="p90 pending queue time (seconds) of any job category that switches the admission "
-        f"policy on (default: {DEFAULT_THRESHOLD_S:g}, i.e. 30 min)",
+        "--admission-recommendations",
+        default=None,
+        help="CSV with columns job_id,target_gpu,[target_nodes,]recommended_gpus,[recommended_nodes,][duration_s]: "
+        "with --admission-policy job-resize, a job the policy resizes gets recommended_gpus, recommended_nodes "
+        "and duration (blank nodes = the policy's rule, blank duration = rescaled linearly) instead of the size "
+        "the policy picks, when target_gpu is the same as the GPU count the policy picks for the job under its limits. "
+        "Other jobs keep the policy's choice.",
     )
     parser.add_argument(
-        "--admission-period-s",
+        "--admission-recommender-url",
+        default=None,
+        help="Base URL of the recommendation service (e.g. http://127.0.0.1:8765) for --admission-policy job-resize",
+    )
+    parser.add_argument(
+        "--admission-recommender-timeout-s",
         type=float,
-        default=DEFAULT_PERIOD_S,
-        help=f"how often (seconds) the category weights are refreshed (default: {DEFAULT_PERIOD_S:g})",
+        default=120.0,
+        help="Timeout in seconds for one recommendation request to the service (default: 120)",
+    )
+    parser.add_argument(
+        "--admission-recommender-on-error",
+        choices=["fail", "fallback"],
+        default="fail",
+        help="Error handling mode for recoverable recommendation service errors: fail (default) or fallback",
+    )
+    parser.add_argument(
+        "--admission-base-threshold-s",
+        type=float,
+        default=DEFAULT_BASE_THRESHOLD_S,
+        help="base threshold (seconds) for the percentile (--admission-percentile) pending queue time that switches the "
+        "admission policy on; a category's threshold is this times its upper GPU bound, so it grows with the job size "
+        f"(default: {DEFAULT_BASE_THRESHOLD_S:g})",
+    )
+    parser.add_argument(
+        "--admission-percentile",
+        type=float,
+        default=None,
+        help="percentile (0-100] of the pending queue time per category used by the admission policy "
+        f"(default: {DEFAULT_PERCENTILE:g})",
+    )
+    parser.add_argument(
+        "--admission-dominant-share",
+        type=float,
+        default=None,
+        help="share (0-1] of the summed percentile queue time a category must hold to count as the dominant starved "
+        f"one (default: {DEFAULT_DOMINANT_SHARE:g})",
+    )
+    parser.add_argument(
+        "--admission-max-growth-factor",
+        type=int,
+        default=None,
+        help="job-resize: a job may grow to at most this multiple of its GPUs; -1 = no limit, bounded only by "
+        f"the cluster (default: {DEFAULT_MAX_GROWTH_FACTOR})",
+    )
+    parser.add_argument(
+        "--admission-grow-to-ceiling-when-capped",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="job-resize: when the growth limit stops a job from its best count, grow it as close as allowed "
+        f"instead of using the best count by Jain index (default: {DEFAULT_GROW_TO_CEILING_WHEN_CAPPED})",
+    )
+    parser.add_argument(
+        "--admission-one-sided-dominant-penalty",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="job-resize: treat the dominant starved category's weight as a floor, not an equilibrium "
+        f"(default: {DEFAULT_ONE_SIDED_DOMINANT_PENALTY})",
     )
     parser.add_argument(
         "--enable-priorities",
@@ -186,7 +254,7 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         default=None,
         help="Optional path to a VC quotas CSV (columns: vc, quota_gpus). When provided, each VC's "
         "in-flight GPU count is capped to its quota; jobs that would exceed the cap are held until "
-        "enough VC GPUs free up. Jobs with no matching VC entry are uncapped.",
+        "enough VC GPUs free up. A warning is emitted for VCs with no matching entry (their jobs are uncapped).",
     )
     parser.add_argument(
         "--vc-queues",
@@ -247,6 +315,43 @@ def _load_admission_categories(value: Any) -> dict[str, int | None] | None:
     return load_config(str(path))
 
 
+def _optional_int(value: str | None) -> int | None:
+    """``int(float(value))``, or ``None`` for a missing/blank cell."""
+    return None if value in (None, "") else int(float(value))
+
+
+def _load_admission_recommendations(path: Path) -> dict[str, Recommendation]:
+    """Resolve ``--admission-recommendations``: ``{str(job_id): Recommendation}`` (blank ``target_gpu``: skipped)."""
+    if not path.exists():
+        raise ValueError(f"admission recommendations file not found: {path}")
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        missing = {"job_id", "target_gpu", "recommended_gpus"} - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f"admission recommendations CSV missing required column(s): {', '.join(sorted(missing))}")
+        recommendations: dict[str, Recommendation] = {}
+        for row in reader:
+            if row["target_gpu"] in (None, ""):
+                continue
+            recommended = int(float(row["recommended_gpus"]))
+            if recommended < 1:
+                raise ValueError(
+                    f"admission recommendations: job {row['job_id']!r} has recommended_gpus {recommended} < 1"
+                )
+            nodes = _optional_int(row.get("recommended_nodes"))
+            if nodes is not None and nodes < 1:
+                raise ValueError(f"admission recommendations: job {row['job_id']!r} has recommended_nodes {nodes} < 1")
+            duration = row.get("duration_s")
+            recommendations[str(row["job_id"])] = Recommendation(
+                int(float(row["target_gpu"])),
+                recommended,
+                float(duration) if duration not in (None, "") else None,
+                nodes,
+                _optional_int(row.get("target_nodes")),
+            )
+    return recommendations
+
+
 def _load_vc_quotas(path: Path) -> dict[str, int]:
     """Load a VC quotas CSV (columns: ``vc``, ``quota_gpus``) into ``{vc: gpus}``."""
     quotas: dict[str, int] = {}
@@ -265,10 +370,14 @@ def _load_vc_quotas(path: Path) -> dict[str, int]:
     return quotas
 
 
-def _summary(result: ClusterSimResult) -> dict[str, Any]:
+def _summary(
+    result: ClusterSimResult,
+    recommender_kind: str = "none",
+    client: Any | None = None,
+) -> dict[str, Any]:
     """Per-cluster summary for stdout (JSON-serialisable)."""
     cluster = result.cluster
-    return {
+    summary_dict: dict[str, Any] = {
         "policy": result.policy,
         "n_jobs": cluster.n_jobs,
         "capacity_gpus": cluster.capacity_gpus,
@@ -284,9 +393,20 @@ def _summary(result: ClusterSimResult) -> dict[str, Any]:
         "peak_queue": cluster.peak_queue,
         "dropped": result.dropped,
         "drop_reasons": {str(job_id): reason for job_id, reason in result.drop_reasons.items()},
-        **({"admission": result.admission, "n_resized": cluster.n_resized, "n_halted": cluster.n_halted}
-           if result.admission != Admission.NONE else {}),
     }
+    if result.admission != Admission.NONE:
+        summary_dict["admission"] = result.admission
+        summary_dict["n_resized"] = cluster.n_resized
+        summary_dict["n_halted"] = cluster.n_halted
+        if result.admission == Admission.POLICY_JOB_RESIZE:
+            summary_dict["recommender"] = recommender_kind
+            if recommender_kind == "service" and client is not None:
+                summary_dict["recommender_url"] = client.url
+                summary_dict["recommender_requests"] = client.requests_count
+                summary_dict["recommender_answered"] = client.answered_count
+                summary_dict["recommender_no_recommendation"] = client.no_recommendation_count
+                summary_dict["recommender_fallbacks"] = dict(client.fallbacks)
+    return summary_dict
 
 
 def _round_floats(value: Any, ndigits: int = 2) -> Any:
@@ -304,6 +424,12 @@ def _meta(meta: dict[str, str], column: str, cast: Any = str) -> Any:
     return None if value in (None, "") else cast(value)
 
 
+def _to_finite_float(value: str) -> float | None:
+    """``value`` as a float, or ``None`` if it is NaN or infinite."""
+    parsed = float(value)
+    return parsed if math.isfinite(parsed) else None
+
+
 def _to_int(value: str) -> int:
     return int(float(value))
 
@@ -314,13 +440,57 @@ def _training_params(meta: dict[str, str]) -> dict[str, int | None]:
 
 
 def _resized_details(result: ClusterSimResult, job_metadata: dict[Any, dict[str, str]] | None = None) -> list[dict[str, Any]]:
-    """One entry per job the admission policy resized: the change, and how long the job waited.
+    """One entry per job the admission policy resized or skipped: the change (or skip reason), and how long the job waited.
 
     Floats (durations, waits, Jain indexes and weights) are rounded to 2 decimals for display.
+    Skipped jobs (``resize_skipped=True``) have ``admission_policy.skipped=True`` and no ``new_*`` fields.
     """
     job_metadata = job_metadata or {}
-    return [
-        _round_floats({
+    out: list[dict[str, Any]] = []
+    for job in result.jobs:
+        if not job.resized and not job.resize_skipped:
+            continue
+        train_runtime = _meta(job_metadata.get(job.job_id, {}), "metadata.train_runtime", float)
+        training_time = _meta(job_metadata.get(job.job_id, {}), "metadata.training_time_seconds", _to_finite_float)
+
+        admission_policy_dict: dict[str, Any] = {}
+        admission_policy_dict["recommendation_source"] = job.recommendation_source
+        if job.recommendation_fallback_reason:
+            admission_policy_dict["recommendation_fallback_reason"] = job.recommendation_fallback_reason
+        admission_policy_dict["target_gpu"] = job.target_gpu  # GPU count the policy picked under its limits
+        admission_policy_dict["target_nodes"] = job.target_nodes
+        admission_policy_dict["admission_time_s"] = job.admission_time_s
+
+        if job.resize_skipped:
+            admission_policy_dict["skipped"] = True
+        else:
+            # Both scale like the duration: orig value * new_duration_s / orig_duration_s.
+            new_train_runtime = (
+                train_runtime * job.runtime_s / job.orig_duration_s
+                if train_runtime is not None and job.orig_duration_s > 0
+                else None
+            )
+            new_training_time = (
+                training_time * job.runtime_s / job.orig_duration_s
+                if training_time is not None and job.orig_duration_s > 0
+                else None
+            )
+            if job.recommendation_used:
+                admission_policy_dict["recommendation_used"] = True
+            admission_policy_dict.update({
+                "resize": "up" if job.gpus > job.orig_gpus else "down",  # up: more GPUs, down: fewer
+                "capped_reason": job.capped_reason,  # min_gpus | growth_limit | recommended | none
+                "new_category": job.category,
+                "new_gpus": job.gpus,
+                "new_nodes": len(job.nodes),
+                "new_train_runtime": new_train_runtime,
+                "new_training_time_seconds": new_training_time,
+                "new_duration_s": job.runtime_s,
+            })
+        # every option the policy considered, best Jain index first (last key of the admission policy)
+        admission_policy_dict["targets_by_fairness"] = [dataclasses.asdict(t) for t in job.targets_by_fairness]
+
+        entry: dict[str, Any] = {
             "job_id": job.job_id,
             "training": {
                 **_training_params(job_metadata.get(job.job_id, {})),
@@ -334,19 +504,17 @@ def _resized_details(result: ClusterSimResult, job_metadata: dict[Any, dict[str,
                 "category": job.orig_category,
             },
             "output": {
-                "train_runtime": _meta(job_metadata.get(job.job_id, {}), "metadata.train_runtime", float),
+                "train_runtime": train_runtime,
                 "duration_s": job.orig_duration_s,
+                "training_time_seconds": training_time,
             },
-            "admission_policy": {
-                "resize": "up" if job.gpus > job.orig_gpus else "down",  # up: more GPUs, down: fewer
-                "capped_reason": job.capped_reason,  # min_gpus | growth_limit | none
-                "target_gpu": job.target_gpu,  # best GPU count with no limit at all
-                "admission_time_s": job.admission_time_s,
-                "new_category": job.category,
-                "new_gpus": job.gpus,
-                "new_nodes": len(job.nodes),
-                "new_duration_s": job.runtime_s,
-            },
+            "admission_policy": admission_policy_dict,
+        }
+        if not job.resize_skipped and job.recommendation_linear_estimate is not None:
+            entry["estimations_linear"] = {
+                "est_duration_linear_s": job.recommendation_linear_estimate,
+            }
+        entry.update({
             "wait_s": job.wait_s,
             "queue_time_s": job.queue_time_s,
             "total_wait_s": job.total_wait_s,
@@ -357,9 +525,8 @@ def _resized_details(result: ClusterSimResult, job_metadata: dict[Any, dict[str,
             "jain_index": job.jain_index,  # weighted Jain index with the new GPU count
             "jain_weights": job.jain_weights,  # category -> weight at that moment
         })
-        for job in result.jobs
-        if job.resized
-    ]
+        out.append(_round_floats(entry))
+    return out
 
 
 def _halted_details(result: ClusterSimResult, job_metadata: dict[Any, dict[str, str]] | None = None) -> list[dict[str, Any]]:
@@ -385,6 +552,9 @@ def _halted_details(result: ClusterSimResult, job_metadata: dict[Any, dict[str, 
             "output": {
                 "train_runtime": _meta(job_metadata.get(job.job_id, {}), "metadata.train_runtime", float),
                 "duration_s": job.runtime_s,
+                "training_time_seconds": _meta(
+                    job_metadata.get(job.job_id, {}), "metadata.training_time_seconds", _to_finite_float
+                ),
             },
             "admission_policy": {
                 "halted_by_category": job.halted_by,  # dominant starved category when the job was halted
@@ -507,13 +677,50 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         jobs = _load_jobs(jobs_path)
         job_metadata: dict[Any, dict[str, str]] = {
-            job["job_id"]: job.pop("metadata")
+            job["job_id"]: job.get("metadata", {})
             for job in jobs
             if "metadata" in job and "job_id" in job
         }
         node_capacities = parse_node_capacities(args.node_capacities) if args.node_capacities else None
         vc_quotas = _load_vc_quotas(Path(args.vc_quotas).expanduser()) if args.vc_quotas else None
         admission_categories = _load_admission_categories(args.admission_categories)
+        if args.admission_recommendations and args.admission_recommender_url:
+            parser.error("--admission-recommendations and --admission-recommender-url are mutually exclusive")
+        if args.admission_recommendations and args.admission_policy != Admission.POLICY_JOB_RESIZE:
+            parser.error("--admission-recommendations needs --admission-policy job-resize")
+        if args.admission_recommender_url and args.admission_policy != Admission.POLICY_JOB_RESIZE:
+            parser.error("--admission-recommender-url needs --admission-policy job-resize")
+
+        admission_recommendations = (
+            _load_admission_recommendations(Path(args.admission_recommendations).expanduser())
+            if args.admission_recommendations else None
+        )
+        recommender_client = None
+        recommender_kind = "none"
+        if args.admission_recommender_url:
+            from kavier.sdk.cluster.core.recommender import RecommendationClient
+
+            required_meta = {"metadata.model_name", "metadata.method", "metadata.tokens_per_sample", "metadata.batch_size"}
+            has_any_required_meta = any(
+                any(col in meta for col in required_meta)
+                for meta in job_metadata.values()
+            )
+            if not has_any_required_meta and jobs:
+                raise ValueError(
+                    "admission recommender enabled but trace has no required metadata columns "
+                    "(metadata.model_name, metadata.method, metadata.tokens_per_sample, metadata.batch_size)"
+                )
+
+            recommender_client = RecommendationClient(
+                url=args.admission_recommender_url,
+                timeout_s=args.admission_recommender_timeout_s,
+                on_error=args.admission_recommender_on_error,
+            )
+            recommender_client.check_service()
+            recommender_kind = "service"
+        elif admission_recommendations is not None:
+            recommender_kind = "file"
+
         result = schedule(
             jobs,
             policy=args.policy,
@@ -528,14 +735,20 @@ def main(argv: Sequence[str] | None = None) -> None:
             vc_quotas=vc_quotas,
             vc_queues=args.vc_queues,
             admission=args.admission_policy,
-            admission_threshold_s=args.admission_threshold_s,
-            admission_period_s=args.admission_period_s,
+            admission_base_threshold_s=args.admission_base_threshold_s,
             admission_categories=admission_categories,
+            admission_recommendations=admission_recommendations,
+            admission_recommend=recommender_client.recommend if recommender_client else None,
+            admission_dominant_share=args.admission_dominant_share,
+            admission_percentile=args.admission_percentile,
+            admission_max_growth_factor=args.admission_max_growth_factor,
+            admission_grow_to_ceiling_when_capped=args.admission_grow_to_ceiling_when_capped,
+            admission_one_sided_dominant_penalty=args.admission_one_sided_dominant_penalty,
         )
-    except (ValueError, KeyError) as exc:
+    except (ValueError, KeyError, RuntimeError) as exc:
         parser.error(str(exc))
 
-    print(json.dumps(_summary(result), indent=2))
+    print(json.dumps(_summary(result, recommender_kind=recommender_kind, client=recommender_client), indent=2))
     if args.out:
         out_path = Path(args.out).expanduser()
         _write_per_job(result, out_path, job_metadata, jobs)

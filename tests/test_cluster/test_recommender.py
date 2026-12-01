@@ -1,0 +1,509 @@
+"""Unit and integration tests for RecommendationClient and recommendation service contract."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Any
+from urllib.parse import urlparse
+
+import pytest
+
+from kavier.sdk.cluster.core.admission import FairnessSpec
+from kavier.sdk.cluster.core.recommender import (
+    MAX_BODY_BYTES,
+    Recommendation,
+    RecommendationClient,
+    RecommendationRequest,
+    _validate_loopback_url,
+)
+
+
+class _FakeServiceHandler(BaseHTTPRequestHandler):
+    """Configurable fake HTTP handler for testing RecommendationClient."""
+
+    # Handlers can set these on the server instance
+    # server.health_status = 200, server.health_body = {"status": "ok"}
+    # server.recommend_responses = [ ... ] or handler function
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass  # Suppress logging in tests
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            status = getattr(self.server, "health_status", 200)
+            body = getattr(self.server, "health_body", {"status": "ok"})
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if isinstance(body, (dict, list)):
+                self.wfile.write(json.dumps(body).encode("utf-8"))
+            elif isinstance(body, bytes):
+                self.wfile.write(body)
+            elif isinstance(body, str):
+                self.wfile.write(body.encode("utf-8"))
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self) -> None:
+        if getattr(self.server, "delay_s", 0) > 0:
+            time.sleep(self.server.delay_s)
+
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/recommend")
+            self.end_headers()
+            return
+
+        if self.path == "/recommend":
+            content_length = int(self.headers.get("Content-Length", 0))
+            req_body = self.rfile.read(content_length)
+            try:
+                parsed_json = json.loads(req_body.decode("utf-8"))
+            except Exception:
+                parsed_json = None
+
+            if hasattr(self.server, "received_requests"):
+                self.server.received_requests.append((parsed_json, req_body))
+
+            custom_handler = getattr(self.server, "recommend_handler", None)
+            if custom_handler:
+                status, headers, resp_body = custom_handler(parsed_json, req_body)
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                if isinstance(resp_body, bytes):
+                    self.wfile.write(resp_body)
+                elif isinstance(resp_body, str):
+                    self.wfile.write(resp_body.encode("utf-8"))
+                elif isinstance(resp_body, (dict, list)):
+                    self.wfile.write(json.dumps(resp_body).encode("utf-8"))
+                return
+
+            status = getattr(self.server, "recommend_status", 200)
+            body = getattr(self.server, "recommend_body", {
+                "job_id": parsed_json.get("job_id") if parsed_json else "test",
+                "recommended": True,
+                "gpus": 32,
+                "nodes": 4,
+                "est_duration_s": 28249.88,
+                "est_duration_linear_s": 7800.5,
+            })
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if isinstance(body, (dict, list)):
+                self.wfile.write(json.dumps(body).encode("utf-8"))
+            elif isinstance(body, bytes):
+                self.wfile.write(body)
+            elif isinstance(body, str):
+                self.wfile.write(body.encode("utf-8"))
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+@pytest.fixture
+def fake_service():
+    """Starts a fake recommendation service on 127.0.0.1:0 in a daemon thread."""
+    server = HTTPServer(("127.0.0.1", 0), _FakeServiceHandler)
+    server.received_requests = []
+    server.delay_s = 0
+    server.health_status = 200
+    server.health_body = {"status": "ok"}
+    port = server.server_address[1]
+    url = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    server.url = url
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def _valid_request(
+    job_id: str = "fa814613-3233-48a2-9969-2e1684b0f22f.yaml",
+    direction: str = "up",
+    orig_gpus: int = 8,
+    orig_nodes: int = 1,
+    target_gpus: int | None = 64,
+    target_nodes: int | None = 8,
+    train_runtime_s: float | None = 3993.77,
+    duration_s: float = 31202.0,
+    training: dict[str, Any] | None = None,
+    training_time_s: float | None = None,
+) -> RecommendationRequest:
+    if training is None:
+        training = {
+            "model_name": "granite-3.1-8b-instruct",
+            "method": "full",
+            "tokens_per_sample": 20000,
+            "batch_size": 8,
+            "per_device_batch_size": 1,
+        }
+    return RecommendationRequest(
+        job_id=job_id,
+        direction=direction,  # type: ignore[arg-type]
+        training=training,
+        orig_gpus=orig_gpus,
+        orig_nodes=orig_nodes,
+        target_gpus=target_gpus,
+        target_nodes=target_nodes,
+        train_runtime_s=train_runtime_s,
+        duration_s=duration_s,
+        training_time_s=training_time_s,
+    )
+
+
+# ---------------------------------------------------------------- URL & init validation
+
+
+def test_url_validation() -> None:
+    assert _validate_loopback_url("http://127.0.0.1:8765") == "http://127.0.0.1:8765"
+    assert _validate_loopback_url("http://localhost:8765/") == "http://localhost:8765"
+    assert _validate_loopback_url("http://[::1]:8765") == "http://[::1]:8765"
+
+    with pytest.raises(ValueError, match="scheme"):
+        _validate_loopback_url("https://127.0.0.1:8765")
+
+    with pytest.raises(ValueError, match="loopback"):
+        _validate_loopback_url("http://example.com:8765")
+
+    with pytest.raises(ValueError, match="invalid"):
+        _validate_loopback_url("")
+
+
+def test_client_init_validation() -> None:
+    with pytest.raises(ValueError, match="timeout_s"):
+        RecommendationClient("http://127.0.0.1:8765", timeout_s=0)
+    with pytest.raises(ValueError, match="on_error"):
+        RecommendationClient("http://127.0.0.1:8765", on_error="bogus")  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------- preflight check_service
+
+
+def test_check_service_success(fake_service) -> None:
+    client = RecommendationClient(fake_service.url)
+    client.check_service()
+
+
+def test_check_service_unreachable() -> None:
+    # Port 1 is not open
+    client = RecommendationClient("http://127.0.0.1:1", timeout_s=0.5)
+    with pytest.raises(RuntimeError, match="not reachable"):
+        client.check_service()
+
+
+def test_check_service_bad_status(fake_service) -> None:
+    fake_service.health_status = 500
+    client = RecommendationClient(fake_service.url)
+    with pytest.raises(RuntimeError, match="500"):
+        client.check_service()
+
+
+def test_check_service_invalid_body(fake_service) -> None:
+    fake_service.health_body = {"status": "error"}
+    client = RecommendationClient(fake_service.url)
+    with pytest.raises(RuntimeError, match="invalid health response"):
+        client.check_service()
+
+
+# ---------------------------------------------------------------- request formatting & response parsing
+
+
+def test_successful_recommendation(fake_service) -> None:
+    client = RecommendationClient(fake_service.url)
+    req = _valid_request()
+    rec = client.recommend(req)
+
+    assert rec == Recommendation(
+        gpus=32,
+        nodes=4,
+        duration_s=28249.88,
+        est_duration_linear_s=7800.5,
+    )
+    assert client.requests_count == 1
+    assert client.answered_count == 1
+    assert client.no_recommendation_count == 0
+    assert sum(client.fallbacks.values()) == 0
+
+    # Verify request payload shape sent over HTTP
+    assert len(fake_service.received_requests) == 1
+    payload, raw = fake_service.received_requests[0]
+    assert payload == {
+        "job_id": "fa814613-3233-48a2-9969-2e1684b0f22f.yaml",
+        "training": {
+            "model_name": "granite-3.1-8b-instruct",
+            "method": "full",
+            "tokens_per_sample": 20000,
+            "batch_size": 8,
+            "per_device_batch_size": 1,
+        },
+        "resources": {"gpus": 8, "nodes": 1},
+        "output": {"train_runtime": 3993.77, "duration_s": 31202.0, "training_time_seconds": None},
+        "admission_policy": {"resize": "up", "new_gpus": 64, "new_nodes": 8},
+    }
+
+
+def test_training_time_seconds_sent_in_output(fake_service) -> None:
+    client = RecommendationClient(fake_service.url)
+    client.recommend(_valid_request(training_time_s=31030.25856))
+    output = fake_service.received_requests[0][0]["output"]
+    assert output == {"train_runtime": 3993.77, "duration_s": 31202.0, "training_time_seconds": 31030.25856}
+
+
+def test_down_direction_request_shape(fake_service) -> None:
+    client = RecommendationClient(fake_service.url)
+    req = _valid_request(
+        direction="down",
+        orig_gpus=16,
+        target_gpus=None,
+        target_nodes=None,
+    )
+    fake_service.recommend_body = {
+        "job_id": req.job_id,
+        "recommended": True,
+        "gpus": 4,
+        "nodes": 1,
+        "est_duration_s": None,
+        "est_duration_linear_s": None,
+    }
+    rec = client.recommend(req)
+    assert rec == Recommendation(gpus=4, nodes=1, duration_s=None, est_duration_linear_s=None)
+
+    payload = fake_service.received_requests[0][0]
+    assert payload["admission_policy"] == {"resize": "down"}
+
+
+def test_down_direction_with_target_gpus_included_in_payload(fake_service) -> None:
+    """When target_gpus/target_nodes are set for a down resize, they appear in the payload."""
+    client = RecommendationClient(fake_service.url)
+    req = _valid_request(
+        direction="down",
+        orig_gpus=16,
+        target_gpus=8,
+        target_nodes=1,
+    )
+    fake_service.recommend_body = {
+        "job_id": req.job_id,
+        "recommended": True,
+        "gpus": 8,
+        "nodes": 1,
+        "est_duration_s": None,
+        "est_duration_linear_s": None,
+    }
+    client.recommend(req)
+    payload = fake_service.received_requests[0][0]
+    assert payload["admission_policy"] == {"resize": "down", "target_gpu": 8, "target_nodes": 1}
+
+
+def test_targets_by_fairness_included_in_payload_when_set(fake_service) -> None:
+    client = RecommendationClient(fake_service.url)
+    req = _valid_request(direction="down", orig_gpus=16, target_gpus=8, target_nodes=1)
+    req = dataclasses.replace(req, targets_by_fairness=(FairnessSpec(8, 1, 0.9), FairnessSpec(4, 1, 0.8)))
+    fake_service.recommend_body = {"job_id": req.job_id, "recommended": True, "gpus": 8, "nodes": 1}
+    client.recommend(req)
+    payload = fake_service.received_requests[0][0]
+    assert payload["admission_policy"]["targets_by_fairness"] == [
+        {"gpus": 8, "nodes": 1, "jain_index": 0.9},
+        {"gpus": 4, "nodes": 1, "jain_index": 0.8},
+    ]
+
+
+def test_optional_per_device_batch_size_omitted_when_none(fake_service) -> None:
+    client = RecommendationClient(fake_service.url)
+    training = {
+        "model_name": "granite-3.1-8b-instruct",
+        "method": "full",
+        "tokens_per_sample": 20000,
+        "batch_size": 8,
+    }
+    req = _valid_request(training=training)
+    client.recommend(req)
+    payload = fake_service.received_requests[0][0]
+    assert "per_device_batch_size" not in payload["training"]
+
+
+def test_null_train_runtime_s(fake_service) -> None:
+    client = RecommendationClient(fake_service.url)
+    req = _valid_request(train_runtime_s=None)
+    fake_service.recommend_body = {
+        "job_id": req.job_id,
+        "recommended": True,
+        "gpus": 16,
+        "nodes": 2,
+        "est_duration_s": None,
+        "est_duration_linear_s": None,
+    }
+    rec = client.recommend(req)
+    assert rec.duration_s is None
+    payload = fake_service.received_requests[0][0]
+    assert payload["output"]["train_runtime"] is None
+
+
+def test_recommended_false_returns_none_in_both_modes(fake_service) -> None:
+    fake_service.recommend_body = {
+        "job_id": "job1",
+        "recommended": False,
+    }
+    # fail mode
+    client_fail = RecommendationClient(fake_service.url, on_error="fail")
+    assert client_fail.recommend(_valid_request()) is None
+    assert client_fail.no_recommendation_count == 1
+    assert client_fail.last_fallback_reason == "no-recommendation"
+
+    # fallback mode
+    client_fallback = RecommendationClient(fake_service.url, on_error="fallback")
+    assert client_fallback.recommend(_valid_request()) is None
+    assert client_fallback.no_recommendation_count == 1
+    assert client_fallback.last_fallback_reason == "no-recommendation"
+
+
+# ---------------------------------------------------------------- error handling table (Section 2.3)
+
+
+def test_http_400_always_aborts_with_service_error(fake_service) -> None:
+    fake_service.recommend_status = 400
+    fake_service.recommend_body = {"error": "invalid request: unknown model"}
+
+    for on_error in ("fail", "fallback"):
+        client = RecommendationClient(fake_service.url, on_error=on_error)  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="invalid request: unknown model"):
+            client.recommend(_valid_request())
+
+
+def test_http_404_always_aborts(fake_service) -> None:
+    fake_service.recommend_status = 404
+    fake_service.recommend_body = "Not found"
+
+    for on_error in ("fail", "fallback"):
+        client = RecommendationClient(fake_service.url, on_error=on_error)  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="HTTP 404"):
+            client.recommend(_valid_request())
+
+
+def test_http_500_service_error(fake_service) -> None:
+    fake_service.recommend_status = 500
+    fake_service.recommend_body = {"error": "the recommender failed"}
+
+    client_fail = RecommendationClient(fake_service.url, on_error="fail")
+    with pytest.raises(RuntimeError, match="service-error"):
+        client_fail.recommend(_valid_request())
+
+    client_fallback = RecommendationClient(fake_service.url, on_error="fallback")
+    assert client_fallback.recommend(_valid_request()) is None
+    assert client_fallback.fallbacks["service-error"] == 1
+    assert client_fallback.last_fallback_reason == "service-error"
+
+
+def test_timeout_error(fake_service) -> None:
+    fake_service.delay_s = 0.5
+
+    client_fail = RecommendationClient(fake_service.url, timeout_s=0.1, on_error="fail")
+    with pytest.raises(RuntimeError, match="timeout"):
+        client_fail.recommend(_valid_request())
+
+    client_fallback = RecommendationClient(fake_service.url, timeout_s=0.1, on_error="fallback")
+    assert client_fallback.recommend(_valid_request()) is None
+    assert client_fallback.fallbacks["timeout"] == 1
+    assert client_fallback.last_fallback_reason == "timeout"
+
+
+def test_connection_unavailable() -> None:
+    # Port 1 is not open
+    client_fail = RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fail")
+    with pytest.raises(RuntimeError, match="unavailable"):
+        client_fail.recommend(_valid_request())
+
+    client_fallback = RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fallback")
+    assert client_fallback.recommend(_valid_request()) is None
+    assert client_fallback.fallbacks["unavailable"] == 1
+    assert client_fallback.last_fallback_reason == "unavailable"
+
+
+@pytest.mark.parametrize(
+    "bad_body",
+    [
+        "not json at all",
+        [1, 2, 3],  # JSON array instead of object
+        {"job_id": "x"},  # missing 'recommended' boolean
+        {"job_id": "x", "recommended": "true"},  # recommended is string, not bool
+        {"job_id": "x", "recommended": True, "gpus": 0},  # gpus < 1
+        {"job_id": "x", "recommended": True, "gpus": True},  # gpus is bool
+        {"job_id": "x", "recommended": True, "gpus": 8, "nodes": 0},  # nodes < 1
+        {"job_id": "x", "recommended": True, "gpus": 8, "est_duration_s": -10},  # negative duration
+        {"job_id": "x", "recommended": True, "gpus": 8, "est_duration_s": "fast"},
+    ],
+)
+def test_invalid_answer_handling(fake_service, bad_body) -> None:
+    fake_service.recommend_body = bad_body
+
+    client_fail = RecommendationClient(fake_service.url, on_error="fail")
+    with pytest.raises(RuntimeError, match="invalid-answer"):
+        client_fail.recommend(_valid_request())
+
+    client_fallback = RecommendationClient(fake_service.url, on_error="fallback")
+    assert client_fallback.recommend(_valid_request()) is None
+    assert client_fallback.fallbacks["invalid-answer"] == 1
+    assert client_fallback.last_fallback_reason == "invalid-answer"
+
+
+def test_oversized_response_body(fake_service) -> None:
+    fake_service.recommend_body = "x" * (MAX_BODY_BYTES + 10)
+
+    client_fail = RecommendationClient(fake_service.url, on_error="fail")
+    with pytest.raises(RuntimeError, match="invalid-answer"):
+        client_fail.recommend(_valid_request())
+
+    client_fallback = RecommendationClient(fake_service.url, on_error="fallback")
+    assert client_fallback.recommend(_valid_request()) is None
+    assert client_fallback.fallbacks["invalid-answer"] == 1
+
+
+# ---------------------------------------------------------------- missing attributes validation (Section 2.5)
+
+
+@pytest.mark.parametrize(
+    "kw,missing_field",
+    [
+        ({"job_id": ""}, "job_id"),
+        ({"direction": "sideways"}, "direction"),
+        ({"orig_gpus": 0}, "orig_gpus"),
+        ({"orig_nodes": 0}, "orig_nodes"),
+        ({"duration_s": -1}, "duration_s"),
+        ({"training": {"method": "f", "tokens_per_sample": 100, "batch_size": 8}}, "training.model_name"),
+        ({"training": {"model_name": "m", "tokens_per_sample": 100, "batch_size": 8}}, "training.method"),
+        ({"training": {"model_name": "m", "method": "f", "batch_size": 8}}, "training.tokens_per_sample"),
+        ({"training": {"model_name": "m", "method": "f", "tokens_per_sample": 100}}, "training.batch_size"),
+        ({"direction": "up", "target_gpus": None}, "target_gpus"),
+        ({"direction": "up", "target_nodes": None}, "target_nodes"),
+    ],
+)
+def test_missing_required_request_field_aborts(fake_service, kw, missing_field) -> None:
+    req_kwargs = {
+        "job_id": "test-job",
+        "direction": "up",
+        "training": {"model_name": "m", "method": "f", "tokens_per_sample": 100, "batch_size": 8},
+        "orig_gpus": 8,
+        "orig_nodes": 1,
+        "target_gpus": 32,
+        "target_nodes": 4,
+        "train_runtime_s": 100.0,
+        "duration_s": 500.0,
+    }
+    req_kwargs.update(kw)
+    req = RecommendationRequest(**req_kwargs)
+
+    for on_error in ("fail", "fallback"):
+        client = RecommendationClient(fake_service.url, on_error=on_error)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match=missing_field):
+            client.recommend(req)
+
+    # Confirm no request was sent over HTTP
+    assert len(fake_service.received_requests) == 0

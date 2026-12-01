@@ -103,9 +103,9 @@ wider — waiting until such a placement is free rather than fragmenting across 
 
 **Admission policy (optional).** By default every job runs exactly as submitted. `--admission-policy
 job-resize` (or `job-halt`) adds a policy that acts on each newly-submitted job. Jobs are grouped by GPU count into
-categories (table below). Every `--admission-period-s` (5 s) the policy takes the p90 of the queue time of
-the pending jobs of each category; once any category exceeds `--admission-threshold-s` (default 1800 =
-30 min) it switches on, records the dominant starved category, with each category's weight set to its share of the summed p90 queue time.
+categories (table below). At every job arrival the policy takes the p90 (`--admission-percentile`, default 90) of the queue time of
+the pending jobs of each category; once any category exceeds its threshold (`--admission-base-threshold-s`, default 10 s,
+times the category's upper GPU bound, so bigger jobs may wait longer) it switches on, records the dominant starved category, with each category's weight set to its share of the summed p90 queue time.
 
 With `job-resize`, each arriving job's GPU count is replaced by the count that maximises the weighted Jain fairness index of the GPUs allocated to
 the categories (pending + running). The count is at most 2× the requested GPUs and never exceeds the cluster
@@ -132,7 +132,7 @@ passed with `--admission-categories`. Names are free-form and the number of cate
 ```yaml
 # run.yaml  (kavier cluster --jobs jobs.csv --num-nodes 4 --node-gpus 8 --config run.yaml)
 admission_policy: job-resize
-admission_threshold_s: 1800
+admission_base_threshold_s: 300
 admission_categories:
   XS: 2
   S: 8
@@ -151,7 +151,7 @@ that actually ran, i.e. the new one):
 | `orig_duration_s` / `new_duration_s` | Duration before vs. after rescaling (equal when not resized) |
 | `orig_category` / `new_category` | Job category before vs. after |
 
-The stdout summary also reports `admission`, `n_resized` and `n_resized_details` (one entry per resized job: original and new category, original and new GPUs and duration, queue time, wait behind jobs, wait for GPUs, queue length at submit, `jain_index_before` and `jain_index`, the weighted Jain index with the original and the new GPU count, and `target_gpu`, the best GPU count with no limit at all, `capped_reason` (`min_gpus`, `growth_limit`, `cluster_or_vc_limit` or `none`: what kept the job from its target), `jain_weights`, a dict of category to weight for the categories with weight above 0, all at the moment of resizing; floats are rounded to 2 decimals).
+The stdout summary also reports `admission`, `n_resized` and `n_resized_details` (one entry per resized job: original and new category, original and new GPUs and duration, queue time, wait behind jobs, wait for GPUs, queue length at submit, `jain_index_before` and `jain_index`, the weighted Jain index with the original and the new GPU count, and `target_gpu`, the GPU count the policy picked under its limits (growth cap, `min_gpus`; before any recommendation), `capped_reason` (`min_gpus`, `growth_limit`, `cluster_or_vc_limit` or `none`: what kept the job from its target), `jain_weights`, a dict of category to weight for the categories with weight above 0, all at the moment of resizing; floats are rounded to 2 decimals).
 
 The cluster is a homogeneous `--num-nodes × --node-gpus` datacenter (both required). Per-job results go
 to `--out` (CSV). The output contains all input columns plus the following:

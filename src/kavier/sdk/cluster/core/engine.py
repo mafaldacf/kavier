@@ -19,7 +19,7 @@ import math
 from collections.abc import Callable, Iterator, Sequence
 from typing import NamedTuple
 
-from kavier.sdk.cluster.core.admission import BaseAdmission, resized_nodes
+from kavier.sdk.cluster.core.admission import BaseAdmission
 from kavier.sdk.cluster.vocab import Oversized
 
 # Tuning switch for ``Placement.fairshare_delay_s`` (see :class:`Placement`). Fair-share delay is the
@@ -555,7 +555,7 @@ def _admit_halt(
     queue ahead of ``arrivals``); while it is on, the ``arrivals`` it rejects are held back (halted) and
     the rest are ``admitted``. Rows are ``(idx, submit, gpus, ...)``.
     """
-    admission.refresh(now, queued)
+    admission.check_starvation(now, queued)
     released = admission.release_halted(now)
     admitted = []
     for row in arrivals:
@@ -595,7 +595,7 @@ def _admit_fcfs_halt(
     now = order[-1][1] if order else 0.0
     while admission.halted_queue:
         events = [t for _, start, end, _ in log for t in (start, end) if t > now]
-        now = min(events) if events else now + admission.period_s
+        now = min(events) if events else now  # nothing pending: a refresh at ``now`` switches the policy off
         released, _ = _admit_halt(admission, now, pending_at(now), [])
         for job in released:
             yield job, now
@@ -648,7 +648,7 @@ def _admit_backfill(
         job_by_idx[row[0]] = job_by_idx[row[0]]._replace(gpus=new_gpus, duration_s=new_duration)
         row = row[:2] + (new_gpus,) + row[3:-1] + (new_duration,)
         if consolidated:
-            row = row[:3] + (resized_nodes(row[3], new_gpus, empty),) + row[4:]
+            row = row[:3] + (admission.nodes_after_admit(row[0], row[3], new_gpus, empty),) + row[4:]
         pending[pos] = row
 
 
@@ -904,7 +904,7 @@ def run_fcfs_consolidated(
                 admission, admitted_log, ready, index, gpus, duration,
                 _consolidated_feasible(empty, nodes, node_gpus, job_by_idx[index], vc_quotas),
             )
-            nodes = resized_nodes(nodes, gpus, empty)
+            nodes = admission.nodes_after_admit(index, nodes, gpus, empty)
             job_by_idx[index] = job_by_idx[index]._replace(gpus=gpus, duration_s=duration)
         start = max(ready, last_start)  # FCFS: never start before the previous job
         # release all jobs that finish by `start`
