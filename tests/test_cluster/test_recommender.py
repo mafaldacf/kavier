@@ -12,7 +12,6 @@ from urllib.parse import urlparse
 
 import pytest
 
-from kavier.sdk.cluster.core.admission import FairnessSpec
 from kavier.sdk.cluster.core.recommender import (
     MAX_BODY_BYTES,
     Recommendation,
@@ -55,11 +54,11 @@ class _FakeServiceHandler(BaseHTTPRequestHandler):
 
         if self.path == "/redirect":
             self.send_response(302)
-            self.send_header("Location", "/recommend")
+            self.send_header("Location", "/duration")
             self.end_headers()
             return
 
-        if self.path == "/recommend":
+        if self.path == "/duration":
             content_length = int(self.headers.get("Content-Length", 0))
             req_body = self.rfile.read(content_length)
             try:
@@ -128,7 +127,6 @@ def fake_service():
 
 def _valid_request(
     job_id: str = "fa814613-3233-48a2-9969-2e1684b0f22f.yaml",
-    direction: str = "up",
     orig_gpus: int = 8,
     orig_nodes: int = 1,
     target_gpus: int | None = 64,
@@ -148,7 +146,6 @@ def _valid_request(
         }
     return RecommendationRequest(
         job_id=job_id,
-        direction=direction,  # type: ignore[arg-type]
         training=training,
         orig_gpus=orig_gpus,
         orig_nodes=orig_nodes,
@@ -247,7 +244,7 @@ def test_successful_recommendation(fake_service) -> None:
         },
         "resources": {"gpus": 8, "nodes": 1},
         "output": {"train_runtime": 3993.77, "duration_s": 31202.0, "training_time_seconds": None},
-        "admission_policy": {"resize": "up", "new_gpus": 64, "new_nodes": 8},
+        "admission_policy": {"new_gpus": 64, "new_nodes": 8},
     }
 
 
@@ -258,62 +255,14 @@ def test_training_time_seconds_sent_in_output(fake_service) -> None:
     assert output == {"train_runtime": 3993.77, "duration_s": 31202.0, "training_time_seconds": 31030.25856}
 
 
-def test_down_direction_request_shape(fake_service) -> None:
+def test_throughputs_sent_when_set(fake_service) -> None:
     client = RecommendationClient(fake_service.url)
-    req = _valid_request(
-        direction="down",
-        orig_gpus=16,
-        target_gpus=None,
-        target_nodes=None,
-    )
-    fake_service.recommend_body = {
-        "job_id": req.job_id,
-        "recommended": True,
-        "gpus": 4,
-        "nodes": 1,
-        "est_duration_s": None,
-        "est_duration_linear_s": None,
-    }
-    rec = client.recommend(req)
-    assert rec == Recommendation(gpus=4, nodes=1, duration_s=None, est_duration_linear_s=None)
-
+    client.recommend(dataclasses.replace(_valid_request(), new_throughput=56.5, orig_throughput=20.0))
     payload = fake_service.received_requests[0][0]
-    assert payload["admission_policy"] == {"resize": "down"}
-
-
-def test_down_direction_with_target_gpus_included_in_payload(fake_service) -> None:
-    """When target_gpus/target_nodes are set for a down resize, they appear in the payload."""
-    client = RecommendationClient(fake_service.url)
-    req = _valid_request(
-        direction="down",
-        orig_gpus=16,
-        target_gpus=8,
-        target_nodes=1,
-    )
-    fake_service.recommend_body = {
-        "job_id": req.job_id,
-        "recommended": True,
-        "gpus": 8,
-        "nodes": 1,
-        "est_duration_s": None,
-        "est_duration_linear_s": None,
-    }
-    client.recommend(req)
-    payload = fake_service.received_requests[0][0]
-    assert payload["admission_policy"] == {"resize": "down", "target_gpu": 8, "target_nodes": 1}
-
-
-def test_targets_by_fairness_included_in_payload_when_set(fake_service) -> None:
-    client = RecommendationClient(fake_service.url)
-    req = _valid_request(direction="down", orig_gpus=16, target_gpus=8, target_nodes=1)
-    req = dataclasses.replace(req, targets_by_fairness=(FairnessSpec(8, 1, 0.9), FairnessSpec(4, 1, 0.8)))
-    fake_service.recommend_body = {"job_id": req.job_id, "recommended": True, "gpus": 8, "nodes": 1}
-    client.recommend(req)
-    payload = fake_service.received_requests[0][0]
-    assert payload["admission_policy"]["targets_by_fairness"] == [
-        {"gpus": 8, "nodes": 1, "jain_index": 0.9},
-        {"gpus": 4, "nodes": 1, "jain_index": 0.8},
-    ]
+    assert (payload["new_throughput"], payload["orig_throughput"]) == (56.5, 20.0)
+    client.recommend(_valid_request())
+    assert "new_throughput" not in fake_service.received_requests[1][0]
+    assert "orig_throughput" not in fake_service.received_requests[1][0]
 
 
 def test_optional_per_device_batch_size_omitted_when_none(fake_service) -> None:
@@ -473,7 +422,6 @@ def test_oversized_response_body(fake_service) -> None:
     "kw,missing_field",
     [
         ({"job_id": ""}, "job_id"),
-        ({"direction": "sideways"}, "direction"),
         ({"orig_gpus": 0}, "orig_gpus"),
         ({"orig_nodes": 0}, "orig_nodes"),
         ({"duration_s": -1}, "duration_s"),
@@ -481,14 +429,13 @@ def test_oversized_response_body(fake_service) -> None:
         ({"training": {"model_name": "m", "tokens_per_sample": 100, "batch_size": 8}}, "training.method"),
         ({"training": {"model_name": "m", "method": "f", "batch_size": 8}}, "training.tokens_per_sample"),
         ({"training": {"model_name": "m", "method": "f", "tokens_per_sample": 100}}, "training.batch_size"),
-        ({"direction": "up", "target_gpus": None}, "target_gpus"),
-        ({"direction": "up", "target_nodes": None}, "target_nodes"),
+        ({"target_gpus": None}, "target_gpus"),
+        ({"target_nodes": None}, "target_nodes"),
     ],
 )
 def test_missing_required_request_field_aborts(fake_service, kw, missing_field) -> None:
     req_kwargs = {
         "job_id": "test-job",
-        "direction": "up",
         "training": {"model_name": "m", "method": "f", "tokens_per_sample": 100, "batch_size": 8},
         "orig_gpus": 8,
         "orig_nodes": 1,

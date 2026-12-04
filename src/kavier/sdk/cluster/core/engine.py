@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import heapq
 import math
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
 from kavier.sdk.cluster.core.admission import BaseAdmission
@@ -248,7 +248,7 @@ def run_fcfs(
     last_start = order[0][1]
     scheduled: list[tuple[int, float, int, float]] = []  # (idx, start, gpus, duration)
     vc_in_use: dict[str, int] = {}  # vc -> GPUs currently running
-    admitted_log: list[tuple[float, float, float, int]] = []  # (submit, start, end, gpus), admission only
+    admitted_log: list[tuple[float, float, float, int, int]] = []  # (submit, start, end, gpus, idx), admission only
 
     head_times: dict[int, float] = {}           # idx -> head_of_queue_s
     fairshare_heads: dict[int, float] = {}  # idx -> accumulated fairshare_head_s (FCFS: always at the head)
@@ -305,7 +305,7 @@ def run_fcfs(
         _vc_charge(vc_quotas, vc_in_use, job_vc, gpus)
         heapq.heappush(running, (start + duration, index, gpus))
         scheduled.append((index, start, gpus, duration))
-        admitted_log.append((submit, start, start + duration, gpus))
+        admitted_log.append((submit, start, start + duration, gpus, index))
         last_start = start
 
     assignments = _assign_nodes(scheduled, num_nodes, node_gpus)
@@ -401,6 +401,7 @@ def run_backfill(
     head_times: dict[int, float] = {}              # idx -> first tick ranked at the head of queue
     fairshare_behind: dict[int, float] = {}        # idx -> accumulated fairshare_behind_s
     fairshare_heads: dict[int, float] = {}         # idx -> accumulated fairshare_head_s
+    overtaken: dict[int, int] = {}             # idx -> newer jobs that started while it waited
 
     time = arrivals[0][1]
     # --------------------------------------
@@ -418,11 +419,11 @@ def run_backfill(
             completed.add(finished_idx)
             _vc_release(vc_quotas, vc_in_use, job_by_idx[finished_idx])
         if admission is not None:
-            first_new = _admit_backfill_halt(admission, pending, first_new, time)
+            first_new = _admit_backfill_halt(admission, pending, first_new, time, overtaken)
             _admit_backfill(
                 admission, pending, first_new, running, time, job_by_idx,
                 lambda row: _distributed_feasible(total, job_by_idx[row[0]], vc_quotas),
-                consolidated=False,
+                consolidated=False, overtaken=overtaken,
             )
         if priorities:
             pending.sort(key=lambda t: (-job_by_idx[t[0]].priority, job_by_idx[t[0]].submit_s))
@@ -465,6 +466,7 @@ def run_backfill(
                 index, time, gpus, nodes, hoq, fairshare_behind.get(index, 0.0), fairshare_heads.get(index, 0.0)
             )
             admitted.append(queue_pos)
+        _count_overtaken(overtaken, pending, admitted)
         for queue_pos in reversed(admitted):
             pending.pop(queue_pos)
 
@@ -524,7 +526,7 @@ def _consolidated_feasible(
 
 def _admit_fcfs(
     admission: BaseAdmission,
-    log: list[tuple[float, float, float, int]],
+    log: list[tuple],
     submit: float,
     index: int,
     gpus: int,
@@ -535,27 +537,35 @@ def _admit_fcfs(
 
     FCFS processes jobs in submission order and fixes each start time before moving on, so when job
     ``index`` is reached every earlier job's start is known and the cluster state at ``submit`` can be
-    rebuilt exactly. ``log`` holds ``(submit, start, end, gpus)`` of the jobs scheduled so far: those that
+    rebuilt exactly. ``log`` holds ``(submit, start, end, gpus[, idx])`` of the jobs scheduled so far: those that
     start after ``submit`` are pending, those running at ``submit`` are in use. Entries finished by
     ``submit`` are dropped (submissions arrive in non-decreasing order, so they never matter again).
     """
     log[:] = [entry for entry in log if entry[2] > submit]
-    pending = [(g, s) for s, start, _, g in log if start > submit]
-    running = [g for _, start, _, g in log if start <= submit]
+    pending = [
+        (entry[3], entry[0], 0, entry[4]) if len(entry) > 4 else (entry[3], entry[0], 0)
+        for entry in log
+        if entry[1] > submit
+    ]
+    running = [entry[3] for entry in log if entry[1] <= submit]
     return admission.admit(submit, index, gpus, duration, pending, running, feasible)
 
 
 def _admit_halt(
-    admission: BaseAdmission, now: float, queued: Sequence[tuple[int, float]], arrivals: Sequence[tuple]
+    admission: BaseAdmission,
+    now: float,
+    queued: Sequence[tuple],
+    arrivals: Sequence[tuple],
+    is_backfill: bool = False,
 ) -> tuple[list[tuple], list[tuple]]:
     """Halt-policy step shared by the FCFS and backfill kernels: returns ``(released, admitted)`` rows.
 
-    The policy is refreshed at ``now`` on ``queued`` (``(gpus, submit_s)`` of the jobs already waiting,
-    before ``arrivals``). While its action is off, the halted jobs are ``released`` (they re-enter the
-    queue ahead of ``arrivals``); while it is on, the ``arrivals`` it rejects are held back (halted) and
-    the rest are ``admitted``. Rows are ``(idx, submit, gpus, ...)``.
+    The policy is refreshed at ``now`` on ``queued`` (``(gpus, submit_s)``, plus ``overtaken`` under
+    backfill, of the jobs already waiting, before ``arrivals``). While its action is off, the halted jobs are
+    ``released`` (they re-enter the queue ahead of ``arrivals``); while it is on, the ``arrivals`` it rejects
+    are held back (halted) and the rest are ``admitted``. Rows are ``(idx, submit, gpus, ...)``.
     """
-    admission.check_starvation(now, queued)
+    admission.check_starvation(now, queued, is_backfill=is_backfill)
     released = admission.release_halted(now)
     admitted = []
     for row in arrivals:
@@ -569,7 +579,7 @@ def _admit_halt(
 def _admit_fcfs_halt(
     admission: BaseAdmission | None,
     order: Sequence[tuple],
-    log: list[tuple[float, float, float, int]],
+    log: list[tuple],
 ) -> Iterator[tuple[tuple, float]]:
     """Halt-policy step for an FCFS kernel: yield ``(row, ready_s)`` for each job in the order it is processed.
 
@@ -584,8 +594,12 @@ def _admit_fcfs_halt(
             yield row, row[1]
         return
 
-    def pending_at(now: float) -> list[tuple[int, float]]:
-        return [(g, s) for s, start, _, g in log if start > now]
+    def pending_at(now: float) -> list[tuple]:
+        return [
+            (entry[3], entry[0], 0, entry[4]) if len(entry) > 4 else (entry[3], entry[0], 0)
+            for entry in log
+            if entry[1] > now
+        ]
 
     for row in order:
         now = row[1]
@@ -594,14 +608,20 @@ def _admit_fcfs_halt(
             yield job, now
     now = order[-1][1] if order else 0.0
     while admission.halted_queue:
-        events = [t for _, start, end, _ in log for t in (start, end) if t > now]
+        events = [t for entry in log for t in (entry[1], entry[2]) if t > now]
         now = min(events) if events else now  # nothing pending: a refresh at ``now`` switches the policy off
         released, _ = _admit_halt(admission, now, pending_at(now), [])
         for job in released:
             yield job, now
 
 
-def _admit_backfill_halt(admission: BaseAdmission, pending: list[tuple], first_new: int, time: float) -> int:
+def _admit_backfill_halt(
+    admission: BaseAdmission,
+    pending: list[tuple],
+    first_new: int,
+    time: float,
+    overtaken: Mapping[int, int] | None = None,
+) -> int:
     """Halt-policy step for a backfill kernel; returns the (possibly shifted) ``first_new``. No-op for other policies.
 
     Runs :func:`_admit_halt` on the queue as it was before this tick's arrivals (``pending_without_new_arrivals``):
@@ -611,10 +631,25 @@ def _admit_backfill_halt(admission: BaseAdmission, pending: list[tuple], first_n
         return first_new
     pending_without_new_arrivals = pending[:first_new]
     arrivals = pending[first_new:]
-    queued = [(other[2], other[1]) for other in pending_without_new_arrivals]
-    released, admitted = _admit_halt(admission, time, queued, arrivals)
+    overtaken = overtaken or {}
+    queued = [(other[2], other[1], overtaken.get(other[0], 0), other[0]) for other in pending_without_new_arrivals]
+    released, admitted = _admit_halt(admission, time, queued, arrivals, is_backfill=True)
     pending[first_new:] = released + admitted
     return first_new + len(released)
+
+
+def _count_overtaken(counts: dict[int, int], pending: Sequence[tuple], admitted: Sequence[int]) -> None:
+    """Backfill bookkeeping: each job that stays queued gains 1 for every job behind it admitted this tick.
+
+    ``admitted`` holds the positions in ``pending`` (before the admitted rows are removed) of the jobs started.
+    """
+    started_behind = 0
+    admitted_positions = set(admitted)
+    for pos in range(len(pending) - 1, -1, -1):
+        if pos in admitted_positions:
+            started_behind += 1
+        elif started_behind:
+            counts[pending[pos][0]] = counts.get(pending[pos][0], 0) + started_behind
 
 
 def _admit_backfill(
@@ -627,6 +662,7 @@ def _admit_backfill(
     feasible_for: Callable[[tuple], Callable[[int], bool]],
     consolidated: bool,
     empty: Sequence[int] = (),
+    overtaken: Mapping[int, int] | None = None,
 ) -> None:
     """Admission for a backfill kernel: re-size the jobs that arrived this tick (``pending[first_new:]``).
 
@@ -636,13 +672,18 @@ def _admit_backfill(
     its row (GPUs and duration) and ``job_by_idx`` entry (used for VC charge/release) updated; its
     ``nodes`` request is narrowed to at most its new GPU count, and widened so each node's share fits
     (see :func:`resized_nodes`; ``empty``, the per-node capacities, is only needed when ``consolidated``).
+    ``overtaken`` (job idx -> newer jobs that started ahead of it) adds a third field to each queued
+    job ``(gpus, submit_s, overtaken)``.
     """
+    overtaken = overtaken or {}
     for pos in range(first_new, len(pending)):
         row = pending[pos]
         gpus, duration = row[2], row[-1]
-        queued = [(other[2], other[1]) for other in pending[:pos]]
+        queued = [(other[2], other[1], overtaken.get(other[0], 0), other[0]) for other in pending[:pos]]
         in_use = [sum(count for _, count in assignment) for _, _, assignment in running]
-        new_gpus, new_duration = admission.admit(time, row[0], gpus, duration, queued, in_use, feasible_for(row))
+        new_gpus, new_duration = admission.admit(
+            time, row[0], gpus, duration, queued, in_use, feasible_for(row), is_backfill=True
+        )
         if new_gpus == gpus:
             continue
         job_by_idx[row[0]] = job_by_idx[row[0]]._replace(gpus=new_gpus, duration_s=new_duration)
@@ -896,7 +937,7 @@ def run_fcfs_consolidated(
     last_start = order[0][1]
     placements: list[Placement] = []
     vc_in_use: dict[str, int] = {}  # vc -> GPUs currently running
-    admitted_log: list[tuple[float, float, float, int]] = []  # (submit, start, end, gpus), admission only
+    admitted_log: list[tuple[float, float, float, int, int]] = []  # (submit, start, end, gpus, idx), admission only
     empty = list(capacities) if heterogeneous else [node_gpus] * num_nodes
     for (index, submit, gpus, nodes, duration), ready in _admit_fcfs_halt(admission, order, admitted_log):
         if admission is not None:
@@ -977,7 +1018,7 @@ def run_fcfs_consolidated(
         placements.append(
             Placement(index, start, gpus, nodes_assignment, head_of_queue_s, 0.0, fairshare_head_s)
         )
-        admitted_log.append((submit, start, start + duration, gpus))
+        admitted_log.append((submit, start, start + duration, gpus, index))
         last_start = start
     return placements
 
@@ -1037,6 +1078,7 @@ def run_backfill_consolidated(
     head_times: dict[int, float] = {}              # idx -> first tick ranked at the head of queue
     fairshare_behind: dict[int, float] = {}        # idx -> accumulated fairshare_behind_s
     fairshare_heads: dict[int, float] = {}         # idx -> accumulated fairshare_head_s
+    overtaken: dict[int, int] = {}             # idx -> newer jobs that started while it waited
 
     empty = list(capacities) if heterogeneous else [node_gpus] * num_nodes
     time = arrivals[0][1]
@@ -1052,11 +1094,11 @@ def run_backfill_consolidated(
             completed.add(finished_idx)
             _vc_release(vc_quotas, vc_in_use, job_by_idx[finished_idx])
         if admission is not None:
-            first_new = _admit_backfill_halt(admission, pending, first_new, time)
+            first_new = _admit_backfill_halt(admission, pending, first_new, time, overtaken)
             _admit_backfill(
                 admission, pending, first_new, running, time, job_by_idx,
                 lambda row: _consolidated_feasible(empty, row[3], node_gpus, job_by_idx[row[0]], vc_quotas),
-                consolidated=True, empty=empty,
+                consolidated=True, empty=empty, overtaken=overtaken,
             )
         if priorities:
             pending.sort(key=lambda t: (-job_by_idx[t[0]].priority, job_by_idx[t[0]].submit_s))
@@ -1111,6 +1153,7 @@ def run_backfill_consolidated(
                 fairshare_behind.get(index, 0.0), fairshare_heads.get(index, 0.0),
             )
             admitted.append(queue_pos)
+        _count_overtaken(overtaken, pending, admitted)
         for queue_pos in reversed(admitted):
             pending.pop(queue_pos)
 

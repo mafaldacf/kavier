@@ -1,7 +1,4 @@
-"""Recommendation client and data classes for kavier's admission policy.
-
-Stdlib-only HTTP client that communicates with an external recommendation service.
-"""
+"""HTTP client for the external recommendation service."""
 
 from __future__ import annotations
 
@@ -12,41 +9,18 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
-from kavier.sdk.cluster.core.admission import FairnessSpec
+from kavier.sdk.cluster.core.recommender.types import (
+    BestCandidate,
+    CandidatesRequest,
+    Recommendation,
+    RecommendationRequest,
+    SelectionStep,
+)
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
-
-
-@dataclass(frozen=True)
-class RecommendationRequest:
-    """A request to the recommendation service for a job the policy decided to resize."""
-
-    job_id: str
-    direction: Literal["up", "down"]
-    training: Mapping[str, Any]
-    orig_gpus: int
-    orig_nodes: int
-    target_gpus: int | None
-    target_nodes: int | None
-    train_runtime_s: float | None
-    duration_s: float
-    training_time_s: float | None = None  # metadata.training_time_seconds; None when the trace has no such column
-    cluster_capacity_gpus: int | None = None  # total GPUs of the cluster: the service never recommends more (None = no limit)
-    # every size the policy weighed, best Jain index first; () = not sent
-    targets_by_fairness: tuple[FairnessSpec, ...] = ()
-
-
-@dataclass(frozen=True)
-class Recommendation:
-    """A recommendation returned by the recommendation service (or loaded from file)."""
-
-    gpus: int
-    nodes: int | None = None
-    duration_s: float | None = None
-    est_duration_linear_s: float | None = None
+_FAILED = object()  # _post_json: a recoverable error was handled (counted, or raised when on_error == "fail")
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -78,8 +52,6 @@ def _validate_request_fields(request: RecommendationRequest) -> None:
     """Verify all required request fields are known and valid (Section 2.5)."""
     if not isinstance(request.job_id, str) or not request.job_id:
         raise ValueError("admission recommender: missing required attribute 'job_id'")
-    if request.direction not in ("up", "down"):
-        raise ValueError(f"admission recommender: job {request.job_id!r} has invalid direction {request.direction!r}")
     if isinstance(request.orig_gpus, bool) or not isinstance(request.orig_gpus, int) or request.orig_gpus < 1:
         raise ValueError(f"admission recommender: job {request.job_id!r} is missing required attribute 'orig_gpus'")
     if isinstance(request.orig_nodes, bool) or not isinstance(request.orig_nodes, int) or request.orig_nodes < 1:
@@ -120,23 +92,10 @@ def _validate_request_fields(request: RecommendationRequest) -> None:
             f"admission recommender: job {request.job_id!r} is missing required attribute 'training.batch_size'"
         )
 
-    if request.direction == "up":
-        if (
-            isinstance(request.target_gpus, bool)
-            or not isinstance(request.target_gpus, int)
-            or request.target_gpus < 1
-        ):
-            raise ValueError(
-                f"admission recommender: job {request.job_id!r} is missing required attribute 'target_gpus'"
-            )
-        if (
-            isinstance(request.target_nodes, bool)
-            or not isinstance(request.target_nodes, int)
-            or request.target_nodes < 1
-        ):
-            raise ValueError(
-                f"admission recommender: job {request.job_id!r} is missing required attribute 'target_nodes'"
-            )
+    if isinstance(request.target_gpus, bool) or not isinstance(request.target_gpus, int) or request.target_gpus < 1:
+        raise ValueError(f"admission recommender: job {request.job_id!r} is missing required attribute 'target_gpus'")
+    if isinstance(request.target_nodes, bool) or not isinstance(request.target_nodes, int) or request.target_nodes < 1:
+        raise ValueError(f"admission recommender: job {request.job_id!r} is missing required attribute 'target_nodes'")
 
 
 class RecommendationClient:
@@ -166,6 +125,8 @@ class RecommendationClient:
             "invalid-answer": 0,
         }
         self.last_fallback_reason: str | None = None
+        # job_id -> the latest best candidate /recommend answered for it (with the steps of the selection rule)
+        self.selections: dict[str, BestCandidate] = {}
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     def check_service(self) -> None:
@@ -192,8 +153,6 @@ class RecommendationClient:
     def recommend(self, request: RecommendationRequest) -> Recommendation | None:
         """Query the service for a recommendation for ``request``."""
         _validate_request_fields(request)
-        self.requests_count += 1
-        self.last_fallback_reason = None
 
         training_payload: dict[str, Any] = {
             "model_name": request.training["model_name"],
@@ -218,32 +177,62 @@ class RecommendationClient:
             "training_time_seconds": request.training_time_s,
         }
 
-        admission_policy_payload: dict[str, Any] = {"resize": request.direction}
-        if request.cluster_capacity_gpus is not None:
-            admission_policy_payload["cluster_capacity_gpus"] = request.cluster_capacity_gpus
-        if request.direction == "up":
-            admission_policy_payload["new_gpus"] = request.target_gpus
-            admission_policy_payload["new_nodes"] = request.target_nodes
-        else:
-            if request.target_gpus is not None:
-                admission_policy_payload["target_gpu"] = request.target_gpus
-            if request.target_nodes is not None:
-                admission_policy_payload["target_nodes"] = request.target_nodes
-        if request.targets_by_fairness:
-            admission_policy_payload["targets_by_fairness"] = [asdict(t) for t in request.targets_by_fairness]
-
         payload = {
             "job_id": request.job_id,
             "training": training_payload,
             "resources": resources_payload,
             "output": output_payload,
-            "admission_policy": admission_policy_payload,
+            "admission_policy": {"new_gpus": request.target_gpus, "new_nodes": request.target_nodes},
         }
 
+        if request.new_throughput is not None:
+            payload["new_throughput"] = request.new_throughput
+        if request.orig_throughput is not None:
+            payload["orig_throughput"] = request.orig_throughput
+
+        data = self._post_json("/duration", payload, request.job_id)
+        if data is _FAILED:
+            return None
+        return self._parse_and_validate_response(data, request.job_id)
+
+    def best_candidate(self, request: CandidatesRequest) -> BestCandidate | None:
+        """Ask the service for the best of the candidate sizes (``POST /recommend``); None when it has none."""
+        training = request.training
+        training_payload = {
+            "model_name": training.get("model_name"),
+            "method": training.get("method"),
+            "tokens_per_sample": training.get("tokens_per_sample"),
+            "batch_size": training.get("batch_size"),
+        }
+        missing = [k for k, v in training_payload.items() if v is None or v == ""]
+        if not request.job_id or missing:
+            raise ValueError(
+                f"admission recommender: job {request.job_id!r} is missing required attribute 'training.{missing[0] if missing else 'job_id'}'"
+            )
+        payload = {
+            "job_id": request.job_id,
+            "training": training_payload,
+            "candidates": [{"gpus": g, "jain_index": j} for g, j in request.candidates],
+            "max_nodes": request.max_nodes,
+            "alpha_throughput": request.alpha_throughput,
+        }
+        if request.orig_gpus is not None:
+            payload["orig_gpus"] = request.orig_gpus
+        data = self._post_json("/recommend", payload, request.job_id)
+        if data is _FAILED:
+            return None
+        best = self._parse_best_candidate(data, request.job_id)
+        if best is not None:
+            self.selections[str(request.job_id)] = best  # the latest answer per job, for the details output
+        return best
+
+    def _post_json(self, path: str, payload: dict[str, Any], job_id: str) -> Any:
+        """POST ``payload`` to ``path``; the decoded JSON, or ``_FAILED`` after a recoverable error."""
+        self.requests_count += 1
+        self.last_fallback_reason = None
         body_bytes = json.dumps(payload).encode("utf-8")
-        req_url = f"{self.url}/recommend"
         req = urllib.request.Request(
-            req_url,
+            f"{self.url}{path}",
             data=body_bytes,
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -252,14 +241,16 @@ class RecommendationClient:
         try:
             with self._opener.open(req, timeout=self.timeout_s) as resp:
                 if resp.status != 200:
-                    self._handle_http_error(resp.status, f"HTTP {resp.status}", request.job_id)
+                    self._handle_http_error(resp.status, f"HTTP {resp.status}", job_id)
                 raw = resp.read(MAX_BODY_BYTES + 1)
                 if len(raw) > MAX_BODY_BYTES:
-                    return self._handle_recoverable_error("invalid-answer", f"response body exceeds {MAX_BODY_BYTES} bytes", request.job_id)
+                    self._handle_recoverable_error("invalid-answer", f"response body exceeds {MAX_BODY_BYTES} bytes", job_id)
+                    return _FAILED
                 try:
-                    data = json.loads(raw.decode("utf-8"))
+                    return json.loads(raw.decode("utf-8"))
                 except Exception as exc:
-                    return self._handle_recoverable_error("invalid-answer", f"malformed JSON: {exc}", request.job_id)
+                    self._handle_recoverable_error("invalid-answer", f"malformed JSON: {exc}", job_id)
+                    return _FAILED
         except urllib.error.HTTPError as exc:
             error_body = ""
             try:
@@ -271,27 +262,84 @@ class RecommendationClient:
                 pass
             if exc.code == 400:
                 msg = error_body or exc.reason
-                raise RuntimeError(f"recommendation service rejected request for job {request.job_id}: {msg}") from exc
+                raise RuntimeError(f"recommendation service rejected request for job {job_id}: {msg}") from exc
             if 400 <= exc.code < 500:
-                raise RuntimeError(f"recommendation service returned HTTP {exc.code} for job {request.job_id}: {exc.reason}") from exc
+                raise RuntimeError(f"recommendation service returned HTTP {exc.code} for job {job_id}: {exc.reason}") from exc
             # 5xx
-            return self._handle_recoverable_error(
-                "service-error", f"HTTP {exc.code} ({error_body or exc.reason})", request.job_id
-            )
+            self._handle_recoverable_error("service-error", f"HTTP {exc.code} ({error_body or exc.reason})", job_id)
         except (socket.timeout, TimeoutError) as exc:
-            return self._handle_recoverable_error("timeout", str(exc), request.job_id)
+            self._handle_recoverable_error("timeout", str(exc), job_id)
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, (socket.timeout, TimeoutError)):
-                return self._handle_recoverable_error("timeout", str(exc.reason), request.job_id)
-            if isinstance(exc.reason, (ConnectionRefusedError, ConnectionResetError, BrokenPipeError)) or "refused" in str(exc.reason).lower():
-                return self._handle_recoverable_error("unavailable", str(exc.reason), request.job_id)
-            return self._handle_recoverable_error("unavailable", str(exc.reason), request.job_id)
+                self._handle_recoverable_error("timeout", str(exc.reason), job_id)
+            else:
+                self._handle_recoverable_error("unavailable", str(exc.reason), job_id)
         except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError, ConnectionError) as exc:
-            return self._handle_recoverable_error("unavailable", str(exc), request.job_id)
+            self._handle_recoverable_error("unavailable", str(exc), job_id)
         except Exception as exc:
-            return self._handle_recoverable_error("invalid-answer", str(exc), request.job_id)
+            self._handle_recoverable_error("invalid-answer", str(exc), job_id)
+        return _FAILED
 
-        return self._parse_and_validate_response(data, request.job_id)
+    def _parse_best_candidate(self, data: Any, job_id: str) -> BestCandidate | None:
+        """Validate the ``POST /recommend`` response."""
+        if not isinstance(data, dict):
+            return self._handle_recoverable_error("invalid-answer", f"expected JSON object, got {type(data).__name__}", job_id)
+        recommended = data.get("recommended")
+        if not isinstance(recommended, bool):
+            return self._handle_recoverable_error("invalid-answer", "'recommended' field must be a boolean", job_id)
+        if not recommended:
+            self.no_recommendation_count += 1
+            self.last_fallback_reason = "no-recommendation"
+            return None
+
+        def number(key: str, nullable: bool = False) -> float | None:
+            value = data.get(key)
+            if value is None and nullable:
+                return None
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"invalid '{key}': {value!r}")
+            return float(value)
+
+        try:
+            gpus, nodes = data.get("gpus"), data.get("nodes")
+            if isinstance(gpus, bool) or not isinstance(gpus, int) or gpus < 1:
+                raise ValueError(f"invalid 'gpus': {gpus!r}")
+            if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes < 1:
+                raise ValueError(f"invalid 'nodes': {nodes!r}")
+            throughput = number("throughput", nullable=True)
+            jain_index = number("jain_index")
+            throughput_gain = number("throughput_gain")
+            selection_rule = data.get("selection_rule")
+            if selection_rule is not None and not isinstance(selection_rule, str):
+                raise ValueError(f"invalid 'selection_rule': {selection_rule!r}")
+            steps = self._parse_steps(data.get("steps"))
+        except ValueError as exc:
+            return self._handle_recoverable_error("invalid-answer", str(exc), job_id)
+        self.answered_count += 1
+        return BestCandidate(
+            gpus, nodes, throughput, jain_index, throughput_gain, selection_rule, steps  # type: ignore[arg-type]
+        )
+
+    @staticmethod
+    def _parse_steps(raw: Any) -> tuple[SelectionStep, ...]:
+        """The ``steps`` of a ``POST /recommend`` response: [{"step": str, "candidates": [{"gpus": int, ...}]}];
+        () when absent. Raises ValueError when malformed."""
+        if raw is None:
+            return ()
+        if not isinstance(raw, list):
+            raise ValueError("'steps' must be a list")
+        steps = []
+        for item in raw:
+            if not isinstance(item, dict) or not isinstance(item.get("step"), str):
+                raise ValueError(f"invalid entry in 'steps': {item!r}")
+            candidates = item.get("candidates")
+            if not isinstance(candidates, list) or not all(
+                isinstance(c, dict) and isinstance(c.get("gpus"), int) and not isinstance(c.get("gpus"), bool)
+                for c in candidates
+            ):
+                raise ValueError(f"invalid 'candidates' in step {item['step']!r}")
+            steps.append(SelectionStep(item["step"], tuple(candidates)))
+        return tuple(steps)
 
     def _parse_and_validate_response(self, data: Any, job_id: str) -> Recommendation | None:
         """Validate response object structure and field ranges."""

@@ -1,0 +1,72 @@
+"""Data classes for the recommendation service API."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class RecommendationRequest:
+    """A request to the recommendation service for the duration of a job the policy decided to resize."""
+
+    job_id: str
+    training: Mapping[str, Any]
+    orig_gpus: int
+    orig_nodes: int
+    target_gpus: int  # the size the policy chose (by /recommend): the service estimates the duration on it
+    target_nodes: int
+    train_runtime_s: float | None
+    duration_s: float
+    training_time_s: float | None = None  # metadata.training_time_seconds; None when the trace has no such column
+    new_throughput: float | None = None  # throughput (samples/s) of target_gpus from /recommend; None = not sent
+    orig_throughput: float | None = None  # throughput (samples/s) of the original resources; None = not sent
+
+
+@dataclass(frozen=True)
+class CandidatesRequest:
+    """A request for the best size of a job among the candidates of the policy (``POST /recommend``)."""
+
+    job_id: str
+    training: Mapping[str, Any]
+    candidates: tuple[tuple[int, float], ...]  # (gpus, jain_index) of every size the policy weighs, distinct gpus
+    max_nodes: int
+    alpha_throughput: float
+    orig_gpus: int | None = None  # the job's original GPUs: the service drops the candidates with a worse Jain index than it
+
+
+@dataclass(frozen=True)
+class SelectionStep:
+    """The candidates left after one filter of the service's selection rule."""
+
+    step: str  # e.g. "at_least_min_gpus", "at_least_as_fair_as_original", "efficient_enough", "picked"
+    candidates: tuple[Mapping[str, Any], ...]  # as the service lists them: gpus, nodes, jain_index, throughput, ...
+
+    @property
+    def gpus(self) -> tuple[int, ...]:
+        """The GPU counts of the candidates left."""
+        return tuple(c["gpus"] for c in self.candidates)
+
+
+@dataclass(frozen=True)
+class BestCandidate:
+    """The candidate size chosen by the recommendation service."""
+
+    gpus: int
+    nodes: int
+    throughput: float | None
+    jain_index: float
+    throughput_gain: float
+    selection_rule: str | None = None  # the service's rule; None when it did not say
+    steps: tuple[SelectionStep, ...] = ()  # candidates left after each filter, in order; () when the service sent none
+
+
+@dataclass(frozen=True)
+class Recommendation:
+    """A recommendation returned by the recommendation service (or loaded from file)."""
+
+    gpus: int
+    nodes: int | None = None
+    duration_s: float | None = None
+    est_duration_linear_s: float | None = None

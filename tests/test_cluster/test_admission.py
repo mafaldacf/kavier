@@ -14,18 +14,25 @@ from pathlib import Path
 
 import pytest
 
-from kavier.cli.cluster import _load_admission_recommendations
 from kavier.sdk.cluster import schedule
 from kavier.sdk.cluster.core import admission as admission_module
+from kavier.sdk.cluster.core.admission import base as _admission_base
+from kavier.sdk.cluster.core.admission import fair_share as _admission_fair_share
 from kavier.sdk.cluster.core.admission import (
+    DEFAULT_ALPHA,
     DEFAULT_CATEGORIES,
+    DEFAULT_OVERTAKEN,
+    AdmissionPolicyFairShare,
+    AdmissionPolicyHold,
     AdmissionPolicyJobHalt,
     AdmissionPolicyJobResize,
     Categories,
-    Recommendation,
+    FairShareAdmission,
+    HoldAdmission,
     Resize,
     p90,
     weighted_jain,
+    weighted_jain_per_job,
 )
 
 POLICIES = ["distributed-fcfs", "distributed-backfill", "consolidated-fcfs", "consolidated-backfill"]
@@ -34,11 +41,14 @@ SML = Categories.from_mapping({"S": 8, "M": 16, "L": None})  # 3 categories keep
 
 @pytest.fixture(autouse=True)
 def _pin_policy_constants(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The hand-derived oracles below assume the original rules: <= 2x growth, 50% dominant share, plain index."""
+    """The hand-derived oracles below assume the original rules: <= 2x growth, 50% dominant share, and no
+    overtaken requirement (their tiny scenarios cannot overtake 5 jobs)."""
     monkeypatch.setattr(admission_module, "DEFAULT_MAX_GROWTH_FACTOR", 2)
-    monkeypatch.setattr(admission_module, "DEFAULT_GROW_TO_CEILING_WHEN_CAPPED", False)
-    monkeypatch.setattr(admission_module, "DEFAULT_ONE_SIDED_DOMINANT_PENALTY", False)
     monkeypatch.setattr(admission_module, "DEFAULT_DOMINANT_SHARE", 0.5)
+    monkeypatch.setattr(_admission_base, "DEFAULT_MAX_GROWTH_FACTOR", 2)
+    monkeypatch.setattr(_admission_base, "DEFAULT_DOMINANT_SHARE", 0.5)
+    monkeypatch.setattr(_admission_base, "DEFAULT_OVERTAKEN", 0)
+    monkeypatch.setattr(_admission_fair_share, "DEFAULT_MAX_GROWTH_FACTOR", 2)
 
 
 def _anything(_g: int) -> bool:
@@ -101,23 +111,26 @@ def test_p90_nearest_rank() -> None:
 
 def test_weighted_jain() -> None:
     assert weighted_jain([4, 4, 4], [1, 1, 1]) == pytest.approx(1.0)
-    assert weighted_jain([1, 2, 8], [1, 2, 8]) == pytest.approx(1.0)  # proportional to the weights
-    assert weighted_jain([4, 0, 0], [1, 1, 1]) == pytest.approx(1 / 3)  # one category hogs everything
+    assert weighted_jain([1, 2, 8], [1, 2, 8]) == pytest.approx(1.0)
+    assert weighted_jain([4, 0, 0], [1, 1, 1]) == pytest.approx(1 / 3)
     assert weighted_jain([0, 0, 0], [1, 1, 1]) == 1.0
 
 
-def test_weighted_jain_ignores_zero_weight_categories() -> None:
-    # The 100-GPU category has weight 0, so it must not enter the formula (no division by zero, no effect).
-    assert weighted_jain([4, 100], [1, 0]) == pytest.approx(1.0)
-    # [x] = [3/0.5, 1/0.5] = [6, 2] -> (8^2)/(2*40) = 0.8 whatever the weight-0 category holds
-    assert weighted_jain([3, 1, 999], [0.5, 0.5, 0.0]) == pytest.approx(0.8)
+def test_weighted_jain_per_job() -> None:
+    # 2 jobs with equal shares -> Jain index is 1.0
+    # Pending: 1 S job with 8 GPUs, candidate: 8 GPUs (S), weights: [0.1, 0.1, 0.8] -> shares [80, 80]
+    assert weighted_jain_per_job([(8, 0.0)], 8, [0.1, 0.1, 0.8], SML) == pytest.approx(1.0)
+    # Single job -> Jain index is 1.0
+    assert weighted_jain_per_job([], 4, [0.1, 0.1, 0.8], SML) == pytest.approx(1.0)
+    # Shares 80 and 30 -> (110)^2 / (2 * (6400 + 900)) = 12100 / 14600 ≈ 0.828767
+    assert weighted_jain_per_job([(8, 0.0)], 24, [0.1, 0.1, 0.8], SML) == pytest.approx(12100 / 14600)
 
 
 # ---------------------------------------------------------------- weights
 
 
 def test_dormant_until_threshold_crossed() -> None:
-    policy = AdmissionPolicyJobResize(base_threshold_s=100.0, categories=SML, cluster_capacity_gpus=1 << 20)
+    policy = AdmissionPolicyFairShare(base_threshold_s=100.0, categories=SML, cluster_capacity_gpus=1 << 20)
     pending = [(16, 0.0)]  # one M job (9-16 GPUs -> threshold 16 * 100) submitted at t=0
     assert policy.admit(1600.0, 0, 2, 50.0, pending, [], _anything) == (2, 50.0)  # p90 1600 is not > 1600
     assert not policy.policy_action_enabled
@@ -127,32 +140,36 @@ def test_dormant_until_threshold_crossed() -> None:
 
 
 def test_threshold_grows_with_the_category_upper_gpu_bound() -> None:
-    policy = AdmissionPolicyJobResize(base_threshold_s=10.0)  # default categories: XS 1-2, S 3-8, M 9-16, L 17-32, XL > 32
-    # the unbounded last category counts as twice the previous bound (64)
+    policy = AdmissionPolicyFairShare(base_threshold_s=10.0)  # default categories: XS 1-2, S 3-8, M 9-16, L 17-32, XL > 32
     assert [policy.threshold_s(i) for i in range(5)] == [20.0, 80.0, 160.0, 320.0, 640.0]
 
 
-def test_weights_are_share_of_p90_queue_time() -> None:
-    policy = AdmissionPolicyJobResize(base_threshold_s=10.0, categories=SML)
-    # S job waited 100 s, M job 300 s, L job 600 s -> shares 0.1 / 0.3 / 0.6
+def test_weights_are_epsilon_smoothed() -> None:
+    policy = AdmissionPolicyFairShare(base_threshold_s=10.0, categories=SML)
+    # S job waited 100 s, M job 300 s, L job 600 s; the same epsilon (base_threshold_s = 10) for every category
+    # Smoothed: S = 100+10=110, M = 300+10=310, L = 600+10=610; sum = 1030
+    # Weights = [110/1030, 310/1030, 610/1030]
     policy.check_starvation(1000.0, [(4, 900.0), (12, 700.0), (24, 400.0)])
     assert policy.policy_action_enabled
     assert policy.dominant_category == "L"
-    assert policy.weights == pytest.approx([0.1, 0.3, 0.6])
+    assert policy.weights == pytest.approx([110 / 1030, 310 / 1030, 610 / 1030])
 
 
-def test_category_without_waiting_jobs_gets_weight_zero() -> None:
-    policy = AdmissionPolicyJobResize(base_threshold_s=10.0)  # default 5 categories: XS, S, M, L, XL
-    policy.check_starvation(100.0, [(4, 0.0)])  # only an S job waits
-    assert policy.weights == pytest.approx([0, 1, 0, 0, 0])
+def test_category_without_waiting_jobs_gets_positive_smoothed_weight() -> None:
+    policy = AdmissionPolicyFairShare(base_threshold_s=10.0)  # default 5 categories: XS, S, M, L, XL
+    policy.check_starvation(100.0, [(4, 0.0)])  # only an S job waits (wait 100 s)
+    # epsilon = base_threshold_s = 10 for every category; S smoothed = 100+10 = 110, others = 10; sum = 150
+    # All weights remain strictly positive
+    assert all(w > 0 for w in policy.weights)
+    assert policy.weights == pytest.approx([10 / 150, 110 / 150, 10 / 150, 10 / 150, 10 / 150])
 
 
 def test_weights_refresh_at_every_call() -> None:
-    policy = AdmissionPolicyJobResize(base_threshold_s=10.0, categories=SML)
-    policy.check_starvation(100.0, [(4, 0.0)])
-    assert policy.weights == pytest.approx([1.0, 0.0, 0.0])
-    policy.check_starvation(101.0, [(24, 0.0)])  # no minimum interval between refreshes
-    assert policy.weights == pytest.approx([0.0, 0.0, 1.0])
+    policy = AdmissionPolicyFairShare(base_threshold_s=10.0, categories=SML)
+    policy.check_starvation(100.0, [(4, 0.0)])  # S waits 100 s
+    assert policy.weights == pytest.approx([110 / 130, 10 / 130, 10 / 130])
+    policy.check_starvation(101.0, [(24, 0.0)])  # L waits 101 s
+    assert policy.weights == pytest.approx([10 / 131, 10 / 131, 111 / 131])
 
 
 # ---------------------------------------------------------------- re-sizing
@@ -160,107 +177,75 @@ def test_weights_refresh_at_every_call() -> None:
 
 def _on(
     weights: list[float], categories: Categories = SML, min_gpus: dict[int, int] | None = None
-) -> AdmissionPolicyJobResize:
-    policy = AdmissionPolicyJobResize(categories=categories, min_gpus=min_gpus, cluster_capacity_gpus=1 << 20)
+) -> AdmissionPolicyFairShare:
+    policy = AdmissionPolicyFairShare(categories=categories, min_gpus=min_gpus, cluster_capacity_gpus=1 << 20)
     policy.policy_action_enabled = True
     policy.weights = weights
-    policy.check_starvation = lambda now, pending: None  # type: ignore[method-assign]  # keep the hand-set weights
+    policy.check_starvation = lambda *args, **kwargs: None  # type: ignore[method-assign]
     return policy
 
 
-def test_grows_job_toward_the_starved_category_but_at_most_double() -> None:
-    # Weights [.1,.1,.8]; the cluster holds 8 S-GPUs (pending) and 9 M-GPUs (running) -> x = alloc/weight
-    # = [80, 90, 0]. A 12-GPU job may become 1..24. Hand-computed Jain: L at 24 -> x=[80,90,30],
-    # 200^2/(3*15400) = 0.866; L at 17 -> 0.815; any M size (9..16) pushes M to x>=180 (<= 0.67);
-    # S sizes 1..8 give at most 0.667 (g=1). The best is L at the doubling cap, 24.
+def test_sizes_job_to_balance_pending_queue_shares() -> None:
+    # Weights [.1, .1, .8]; pending holds 8 S-GPUs (share = 8 / 0.1 = 80).
+    # A 12-GPU job arrives (candidates 1..24).
+    # Candidate g=8 (S) gives share = 8 / 0.1 = 80 -> shares [80, 80], Jain = 1.0 (perfect balance).
     policy = _on([0.1, 0.1, 0.8])
-    assert policy.admit(1.0, 7, 12, 100.0, pending=[(8, 0.0)], running=[9], feasible=_anything) == (24, 50.0)
-    assert policy.resizes[7] == Resize(12, 100.0, 24, 50.0)  # +100% GPUs -> -50% duration
+    assert policy.admit(1.0, 7, 12, 100.0, pending=[(8, 0.0)], running=[9], feasible=_anything) == (8, 150.0)
+    assert policy.resizes[7] == Resize(12, 100.0, 8, 150.0)
 
 
 def test_target_gpu_and_capped_reason() -> None:
-    # Same cluster as test_never_more_than_double...: weights [.01,.01,.98], running 8 S + 9 M GPUs, a 10-GPU
-    # job. The best L size keeps rising, so the unlimited target sits far above the 2x limit (20).
-    policy = _on([0.01, 0.01, 0.98])
-    assert policy.admit(1.0, 0, 10, 100.0, [], [8, 9], _anything)[0] == 20
-    assert policy.target_gpus[0] > 20 and policy.capped_reasons[0] == "growth_limit"
-    assert policy.best_gpus[0] == 20  # the constrained choice, what the details JSON reports as target_gpu
-    assert policy.best_nodes[0] >= 1  # nodes the policy gives the job at that size, reported as target_nodes
+    # Pending 1 L job of 24 GPUs (weight 0.6, share = 40); arriving job has 10 GPUs.
+    # At g=24 (L), share = 24 / 0.6 = 40 (Jain 1.0). Target is 24, but 2x cap restricts to 20 -> growth_limit.
+    policy = _on([0.5, 0.5, 0.6])
+    assert policy.admit(1.0, 0, 10, 100.0, [(24, 0.0)], [8, 9], _anything)[0] == 20
+    assert policy.target_gpus[0] == 24 and policy.capped_reasons[0] == "growth_limit"
+    assert policy.best_gpus[0] == 20
+    assert policy.best_nodes[0] >= 1
+
     # A job whose best count lies under its min_gpus floor is held back by the floor.
     shrink = _on([1 / 3, 1 / 3, 1 / 3], min_gpus={0: 10})
-    shrink.admit(1.0, 0, 20, 100.0, [], [12, 20], _anything)
+    shrink.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12, 20], _anything)
     assert shrink.target_gpus[0] == 8 and shrink.capped_reasons[0] == "min_gpus"
+
     # Nothing limits a job that reaches its target.
     free = _on([1 / 3, 1 / 3, 1 / 3])
-    assert free.admit(1.0, 0, 20, 100.0, [], [12, 20], _anything)[0] == 8
+    assert free.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12, 20], _anything)[0] == 8
     assert (free.target_gpus[0], free.capped_reasons[0]) == (8, "none")
-    # The unlimited target is a power of 2 within the cluster capacity (100 GPUs -> 64), not the 2x growth limit.
-    cluster = _on([0.01, 0.01, 0.98])
-    cluster.cluster_capacity_gpus = 100
-    cluster.admit(1.0, 0, 10, 100.0, [], [8, 9], _anything)
-    assert cluster.target_gpus[0] == 64 and cluster.capped_reasons[0] == "growth_limit"
-    # Only categories with weight > 0 are recorded.
-    assert set(free.jain_weights[0]) == {"S", "M", "L"}
-    zero = _on([0.5, 0.5, 0.0])
-    zero.admit(1.0, 0, 4, 10.0, [], [10], _anything)
-    assert set(zero.jain_weights[0]) == {"S", "M"}
-
-
-def test_targets_by_fairness_lists_every_option_best_jain_index_first() -> None:
-    policy = _on([0.01, 0.01, 0.98])
-    policy.admit(1.0, 0, 10, 100.0, [], [8, 9], _anything)
-    targets = policy.targets_by_fairness[0]
-    assert targets[0].gpus == policy.best_gpus[0] == 20  # the policy's own choice comes first
-    assert {t.gpus for t in targets} == set(range(1, 21))  # floor 1 .. 2x the request
-    scores = [t.jain_index for t in targets]
-    assert scores == sorted(scores, reverse=True)
-    assert all(t.nodes >= 1 for t in targets)
-    assert targets[0].nodes == policy.best_nodes[0]
 
 
 def test_never_grows_beyond_the_cluster_capacity() -> None:
-    # Weights [.01,.01,.98]; running 8 S + 9 M GPUs -> x=[800, 900, 0]. For a 10-GPU job a larger L size always
-    # gives a higher x3, so the best is the largest allowed count: capped by the cluster capacity (18 GPUs).
+    # Pending L job of 18 GPUs (weight 0.98, share 18.37).
+    # For a 10-GPU job, candidate in L (weight 0.98) has share g / 0.98. Larger g gets closer to 18.37.
+    # The best is the largest allowed count, capped by the cluster capacity (18 GPUs).
     policy = _on([0.01, 0.01, 0.98])
     policy.cluster_capacity_gpus = 18
-    assert policy.admit(1.0, 0, 10, 100.0, [], [8, 9], _anything)[0] == 18
+    assert policy.admit(1.0, 0, 10, 100.0, [(18, 0.0)], [8, 9], _anything)[0] == 18
     # A job above the capacity is rejected.
     with pytest.raises(ValueError, match="exceed cluster capacity"):
         policy.admit(1.0, 1, 30, 100.0, [], [8, 9], _anything)
 
 
 def test_shrinks_job_and_stretches_duration() -> None:
-    # Equal weights; running 12 M + 20 L GPUs -> x=[0, 36, 60]: S is the missing category. A 20-GPU job
-    # shrunk to 8 GPUs -> x=[24,36,60], 120^2/(3*5472) = 0.877, better than 7 GPUs (0.855) and than any M/L
-    # size (<= 0.67). Duration scales inversely: 100 s * 20/8 = 250 s.
+    # Equal weights; pending holds one 8-GPU S job (share = 24). A 20-GPU job arrives.
+    # Shrunk to 8 GPUs -> share 24 -> Jain = 1.0. Duration scales inversely: 100 s * 20/8 = 250 s.
     policy = _on([1 / 3, 1 / 3, 1 / 3])
-    assert policy.admit(1.0, 0, 20, 100.0, [], [12, 20], _anything) == (8, 250.0)
+    assert policy.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12, 20], _anything) == (8, 250.0)
     assert policy.resizes[0] == Resize(20, 100.0, 8, 250.0)
 
 
-def test_zero_weight_category_is_ignored_when_choosing() -> None:
-    # Weights [.5,.5,0]; running 10 M GPUs -> x=[0,20] (L ignored). A 4-GPU job (candidates 1..8, all S/M):
-    # 8 GPUs -> x=[16,20], 36^2/(2*656) = 0.988; 7 GPUs -> 0.970. So 8.
-    policy = _on([0.5, 0.5, 0.0])
-    assert policy.admit(1.0, 0, 4, 10.0, [], [10], _anything)[0] == 8
-
-
 def test_min_gpus_is_a_floor_for_that_job_only() -> None:
-    # Same cluster as the shrink test (equal weights, running 12 M + 20 L GPUs); job 0 is a 20-GPU job.
-    # Without a min_gpus it shrinks to 8 (0.877). With min_gpus=10 the S sizes are out of reach: the best
-    # of 10..40 is 10 GPUs -> alloc [0,22,20], 42^2/(3*884) = 0.665 (any other size is lower, e.g. 11 ->
-    # 0.664, 16 -> 0.649, 17 -> 0.529, 20 itself -> 0.517). Duration: 100 s * 20/10 = 200 s.
+    # Equal weights; pending holds one 8-GPU S job (share = 24). Job 0 is a 20-GPU job.
+    # With min_gpus=10, S sizes (1..8) are out of reach: closest is 10 GPUs. Duration: 100 * 20/10 = 200 s.
     policy = _on([1 / 3, 1 / 3, 1 / 3], min_gpus={0: 10})
-    assert policy.admit(1.0, 0, 20, 100.0, [], [12, 20], _anything) == (10, 200.0)
+    assert policy.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12, 20], _anything) == (10, 200.0)
     # Job 1 has no min_gpus entry -> no OOM check -> it may still shrink to 8.
-    assert policy.admit(1.0, 1, 20, 100.0, [], [12, 20], _anything) == (8, 250.0)
+    assert policy.admit(1.0, 1, 20, 100.0, [(8, 0.0)], [12, 20], _anything) == (8, 250.0)
 
 
 def test_min_gpus_above_the_requested_gpus_never_forces_growth() -> None:
-    # A min_gpus above the request (30 > 20) cannot shrink the job; the floor is capped at the request, so
-    # candidates are 20..40, all worse than staying at 20 (alloc [0,12,40] vs [0,12,20+g] with g > 20).
     policy = _on([1 / 3, 1 / 3, 1 / 3], min_gpus={0: 30})
-    assert policy.admit(1.0, 0, 20, 100.0, [], [12, 20], _anything) == (20, 100.0)
+    assert policy.admit(1.0, 0, 20, 100.0, [(20, 0.0)], [12, 20], _anything) == (20, 100.0)
     assert policy.resizes == {}
 
 
@@ -277,11 +262,28 @@ def test_invalid_parameters() -> None:
         AdmissionPolicyJobHalt(base_threshold_s=0)
 
 
+def test_queue_snapshot_includes_job_id_hash() -> None:
+    policy = AdmissionPolicyFairShare(
+        categories=SML,
+        job_specs={
+            10: {"job_id": "job-hash-123", "gpus": 8},
+            20: {"job_id": "job-hash-456", "gpus": 16},
+        },
+    )
+    # Pending tuples formatted as (gpus, submit_s, overtaken, job_idx)
+    pending = [(8, 10.0, 2, 10), (16, 20.0, 0, 20)]
+    snapshot = policy._queue_snapshot(100.0, pending)
+    assert snapshot == [
+        ("job-hash-123", 8, 90.0, 2),
+        ("job-hash-456", 16, 80.0, 0),
+    ]
+
+
 # ---------------------------------------------------------------- job-halt unit tests
 
 
 def test_halt_admission_dormant_and_tracking() -> None:
-    policy = AdmissionPolicyJobHalt(base_threshold_s=10.0, categories=SML)
+    policy = AdmissionPolicyHold(base_threshold_s=10.0, categories=SML)
     # S job waited 100 s, M job 300 s, L job 600 s -> L is dominant starved (share 0.6 >= 0.5)
     policy.check_starvation(1000.0, [(4, 900.0), (12, 700.0), (24, 400.0)])
     assert policy.policy_action_enabled
@@ -361,10 +363,10 @@ def test_policy_resizes_the_late_job_and_records_the_change(policy: str) -> None
     rec = {r.job_id: r for r in result.jobs}
     assert [j for j, r in rec.items() if r.resized] == ["late"]
     late = rec["late"]
-    assert (late.orig_gpus, late.gpus) == (4, 2)
-    assert (late.orig_duration_s, late.runtime_s) == (100.0, 200.0)  # linear: half the GPUs, double the time
-    assert late.end_s - late.start_s == pytest.approx(200.0)
-    assert (late.orig_category, late.category) == ("S", "XS")
+    assert (late.orig_gpus, late.gpus) == (4, 5)
+    assert (late.orig_duration_s, late.runtime_s) == (100.0, 80.0)  # linear: 100 * 4/5 = 80 s
+    assert late.end_s - late.start_s == pytest.approx(80.0)
+    assert (late.orig_category, late.category) == ("S", "S")
     assert rec["hog"].category == "M" and rec["hog"].orig_gpus == 16
     assert result.admission == "job-resize"
 
@@ -390,11 +392,11 @@ def test_policy_halt_halts_jobs_from_different_categories(policy: str) -> None:
         {"submit_s": 100.0, "gpus": 2, "duration_s": 50.0, "nodes": 1, "job_id": "late_xs"},
     ]
     result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="job-halt",
+        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="hold",
         admission_base_threshold_s=10.0,
     )
     rec = {r.job_id: r for r in result.jobs}
-    assert result.admission == "job-halt"
+    assert result.admission == "hold"
     assert rec["late_xs"].halted
     assert not rec["late_s"].halted
     assert not rec["s1"].halted
@@ -402,6 +404,44 @@ def test_policy_halt_halts_jobs_from_different_categories(policy: str) -> None:
     assert not rec["hog"].halted
     assert result.cluster.n_halted == 1
     assert result.cluster.n_resized == 0
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_mix_fair_share_hold_holds_the_jobs_fair_share_would_shrink(policy: str) -> None:
+    # Same starvation as `_starvation_jobs`: fair-share shrinks 'late12' (12 -> 5 GPUs) and grows 'late3' (3 -> 5).
+    # Mix Fair-Share Hold grows 'late3' the same way, but holds 'late12' with its original 12 GPUs until the hog
+    # (t=1000) ends the starvation, instead of shrinking it.
+    jobs = [
+        {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
+        {"submit_s": 1.0, "gpus": 2, "duration_s": 10.0, "nodes": 1, "job_id": "xs"},
+        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "m"},
+        {"submit_s": 100.0, "gpus": 12, "duration_s": 100.0, "nodes": 2, "job_id": "late12"},
+        {"submit_s": 100.0, "gpus": 3, "duration_s": 100.0, "nodes": 1, "job_id": "late3"},
+    ]
+    kw = {
+        "policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0,
+        "admission_dominant_share": 0.5, "admission_max_growth_factor": 2, "admission_trigger_overtaken": 0,
+    }
+    fair = {r.job_id: r for r in schedule(jobs, admission="fair-share", **kw).jobs}
+    assert (fair["late12"].gpus, fair["late3"].gpus) == (5, 5)  # the scenario shrinks one job
+
+    result = schedule(jobs, admission="mix-fair-share-hold", **kw)
+    rec = {r.job_id: r for r in result.jobs}
+    assert result.admission == "mix-fair-share-hold"
+    assert rec["late12"].halted and not rec["late12"].resized
+    assert (rec["late12"].gpus, rec["late12"].runtime_s) == (12, 100.0)  # original config
+    assert rec["late12"].halted_at_s == 100.0 and rec["late12"].released_at_s >= 1000.0
+    assert rec["late12"].admission_time_s > 0
+    assert rec["late3"].resized and not rec["late3"].halted and rec["late3"].gpus == 5  # grown as in fair-share
+    assert (result.cluster.n_resized, result.cluster.n_halted) == (1, 1)
+    assert not any(r.gpus < r.orig_gpus for r in result.jobs)  # never shrunk
+
+
+def test_mix_fair_share_hold_dormant_below_threshold_changes_nothing() -> None:
+    kw = {"policy": "consolidated-fcfs", "num_nodes": 2, "node_gpus": 8}
+    base = schedule(_starvation_jobs(), **kw)
+    on = schedule(_starvation_jobs(), admission="mix-fair-share-hold", admission_base_threshold_s=1e9, **kw)
+    assert _key(base) == _key(on)
 
 
 @pytest.mark.parametrize("policy", POLICIES)
@@ -413,7 +453,7 @@ def test_custom_categories_change_the_decision(policy: str) -> None:
         admission_base_threshold_s=10.0, admission_categories={"A": 2, "B": 8, "C": None},
     )
     late = next(r for r in result.jobs if r.job_id == "late")
-    assert (late.orig_category, late.category, late.gpus) == ("B", "A", 2)
+    assert (late.orig_category, late.category, late.gpus) == ("B", "B", 5)
 
 
 @pytest.mark.parametrize("policy", POLICIES)
@@ -456,22 +496,22 @@ def test_invalid_admission_rejected() -> None:
 
 def _min_gpus_jobs(min_gpus) -> list[dict]:
     jobs = _starvation_jobs()
+    jobs[-1]["gpus"] = 8  # 8-GPU job that shrinks to 5 under starvation
     jobs[-1]["min_gpus"] = min_gpus  # only the 'late' job carries a floor
     return jobs
 
 
 @pytest.mark.parametrize("policy", POLICIES)
 def test_min_gpus_column_is_a_floor_in_every_policy(policy: str) -> None:
-    # In the starvation scenario 'late' (4 GPUs) shrinks to 2 without a floor. With min_gpus=3 the
-    # candidates are 3..8, all in S (pending S=6 -> x=[4,12]): 3 GPUs -> x=[4,18], 22^2/(2*340) = 0.712,
-    # 4 -> 0.692, ... so it shrinks only to 3, and its duration becomes 100 s * 4/3.
+    # In the starvation scenario 'late' (8 GPUs) shrinks to 5 without a floor. With min_gpus=6 the
+    # candidates are 6..16: it shrinks only to 6, and its duration becomes 100 s * 8/6.
     result = schedule(
-        _min_gpus_jobs(3), policy=policy, num_nodes=2, node_gpus=8, admission="job-resize",
+        _min_gpus_jobs(6), policy=policy, num_nodes=2, node_gpus=8, admission="job-resize",
         admission_base_threshold_s=10.0,
     )
     late = next(r for r in result.jobs if r.job_id == "late")
-    assert (late.orig_gpus, late.gpus, late.resized) == (4, 3, True)
-    assert late.runtime_s == pytest.approx(400 / 3, abs=0.5)  # rounded to whole seconds
+    assert (late.orig_gpus, late.gpus, late.resized) == (8, 6, True)
+    assert late.runtime_s == pytest.approx(800 / 6, abs=0.5)  # rounded to whole seconds
 
 
 @pytest.mark.parametrize("min_gpus", [None, float("nan"), ""])
@@ -480,7 +520,7 @@ def test_blank_min_gpus_means_no_oom_check(min_gpus) -> None:
         _min_gpus_jobs(min_gpus), policy="consolidated-backfill", num_nodes=2, node_gpus=8,
         admission="job-resize", admission_base_threshold_s=10.0,
     )
-    assert next(r for r in result.jobs if r.job_id == "late").gpus == 2  # free to shrink to 2
+    assert next(r for r in result.jobs if r.job_id == "late").gpus == 5
 
 
 def test_invalid_min_gpus_rejected() -> None:
@@ -500,11 +540,11 @@ def test_invalid_categories_rejected_by_schedule() -> None:
 _JOBS_CSV = (
     "job_id,submit_s,gpus,duration_s,nodes\n"
     "hog,0,16,1000,2\n"
-    "xs,1,2,10,1\n"
-    "m,90,6,10,1\n"
+    "m,1,6,10,1\n"
     "late,100,4,100,1\n"
 )
-_COMMON = ["--policy", "consolidated-backfill", "--num-nodes", "2", "--node-gpus", "8"]
+_COMMON = ["--policy", "consolidated-backfill", "--num-nodes", "2", "--node-gpus", "8",
+           "--admission-trigger-overtaken", "0"]  # tiny scenarios cannot overtake the default 5 jobs
 
 
 def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -535,31 +575,41 @@ def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
     (detail,) = json.loads((tmp_path / "on-summary-job-resize-details.json").read_text())
     policy = detail["admission_policy"]
     assert detail["job_id"] == "late"
-    assert (detail["resources"]["category"], policy["new_category"]) == ("S", "XS")
-    assert (detail["resources"]["gpus"], policy["new_gpus"]) == (4, 2)
-    assert policy["resize"] == "down"
-    assert (detail["resources"]["nodes"], policy["new_nodes"]) == (1, 1)
+    assert (detail["resources"]["category"], policy["resources"]["new_category"]) == ("S", "S")
+    assert (detail["resources"]["gpus"], policy["resources"]["new_gpus"]) == (4, 6)
+    assert policy["resize"] == "up"
+    assert (detail["resources"]["nodes"], policy["resources"]["new_nodes"]) == (1, 1)
+    assert "new_throughput" not in policy["resources"]  # no recommender service: no throughput
     assert list(detail)[:2] == ["job_id", "training"]
-    assert (detail["output"]["duration_s"], policy["new_duration_s"]) == (100.0, 200.0)
+    assert "output" not in detail
+    assert (detail["duration"]["duration_s"], policy["duration"]["new_duration_s"]) == (100.0, pytest.approx(400 / 6, abs=0.5))
     assert "submit_s" not in detail and "start_s" not in detail
-    weights = detail["jain_weights"]  # category -> weight, only categories with weight > 0
+    weights = policy["jain"]["jain_weights"]  # category -> weight, only categories with weight > 0
     assert weights and all(w > 0 for w in weights.values())
-    assert policy["target_gpu"] >= 1 and policy["capped_reason"] in ("min_gpus", "growth_limit", "none")
-    assert sum(weights.values()) == pytest.approx(1.0, abs=0.01)  # weights are rounded to 2 decimals
-    assert 0.0 < detail["jain_index_before"] <= 1.0
-    assert detail["jain_index"] >= detail["jain_index_before"]  # the policy only resizes to the best index
+    assert "target_gpu" not in policy and "target_nodes" not in policy and "admission_time_s" not in policy
+    assert policy["capped_reason"] in ("min_gpus", "growth_limit", "none")
+    assert sum(weights.values()) == pytest.approx(1.0, abs=0.02)  # weights are rounded to 2 decimals
+    assert 0.0 < policy["jain"]["jain_index_before"] <= 1.0
+    assert policy["jain"]["jain_index"] >= policy["jain"]["jain_index_before"]  # the policy only resizes to the best index
+    assert list(policy["jain"]) == ["jain_index_before", "jain_index", "jain_weights"] and list(policy)[-1] == "jain"
+    assert "jain_weights" not in detail and "jain_index" not in detail
+    queue_gpus = detail["queue_state_before_admission"]["job_gpus_wait_overtaken"]  # (job_id, GPUs, wait until admission, jobs overtaken) of the queued jobs, without this job
+    assert len(queue_gpus) == 1 and queue_gpus[0][0] == "m" and queue_gpus[0][1] == 6 and queue_gpus[0][2] >= 0
+    assert len(queue_gpus[0]) == 4 and queue_gpus[0][3] >= 0  # (job_id, GPUs, wait, jobs overtaken)
     # every float in the entry (including the nested weights) is rounded to 2 decimals
-    for value in [*detail.values(), *detail["jain_weights"].values()]:
+    for value in [*detail.values(), *policy["jain"]["jain_weights"].values()]:
         if isinstance(value, float):
             assert value == round(value, 2)
-    assert detail["queue_wait_behind_jobs_s"] + detail["queue_wait_gpus_s"] == pytest.approx(detail["wait_s"])
-    assert detail["queue_len_at_submit"] >= 0
+    perf = detail["job_performance"]
+    assert set(perf) == {"wait_s", "queue_time_s", "total_wait_s", "queue_wait_behind_jobs_s", "queue_wait_gpus_s"}
+    assert perf["queue_wait_behind_jobs_s"] + perf["queue_wait_gpus_s"] == pytest.approx(perf["wait_s"])
+    assert detail["queue_state_before_admission"]["length"] == len(queue_gpus)
     rows = _rows(out)
     late = rows["late"]
-    assert (late["resized"], late["orig_gpus"], late["new_gpus"]) == ("True", "4", "2")
-    assert (float(late["orig_duration_s"]), float(late["new_duration_s"])) == (100.0, 200.0)
-    assert (late["orig_category"], late["new_category"]) == ("S", "XS")
-    assert late["gpus"] == "2" and float(late["runtime_s"]) == 200.0  # the config actually run
+    assert (late["resized"], late["orig_gpus"], late["new_gpus"]) == ("True", "4", "6")
+    assert float(late["orig_duration_s"]) == 100.0 and float(late["new_duration_s"]) == pytest.approx(400 / 6, abs=0.5)
+    assert (late["orig_category"], late["new_category"]) == ("S", "S")
+    assert late["gpus"] == "6" and float(late["runtime_s"]) == pytest.approx(400 / 6, abs=0.5)
     assert rows["hog"]["resized"] == "False" and rows["hog"]["orig_gpus"] == rows["hog"]["new_gpus"] == "16"
 
 
@@ -582,7 +632,7 @@ def test_cli_inline_categories_in_yaml_config(tmp_path: Path) -> None:
     proc = _run_cli(["--jobs", str(jobs), *_COMMON, "--config", str(config), "--out", str(out)])
     assert proc.returncode == 0, proc.stderr
     late = _rows(out)["late"]
-    assert (late["orig_category"], late["new_category"], late["new_gpus"]) == ("B", "A", "2")
+    assert (late["orig_category"], late["new_category"], late["new_gpus"]) == ("B", "B", "6")
 
 
 def test_cli_categories_from_separate_yaml_file(tmp_path: Path) -> None:
@@ -593,7 +643,7 @@ def test_cli_categories_from_separate_yaml_file(tmp_path: Path) -> None:
          "--admission-categories", str(cats), "--out", str(out)]
     )
     assert proc.returncode == 0, proc.stderr
-    assert _rows(out)["late"]["new_category"] == "A"
+    assert _rows(out)["late"]["new_category"] == "B"
 
 
 def test_cli_min_gpus_column_is_a_floor(tmp_path: Path) -> None:
@@ -626,12 +676,12 @@ def test_cli_halt_policy(tmp_path: Path) -> None:
         "late_xs,100,2,50,1\n"
     )
     proc = _run_cli(
-        ["--jobs", str(jobs), *_COMMON, "--admission-policy", "job-halt", "--admission-base-threshold-s", "10",
+        ["--jobs", str(jobs), *_COMMON, "--admission-policy", "hold", "--admission-base-threshold-s", "10",
          "--out", str(out)]
     )
     assert proc.returncode == 0, proc.stderr
     summary = json.loads(proc.stdout[proc.stdout.index("{") :])
-    assert summary["admission"] == "job-halt"
+    assert summary["admission"] == "hold"
     assert summary["n_halted"] == 1
     rows = _rows(out)
     assert rows["late_xs"]["halted"] == "True"
@@ -648,139 +698,12 @@ def test_cli_rejects_bad_categories_and_policy(tmp_path: Path) -> None:
     assert missing.returncode == 2 and "not found" in missing.stderr
     assert _run_cli(["--jobs", str(jobs), *_COMMON, "--admission-policy", "bogus"]).returncode == 2
 
-
-# ---------------------------------------------------------------- recommendations
-
-
-def _rec_policy(recommendations: dict[int, Recommendation], capacity: int = 64) -> AdmissionPolicyJobResize:
-    """Equal weights, running 12 M + 20 L GPUs: a 20-GPU job 0 is shrunk to 8 GPUs (250 s) by the policy."""
-    policy = _on([1 / 3, 1 / 3, 1 / 3])
-    policy.cluster_capacity_gpus = capacity
-    policy.recommendations = recommendations
-    return policy
+# ---------------------------------------------------------------- recommendation service integration helpers
 
 
 def _admit_job0(policy: AdmissionPolicyJobResize) -> tuple[int, float]:
-    return policy.admit(1.0, 0, 20, 100.0, [], [12, 20], _anything)
+    return policy.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12, 20], _anything)
 
-
-def _policy_target() -> int:
-    plain = _rec_policy({})
-    _admit_job0(plain)
-    return plain.target_gpus[0]
-
-
-def test_recommendation_replaces_policy_size_and_duration() -> None:
-    target = _policy_target()
-    policy = _rec_policy({0: Recommendation(target, 4, 321.0)})
-    assert _admit_job0(policy) == (4, 321.0)
-    assert policy.resizes[0] == Resize(20, 100.0, 4, 321.0)
-    assert policy.capped_reasons[0] == "recommended"
-    assert policy.target_gpus[0] == target
-    assert policy.recommendation_used == {0}
-
-
-def test_recommendation_with_blank_duration_rescales_linearly() -> None:
-    policy = _rec_policy({0: Recommendation(_policy_target(), 4, None)})
-    assert _admit_job0(policy) == (4, 500.0)  # 100 s * 20/4
-
-
-def test_recommendation_is_used_whatever_its_target() -> None:
-    policy = _rec_policy({0: Recommendation(_policy_target() * 2, 4, 321.0)})
-    assert _admit_job0(policy) == (4, 321.0)
-    assert policy.recommendation_used == {0}
-    assert policy.capped_reasons[0] == "recommended"
-
-
-def test_recommendation_above_the_cluster_capacity_is_ignored() -> None:
-    policy = _rec_policy({0: Recommendation(_policy_target(), 128, 10.0)})
-    assert _admit_job0(policy) == (8, 250.0)
-    assert policy.recommendation_used == set()
-
-
-def test_job_without_recommendation_keeps_the_policy_size() -> None:
-    policy = _rec_policy({1: Recommendation(_policy_target(), 4, 321.0)})
-    assert _admit_job0(policy) == (8, 250.0)
-    assert policy.recommendation_used == set()
-
-
-def test_recommendation_does_not_resize_a_job_the_policy_keeps() -> None:
-    policy = _on([1.0, 0.0, 0.0])  # a single weighted category: the policy keeps the job as submitted
-    policy.cluster_capacity_gpus = 64
-    policy.recommendations = {0: Recommendation(4, 2, 5.0)}
-    assert policy.admit(1.0, 0, 4, 10.0, [], [], _anything) == (4, 10.0)
-    assert policy.resizes == {} and policy.recommendation_used == set()
-
-
-def test_schedule_rejects_bad_recommendations() -> None:
-    jobs = _starvation_jobs()
-    rec = {"nope": Recommendation(2, 2, None)}
-    with pytest.raises(ValueError, match="not in the jobs"):
-        schedule(jobs, policy="consolidated-fcfs", num_nodes=2, node_gpus=8, admission="job-resize",
-                 admission_recommendations=rec)
-    with pytest.raises(ValueError, match="job-resize"):
-        schedule(jobs, policy="consolidated-fcfs", num_nodes=2, node_gpus=8, admission="job-halt",
-                 admission_recommendations={"late": Recommendation(2, 2, None)})
-
-
-def test_schedule_uses_recommendation_and_cli_details(tmp_path: Path) -> None:
-    # "m" (S) waits 99 s at t=100 while "xs" waits 10 s: S dominates, so "late" (4 GPUs) is grown to 8 (target 8)
-    jobs, out, details = tmp_path / "jobs.csv", tmp_path / "on.csv", tmp_path / "on-summary-job-resize-details.json"
-    jobs.write_text(
-        "job_id,submit_s,gpus,duration_s,nodes\n"
-        "hog,0,16,1000,2\n"
-        "xs,90,2,10,1\n"
-        "m,1,6,10,1\n"
-        "late,100,4,100,1\n"
-    )
-    args = ["--jobs", str(jobs), *_COMMON, "--admission-policy", "job-resize", "--admission-base-threshold-s", "10"]
-    assert _run_cli([*args, "--out", str(out)]).returncode == 0
-    (first,) = json.loads(details.read_text())
-    assert "recommendation_used" not in first["admission_policy"]
-    target = first["admission_policy"]["target_gpu"]
-
-    recs = tmp_path / "recs.csv"
-    recs.write_text(f"job_id,target_gpu,recommended_gpus,duration_s\nlate,{target},2,333.0\n")
-    out2 = tmp_path / "rec.csv"
-    proc = _run_cli([*args, "--admission-recommendations", str(recs), "--out", str(out2)])
-    assert proc.returncode == 0, proc.stderr
-    (detail,) = json.loads((tmp_path / "rec-summary-job-resize-details.json").read_text())
-    assert detail["admission_policy"]["recommendation_used"] is True
-    assert (detail["admission_policy"]["new_gpus"], detail["admission_policy"]["new_duration_s"]) == (2, 333.0)
-    assert detail["admission_policy"]["capped_reason"] == "recommended"
-
-    # a row made for another target is used all the same: the target is not matched
-    recs.write_text(f"job_id,target_gpu,recommended_gpus,duration_s\nlate,{target + 1000},2,333.0\n")
-    out3 = tmp_path / "other.csv"
-    assert _run_cli([*args, "--admission-recommendations", str(recs), "--out", str(out3)]).returncode == 0
-    (other,) = json.loads((tmp_path / "other-summary-job-resize-details.json").read_text())
-    assert other["admission_policy"]["recommendation_used"] is True
-    assert other["admission_policy"]["new_gpus"] == 2
-
-
-def test_cli_rejects_recommendations_without_job_resize(tmp_path: Path) -> None:
-    recs = tmp_path / "recs.csv"
-    recs.write_text("job_id,target_gpu,recommended_gpus,duration_s\nlate,2,2,\n")
-    proc = _run_cli(["--jobs", str(_jobs_file(tmp_path)), *_COMMON, "--admission-recommendations", str(recs)])
-    assert proc.returncode == 2 and "job-resize" in proc.stderr
-
-
-def test_load_admission_recommendations(tmp_path: Path) -> None:
-    path = tmp_path / "recs.csv"
-    path.write_text("job_id,target_gpu,recommended_gpus,duration_s\na,64,32,441.04\nb,1,2,\nc,,4,9\n")
-    assert _load_admission_recommendations(path) == {
-        "a": Recommendation(64, 32, 441.04),
-        "b": Recommendation(1, 2, None),
-    }  # c has no target_gpu: skipped
-    for header in ("target_gpu,recommended_gpus", "job_id,recommended_gpus", "job_id,target_gpu"):
-        path.write_text(f"{header}\n")
-        with pytest.raises(ValueError, match="missing required column"):
-            _load_admission_recommendations(path)
-    path.write_text("job_id,target_gpu,recommended_gpus\na,2,0\n")
-    with pytest.raises(ValueError, match="< 1"):
-        _load_admission_recommendations(path)
-    with pytest.raises(ValueError, match="not found"):
-        _load_admission_recommendations(tmp_path / "nope.csv")
 
 
 # ---------------------------------------------------------------- queue_gputime rounding residue
@@ -819,61 +742,6 @@ def test_resized_job_widens_its_node_count_until_it_places() -> None:
     assert resized_nodes(1, 100, [4, 8]) == 1  # heterogeneous and nothing places: the starting value is kept
 
 
-# ---------------------------------------------------------------- recommended nodes
-
-
-def test_nodes_after_admit_uses_a_valid_recommended_node_count() -> None:
-    policy = _rec_policy({0: Recommendation(_policy_target(), 8, None, 4)})
-    assert _admit_job0(policy) == (8, 250.0)
-    assert policy.recommended_nodes == {0: 4}
-    assert policy.nodes_after_admit(0, 1, 8, [8] * 4) == 4  # recommended; the policy's own rule would give 1
-    assert policy.nodes_after_admit(1, 1, 8, [8] * 4) == 1  # no recommendation for job 1: the policy's rule
-
-
-def test_nodes_after_admit_falls_back_when_recommended_nodes_do_not_fit() -> None:
-    policy = _rec_policy({0: Recommendation(_policy_target(), 8, None, 16)})
-    _admit_job0(policy)
-    assert policy.nodes_after_admit(0, 1, 8, [8] * 4) == 1  # 16 nodes do not exist
-    policy.recommended_nodes[0] = 3
-    assert policy.nodes_after_admit(0, 1, 2, [8] * 4) == 1  # more nodes than GPUs
-    assert policy.nodes_after_admit(0, 1, 8, [2, 2, 2, 2]) == 4  # 3 nodes of 2 cannot take 8 GPUs: policy's rule
-
-
-def test_recommended_nodes_used_whatever_the_target() -> None:
-    policy = _rec_policy({0: Recommendation(_policy_target() * 2, 8, None, 4)})
-    _admit_job0(policy)
-    assert policy.recommended_nodes == {0: 4}
-
-
-@pytest.mark.parametrize("policy", ["consolidated-fcfs", "consolidated-backfill"])
-def test_schedule_places_the_job_on_the_recommended_nodes(policy: str) -> None:
-    jobs = _starvation_jobs()  # "late" (4 GPUs) is resized to 2 GPUs at target 2
-    plain = {r.job_id: r for r in schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="job-resize", admission_base_threshold_s=10.0).jobs}
-    target = plain["late"].target_gpu
-    rec = {"late": Recommendation(target, 2, None, 2)}
-    result = schedule(jobs, policy=policy, num_nodes=2, node_gpus=8, admission="job-resize",
-                      admission_base_threshold_s=10.0, admission_recommendations=rec)
-    late = {r.job_id: r for r in result.jobs}["late"]
-    assert late.gpus == 2 and late.recommendation_used
-    assert len(late.nodes) == 2 and sorted(count for _, count in late.nodes) == [1, 1]  # 1 GPU on each of 2 nodes
-
-
-def test_load_admission_recommendations_with_nodes(tmp_path: Path) -> None:
-    path = tmp_path / "recs.csv"
-    path.write_text(
-        "job_id,target_gpu,target_nodes,recommended_gpus,recommended_nodes,duration_s\n"
-        "a,64,8,32,4,441.04\nb,1,,2,,\n"
-    )
-    assert _load_admission_recommendations(path) == {
-        "a": Recommendation(64, 32, 441.04, 4, 8),
-        "b": Recommendation(1, 2, None, None, None),
-    }
-    path.write_text("job_id,target_gpu,recommended_gpus,recommended_nodes\na,2,2,0\n")
-    with pytest.raises(ValueError, match="recommended_nodes"):
-        _load_admission_recommendations(path)
-
-
 # ---------------------------------------------------------------- recommendation service integration
 
 
@@ -902,7 +770,8 @@ def test_service_recommendation_applied() -> None:
         calls.append(req)
         return ServiceRecommendation(gpus=4, nodes=1, duration_s=321.0, est_duration_linear_s=500.0)
 
-    policy = _rec_policy({}, capacity=64)
+    policy = _on([1 / 3, 1 / 3, 1 / 3])
+    policy.cluster_capacity_gpus = 64
     policy.service_recommend_fn = mock_recommend
     policy.job_specs = {0: _valid_job_spec("j0", 20, 1, 100.0)}
 
@@ -910,9 +779,8 @@ def test_service_recommendation_applied() -> None:
     assert len(calls) == 1
     req = calls[0]
     assert req.job_id == "j0"
-    assert req.direction == "down"
     assert req.orig_gpus == 20
-    assert req.target_gpus == 8  # the policy's constrained choice (best) is passed as target for "down"
+    assert req.target_gpus == 8  # the policy's constrained choice (best) is passed as the size to estimate
     assert policy.recommendation_used == {0}
     assert policy.recommendation_source[0] == "service"
     assert policy.recommendation_linear_estimates[0] == 500.0
@@ -925,7 +793,8 @@ def test_service_recommendation_none_skips_resize() -> None:
         calls.append(req)
         return None
 
-    policy = _rec_policy({}, capacity=64)
+    policy = _on([1 / 3, 1 / 3, 1 / 3])
+    policy.cluster_capacity_gpus = 64
     policy.service_recommend_fn = mock_recommend
     policy.job_specs = {0: _valid_job_spec("j0", 20, 1, 100.0)}
 
@@ -947,7 +816,8 @@ def test_memoization_same_request_calls_once() -> None:
         calls.append(req)
         return ServiceRecommendation(gpus=4, nodes=1, duration_s=321.0)
 
-    policy = _rec_policy({}, capacity=64)
+    policy = _on([1 / 3, 1 / 3, 1 / 3])
+    policy.cluster_capacity_gpus = 64
     policy.service_recommend_fn = mock_recommend
     policy.job_specs = {0: _valid_job_spec("j0", 20, 1, 100.0)}
 
@@ -976,20 +846,21 @@ def test_changed_target_triggers_new_request() -> None:
     policy.service_recommend_fn = mock_recommend
     policy.job_specs = {0: _valid_job_spec("j0", 4, 1, 100.0)}
 
-    # First state: weights [0.5, 0.5, 0.0], running [10 M GPUs] -> grows to 8 (target 8)
-    policy.weights = [0.5, 0.5, 0.0]
-    res1 = policy.admit(1.0, 0, 4, 100.0, [], [10], _anything)
+    # First state: pending 8 S GPUs (share 80) -> arriving 12-GPU job shrinks to 8 (target 8)
+    policy.weights = [0.1, 0.1, 0.8]
+    policy.job_specs = {0: _valid_job_spec("j0", 12, 1, 100.0)}
+    res1 = policy.admit(1.0, 0, 12, 100.0, [(8, 0.0)], [10], _anything)
     assert res1 == (6, 300.0)
     assert len(calls) == 1
     assert calls[0].target_gpus == 8
 
-    # Second state: weights [0.1, 0.1, 0.8], running 8 S + 9 M GPUs -> 12-GPU job grows to 24 (target 24)
-    policy.weights = [0.1, 0.1, 0.8]
-    policy.job_specs = {0: _valid_job_spec("j0", 12, 1, 100.0)}
-    res2 = policy.admit(2.0, 0, 12, 100.0, [(8, 0.0)], [9], _anything)
+    # Second state: pending 24 L GPUs (share 40) -> arriving 10-GPU job grows to 24 (target 24)
+    policy.weights = [0.5, 0.5, 0.6]
+    policy.job_specs = {0: _valid_job_spec("j0", 10, 1, 100.0)}
+    res2 = policy.admit(2.0, 0, 10, 100.0, [(24, 0.0)], [9], _anything)
     assert res2 == (16, 150.0)
     assert len(calls) == 2
-    assert calls[1].target_gpus == 24 and calls[0].target_gpus == 8
+    assert calls[1].target_gpus == 20 and calls[0].target_gpus == 8
 
 
 def test_flip_between_up_and_down_triggers_new_request() -> None:
@@ -1007,87 +878,28 @@ def test_flip_between_up_and_down_triggers_new_request() -> None:
     policy.service_recommend_fn = mock_recommend
     policy.job_specs = {0: _valid_job_spec("j0", 12, 1, 100.0)}
 
-    # State 1: shrink from 12 to 8 (direction "down")
-    policy.weights = [1 / 3, 1 / 3, 1 / 3]
-    policy.admit(1.0, 0, 12, 100.0, [], [12, 20], _anything)
-    assert len(calls) == 1
-    assert calls[0].direction == "down"
-
-    # State 2: grow from 12 to 24 (direction "up")
+    # State 1: pending 8 S GPUs (share 80) -> shrink from 12 to 8 (down)
     policy.weights = [0.1, 0.1, 0.8]
-    policy.admit(2.0, 0, 12, 100.0, [(8, 0.0)], [9], _anything)
+    policy.admit(1.0, 0, 12, 100.0, [(8, 0.0)], [12, 20], _anything)
+    assert len(calls) == 1
+    assert (calls[0].orig_gpus, calls[0].target_gpus) == (12, 8)
+
+    # State 2: pending 24 L GPUs (share 40) -> grow from 10 to 24 (up)
+    policy.weights = [0.5, 0.5, 0.6]
+    policy.job_specs = {0: _valid_job_spec("j0", 10, 1, 100.0)}
+    policy.admit(2.0, 0, 10, 100.0, [(24, 0.0)], [9], _anything)
     assert len(calls) == 2
-    assert calls[1].direction == "up"
-
-
-def test_file_and_service_recommendations_identical_details(tmp_path: Path) -> None:
-    from kavier.cli.cluster import _resized_details
-    from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
-
-    # Setup starvation trace
-    jobs = [
-        {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog",
-         "metadata": {"metadata.model_name": "m", "metadata.method": "f", "metadata.tokens_per_sample": "100", "metadata.batch_size": "8"}},
-        {"submit_s": 1.0, "gpus": 2, "duration_s": 10.0, "nodes": 1, "job_id": "xs",
-         "metadata": {"metadata.model_name": "m", "metadata.method": "f", "metadata.tokens_per_sample": "100", "metadata.batch_size": "8"}},
-        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "m",
-         "metadata": {"metadata.model_name": "m", "metadata.method": "f", "metadata.tokens_per_sample": "100", "metadata.batch_size": "8"}},
-        {"submit_s": 100.0, "gpus": 4, "duration_s": 100.0, "nodes": 1, "job_id": "late",
-         "metadata": {"metadata.model_name": "m", "metadata.method": "f", "metadata.tokens_per_sample": "100", "metadata.batch_size": "8", "metadata.train_runtime": "50.0"}},
-    ]
-    meta_dict = {j["job_id"]: j["metadata"] for j in jobs}
-
-    # Run 1: file recommendation
-    rec_file = {"late": Recommendation(target_gpu=2, gpus=2, duration_s=333.0, nodes=1)}
-    res_file = schedule(
-        jobs, policy="consolidated-backfill", num_nodes=2, node_gpus=8,
-        admission="job-resize", admission_base_threshold_s=10.0, admission_recommendations=rec_file
-    )
-    details_file = _resized_details(res_file, meta_dict)
-
-    # Run 2: service recommendation
-    def service_rec(req):
-        return ServiceRecommendation(gpus=2, nodes=1, duration_s=333.0)
-
-    res_service = schedule(
-        jobs, policy="consolidated-backfill", num_nodes=2, node_gpus=8,
-        admission="job-resize", admission_base_threshold_s=10.0, admission_recommend=service_rec
-    )
-    details_service = _resized_details(res_service, meta_dict)
-
-    # Except for recommendation_source (file vs service), details are identical
-    assert len(details_file) == len(details_service) == 1
-    assert details_file[0]["admission_policy"]["recommendation_used"] == details_service[0]["admission_policy"]["recommendation_used"] == True
-    assert details_file[0]["admission_policy"]["new_gpus"] == details_service[0]["admission_policy"]["new_gpus"]
-    assert details_file[0]["admission_policy"]["new_duration_s"] == details_service[0]["admission_policy"]["new_duration_s"]
-    assert details_file[0]["admission_policy"]["capped_reason"] == details_service[0]["admission_policy"]["capped_reason"] == "recommended"
-
-
-def test_cli_mutual_exclusion_recommender_flags(tmp_path: Path) -> None:
-    jobs = tmp_path / "jobs.csv"
-    jobs.write_text(
-        "job_id,submit_s,gpus,duration_s,nodes,metadata.model_name,metadata.method,metadata.tokens_per_sample,metadata.batch_size\n"
-        "j1,0,4,100,1,m,f,100,8\n"
-    )
-    recs = tmp_path / "recs.csv"
-    recs.write_text("job_id,target_gpu,recommended_gpus\nj1,2,2\n")
-
-    proc = _run_cli([
-        "--jobs", str(jobs), *_COMMON, "--admission-policy", "job-resize",
-        "--admission-recommendations", str(recs),
-        "--admission-recommender-url", "http://127.0.0.1:8765"
-    ])
-    assert proc.returncode == 2 and "mutually exclusive" in proc.stderr
+    assert calls[1].orig_gpus == 10 and calls[1].target_gpus > 10
 
 
 def test_cli_recommender_url_requires_job_resize(tmp_path: Path) -> None:
     jobs = tmp_path / "jobs.csv"
     jobs.write_text("job_id,submit_s,gpus,duration_s,nodes\nj1,0,4,100,1\n")
     proc = _run_cli([
-        "--jobs", str(jobs), *_COMMON, "--admission-policy", "job-halt",
+        "--jobs", str(jobs), *_COMMON, "--admission-policy", "hold",
         "--admission-recommender-url", "http://127.0.0.1:8765"
     ])
-    assert proc.returncode == 2 and "job-resize" in proc.stderr
+    assert proc.returncode == 2 and ("fair-share" in proc.stderr or "job-resize" in proc.stderr)
 
 
 @pytest.mark.parametrize(
@@ -1104,6 +916,7 @@ def test_cli_with_recommender_service(
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     received: list[dict] = []
+    candidates: list[dict] = []
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
@@ -1117,6 +930,17 @@ def test_cli_with_recommender_service(
                 self.send_response(404); self.end_headers()
         def do_POST(self):
             if self.path == "/recommend":
+                length = int(self.headers.get("Content-Length", 0))
+                req = json.loads(self.rfile.read(length))
+                candidates.append(req)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                best = min(req["candidates"], key=lambda c: abs(c["gpus"] - 2))
+                resp = {"job_id": req["job_id"], "recommended": True, "gpus": best["gpus"], "nodes": 1,
+                        "throughput": 12.5, "jain_index": best["jain_index"], "throughput_gain": 1.0}
+                self.wfile.write(json.dumps(resp).encode("utf-8"))
+            elif self.path == "/duration":
                 length = int(self.headers.get("Content-Length", 0))
                 req = json.loads(self.rfile.read(length))
                 received.append(req)
@@ -1145,8 +969,7 @@ def test_cli_with_recommender_service(
         jobs.write_text(
             "job_id,submit_s,gpus,duration_s,nodes,metadata.model_name,metadata.method,metadata.tokens_per_sample,metadata.batch_size,metadata.train_runtime,metadata.training_time_seconds\n"
             "hog,0,16,1000,2,m,f,100,8,500,\n"
-            "xs,1,2,10,1,m,f,100,8,5,\n"
-            "m,90,6,10,1,m,f,100,8,5,\n"
+            "m,1,6,10,1,m,f,100,8,5,\n"
             f"late,100,4,100,1,m,f,100,8,50,{training_time}\n"
         )
         out = tmp_path / "out.csv"
@@ -1160,8 +983,8 @@ def test_cli_with_recommender_service(
         assert summary["admission"] == "job-resize"
         assert summary["recommender"] == "service"
         assert summary["recommender_url"] == f"http://127.0.0.1:{port}"
-        assert summary["recommender_requests"] == 1
-        assert summary["recommender_answered"] == 1
+        assert summary["recommender_requests"] == 2  # POST /recommend (size) + POST /duration (duration)
+        assert summary["recommender_answered"] == 2
         assert summary["recommender_no_recommendation"] == 0
 
         details = json.loads((tmp_path / "out-summary-job-resize-details.json").read_text())
@@ -1169,18 +992,24 @@ def test_cli_with_recommender_service(
         d = details[0]
         assert d["admission_policy"]["recommendation_used"] is True
         assert d["admission_policy"]["recommendation_source"] == "service"
-        assert d["admission_policy"]["new_gpus"] == 2
-        assert d["admission_policy"]["new_duration_s"] == 350.0
+        assert d["admission_policy"]["resources"]["new_gpus"] == 2
+        assert d["admission_policy"]["resources"]["new_throughput"] == 12.5  # the service's throughput of the new size
+        assert "throughput" not in d["resources"]  # the original throughput is not known to the simulator
+        assert d["admission_policy"]["duration"]["new_duration_s"] == 350.0
         # What the simulator sent to the service: training_time_seconds next to train_runtime and duration_s
+        assert len(candidates) >= 1  # the service chose the size among the candidates
+        assert candidates[0]["alpha_throughput"] == 0.3
+        assert all(set(c) == {"gpus", "jain_index"} for c in candidates[0]["candidates"])
         assert len(received) == 1
+        assert received[0]["new_throughput"] == 12.5  # the throughput of the chosen size goes on to /duration
         assert received[0]["output"] == {
             "train_runtime": 50.0,
             "duration_s": 100.0,
             "training_time_seconds": expected_output_value,
         }
-        assert d["admission_policy"]["new_train_runtime"] == 175.0  # 50 * 350 / 100
-        assert d["admission_policy"]["new_training_time_seconds"] == expected_new_training_time
-        assert d["output"] == {"train_runtime": 50.0, "duration_s": 100.0, "training_time_seconds": expected_output_value}
+        assert d["admission_policy"]["duration"]["new_train_runtime"] == 175.0  # 50 * 350 / 100
+        assert d["admission_policy"]["duration"]["new_training_time_seconds"] == expected_new_training_time
+        assert d["duration"] == {"train_runtime": 50.0, "duration_s": 100.0, "training_time_seconds": expected_output_value}
         assert d["estimations_linear"]["est_duration_linear_s"] == 200.0
     finally:
         server.shutdown()
@@ -1202,7 +1031,7 @@ def test_cli_with_recommender_service_fallback(tmp_path: Path) -> None:
             else:
                 self.send_response(404); self.end_headers()
         def do_POST(self):
-            if self.path == "/recommend":
+            if self.path in ("/recommend", "/duration"):
                 self.send_response(500)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -1220,8 +1049,7 @@ def test_cli_with_recommender_service_fallback(tmp_path: Path) -> None:
         jobs.write_text(
             "job_id,submit_s,gpus,duration_s,nodes,metadata.model_name,metadata.method,metadata.tokens_per_sample,metadata.batch_size,metadata.train_runtime\n"
             "hog,0,16,1000,2,m,f,100,8,500\n"
-            "xs,1,2,10,1,m,f,100,8,5\n"
-            "m,90,6,10,1,m,f,100,8,5\n"
+            "m,1,6,10,1,m,f,100,8,5\n"
             "late,100,4,100,1,m,f,100,8,50\n"
         )
         out = tmp_path / "out.csv"
@@ -1235,9 +1063,9 @@ def test_cli_with_recommender_service_fallback(tmp_path: Path) -> None:
         summary = json.loads(proc.stdout[proc.stdout.index("{") :])
         assert summary["admission"] == "job-resize"
         assert summary["recommender"] == "service"
-        assert summary["recommender_requests"] == 1
+        assert summary["recommender_requests"] == 2  # POST /recommend and POST /duration both fail
         assert summary["recommender_answered"] == 0
-        assert summary["recommender_fallbacks"]["service-error"] == 1
+        assert summary["recommender_fallbacks"]["service-error"] == 2
 
         details = json.loads((tmp_path / "out-summary-job-resize-details.json").read_text())
         assert len(details) == 1
@@ -1252,3 +1080,16 @@ def test_cli_with_recommender_service_fallback(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_count_overtaken_counts_newer_jobs_started_ahead() -> None:
+    from kavier.sdk.cluster.core.engine import _count_overtaken
+
+    pending = [(10, 0.0), (11, 1.0), (12, 2.0), (13, 3.0)]  # rows start with the job idx, queue order = age
+    counts: dict[int, int] = {}
+    _count_overtaken(counts, pending, admitted=[2, 3])  # the two newest start; 10 and 11 are overtaken twice
+    assert counts == {10: 2, 11: 2}
+    _count_overtaken(counts, [(10, 0.0), (11, 1.0)], admitted=[1])  # 11 starts later: 10 is overtaken once more
+    assert counts == {10: 3, 11: 2}
+    _count_overtaken(counts, [(10, 0.0)], admitted=[])  # nothing started: unchanged
+    assert counts == {10: 3, 11: 2}
