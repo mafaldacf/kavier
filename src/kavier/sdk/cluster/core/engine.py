@@ -402,6 +402,11 @@ def run_backfill(
     fairshare_behind: dict[int, float] = {}        # idx -> accumulated fairshare_behind_s
     fairshare_heads: dict[int, float] = {}         # idx -> accumulated fairshare_head_s
     overtaken: dict[int, int] = {}             # idx -> newer jobs that started while it waited
+    # One admission policy per VC when every VC has its own queue (see _admit_backfill_per_vc)
+    vc_policies: dict[str, BaseAdmission] = {}
+    if admission is not None and per_vc:
+        admission.queue_policies = vc_policies
+    queue_of = (lambda row: job_by_idx[row[0]].vc) if per_vc else None
 
     time = arrivals[0][1]
     # --------------------------------------
@@ -419,12 +424,18 @@ def run_backfill(
             completed.add(finished_idx)
             _vc_release(vc_quotas, vc_in_use, job_by_idx[finished_idx])
         if admission is not None:
-            first_new = _admit_backfill_halt(admission, pending, first_new, time, overtaken)
-            _admit_backfill(
-                admission, pending, first_new, running, time, job_by_idx,
-                lambda row: _distributed_feasible(total, job_by_idx[row[0]], vc_quotas),
-                consolidated=False, overtaken=overtaken,
-            )
+            feasible_for = lambda row: _distributed_feasible(total, job_by_idx[row[0]], vc_quotas)  # noqa: E731
+            if per_vc:
+                _admit_backfill_per_vc(
+                    admission, vc_policies, pending, first_new, running, time, job_by_idx, feasible_for,
+                    consolidated=False, overtaken=overtaken, is_backfill=not fifo,
+                )
+            else:
+                first_new = _admit_backfill_halt(admission, pending, first_new, time, overtaken, not fifo)
+                _admit_backfill(
+                    admission, pending, first_new, running, time, job_by_idx, feasible_for,
+                    consolidated=False, overtaken=overtaken, is_backfill=not fifo,
+                )
         if priorities:
             pending.sort(key=lambda t: (-job_by_idx[t[0]].priority, job_by_idx[t[0]].submit_s))
         admitted: list[int] = []
@@ -466,7 +477,7 @@ def run_backfill(
                 index, time, gpus, nodes, hoq, fairshare_behind.get(index, 0.0), fairshare_heads.get(index, 0.0)
             )
             admitted.append(queue_pos)
-        _count_overtaken(overtaken, pending, admitted)
+        _count_overtaken(overtaken, pending, admitted, queue_of)
         for queue_pos in reversed(admitted):
             pending.pop(queue_pos)
 
@@ -621,11 +632,13 @@ def _admit_backfill_halt(
     first_new: int,
     time: float,
     overtaken: Mapping[int, int] | None = None,
+    is_backfill: bool = True,
 ) -> int:
     """Halt-policy step for a backfill kernel; returns the (possibly shifted) ``first_new``. No-op for other policies.
 
     Runs :func:`_admit_halt` on the queue as it was before this tick's arrivals (``pending_without_new_arrivals``):
-    released jobs re-enter ahead of the ``arrivals`` and rejected arrivals are removed.
+    released jobs re-enter ahead of the ``arrivals`` and rejected arrivals are removed. ``is_backfill=False``
+    (strict per-VC FIFO queues) drops the overtaken condition from the starvation check.
     """
     if not hasattr(admission, "should_halt"):
         return first_new
@@ -633,23 +646,31 @@ def _admit_backfill_halt(
     arrivals = pending[first_new:]
     overtaken = overtaken or {}
     queued = [(other[2], other[1], overtaken.get(other[0], 0), other[0]) for other in pending_without_new_arrivals]
-    released, admitted = _admit_halt(admission, time, queued, arrivals, is_backfill=True)
+    released, admitted = _admit_halt(admission, time, queued, arrivals, is_backfill=is_backfill)
     pending[first_new:] = released + admitted
     return first_new + len(released)
 
 
-def _count_overtaken(counts: dict[int, int], pending: Sequence[tuple], admitted: Sequence[int]) -> None:
+def _count_overtaken(
+    counts: dict[int, int],
+    pending: Sequence[tuple],
+    admitted: Sequence[int],
+    queue_of: Callable[[tuple], str] | None = None,
+) -> None:
     """Backfill bookkeeping: each job that stays queued gains 1 for every job behind it admitted this tick.
 
     ``admitted`` holds the positions in ``pending`` (before the admitted rows are removed) of the jobs started.
+    With ``queue_of`` (one queue per VC) only jobs of the same queue count: a job of another VC starting is
+    not an overtake, since the two never were in the same queue.
     """
-    started_behind = 0
+    started_behind: dict[str | None, int] = {}
     admitted_positions = set(admitted)
     for pos in range(len(pending) - 1, -1, -1):
+        queue = queue_of(pending[pos]) if queue_of else None
         if pos in admitted_positions:
-            started_behind += 1
-        elif started_behind:
-            counts[pending[pos][0]] = counts.get(pending[pos][0], 0) + started_behind
+            started_behind[queue] = started_behind.get(queue, 0) + 1
+        elif started_behind.get(queue):
+            counts[pending[pos][0]] = counts.get(pending[pos][0], 0) + started_behind[queue]
 
 
 def _admit_backfill(
@@ -663,6 +684,7 @@ def _admit_backfill(
     consolidated: bool,
     empty: Sequence[int] = (),
     overtaken: Mapping[int, int] | None = None,
+    is_backfill: bool = True,
 ) -> None:
     """Admission for a backfill kernel: re-size the jobs that arrived this tick (``pending[first_new:]``).
 
@@ -682,7 +704,7 @@ def _admit_backfill(
         queued = [(other[2], other[1], overtaken.get(other[0], 0), other[0]) for other in pending[:pos]]
         in_use = [sum(count for _, count in assignment) for _, _, assignment in running]
         new_gpus, new_duration = admission.admit(
-            time, row[0], gpus, duration, queued, in_use, feasible_for(row), is_backfill=True
+            time, row[0], gpus, duration, queued, in_use, feasible_for(row), is_backfill=is_backfill
         )
         if new_gpus == gpus:
             continue
@@ -691,6 +713,56 @@ def _admit_backfill(
         if consolidated:
             row = row[:3] + (admission.nodes_after_admit(row[0], row[3], new_gpus, empty),) + row[4:]
         pending[pos] = row
+
+
+def _admit_backfill_per_vc(
+    admission: BaseAdmission,
+    policies: dict[str, BaseAdmission],
+    pending: list[tuple],
+    first_new: int,
+    running: Sequence[tuple[float, int, tuple[tuple[int, int], ...]]],
+    time: float,
+    job_by_idx: dict[int, Job],
+    feasible_for: Callable[[tuple], Callable[[int], bool]],
+    consolidated: bool,
+    empty: Sequence[int] = (),
+    overtaken: Mapping[int, int] | None = None,
+    is_backfill: bool = True,
+) -> None:
+    """Admission with one queue per VC (``vc_queues``): every VC runs its own policy on its own jobs.
+
+    ``policies`` maps each VC to its policy (created from ``admission`` with :meth:`BaseAdmission.for_queue`
+    the first time the VC is seen). For every VC, the halt step (:func:`_admit_backfill_halt`) and the
+    re-sizing (:func:`_admit_backfill`) see only that VC's queued jobs, arrivals and running jobs, so its
+    starvation check, weights and halted queue are its own. ``pending`` is rebuilt in place in the same
+    layout as the single-queue path: the jobs already queued (unchanged order), then the released jobs of
+    every VC (by submit time), then the admitted arrivals (in arrival order, re-sized).
+    """
+    def vc_of(row: tuple) -> str:
+        return job_by_idx[row[0]].vc
+
+    queued, arrivals = pending[:first_new], pending[first_new:]
+    # VCs with a policy already may hold halted jobs even with nothing queued now: refresh them too
+    vcs = sorted({vc_of(row) for row in pending} | set(policies))
+    released_all: list[tuple] = []
+    admitted_by_idx: dict[int, tuple] = {}
+    for vc in vcs:
+        policy = policies.get(vc)
+        if policy is None:
+            policy = policies[vc] = admission.for_queue(vc)
+        sub = [row for row in queued if vc_of(row) == vc]
+        n_queued = len(sub)
+        sub += [row for row in arrivals if vc_of(row) == vc]
+        sub_first_new = _admit_backfill_halt(policy, sub, n_queued, time, overtaken, is_backfill)
+        vc_running = [entry for entry in running if job_by_idx[entry[1]].vc == vc]
+        _admit_backfill(
+            policy, sub, sub_first_new, vc_running, time, job_by_idx, feasible_for,
+            consolidated=consolidated, empty=empty, overtaken=overtaken, is_backfill=is_backfill,
+        )
+        released_all += sub[n_queued:sub_first_new]
+        admitted_by_idx.update((row[0], row) for row in sub[sub_first_new:])
+    released_all.sort(key=lambda row: row[1])  # stable: FIFO by submit time across VCs
+    pending[:] = queued + released_all + [admitted_by_idx[row[0]] for row in arrivals if row[0] in admitted_by_idx]
 
 
 def _mark_heads(
@@ -1081,6 +1153,11 @@ def run_backfill_consolidated(
     overtaken: dict[int, int] = {}             # idx -> newer jobs that started while it waited
 
     empty = list(capacities) if heterogeneous else [node_gpus] * num_nodes
+    # One admission policy per VC when every VC has its own queue (see _admit_backfill_per_vc)
+    vc_policies: dict[str, BaseAdmission] = {}
+    if admission is not None and per_vc:
+        admission.queue_policies = vc_policies
+    queue_of = (lambda row: job_by_idx[row[0]].vc) if per_vc else None
     time = arrivals[0][1]
     while len(done) < n:
         first_new = len(pending)
@@ -1094,12 +1171,20 @@ def run_backfill_consolidated(
             completed.add(finished_idx)
             _vc_release(vc_quotas, vc_in_use, job_by_idx[finished_idx])
         if admission is not None:
-            first_new = _admit_backfill_halt(admission, pending, first_new, time, overtaken)
-            _admit_backfill(
-                admission, pending, first_new, running, time, job_by_idx,
-                lambda row: _consolidated_feasible(empty, row[3], node_gpus, job_by_idx[row[0]], vc_quotas),
-                consolidated=True, empty=empty, overtaken=overtaken,
+            feasible_for = lambda row: _consolidated_feasible(  # noqa: E731
+                empty, row[3], node_gpus, job_by_idx[row[0]], vc_quotas
             )
+            if per_vc:
+                _admit_backfill_per_vc(
+                    admission, vc_policies, pending, first_new, running, time, job_by_idx, feasible_for,
+                    consolidated=True, empty=empty, overtaken=overtaken, is_backfill=not fifo,
+                )
+            else:
+                first_new = _admit_backfill_halt(admission, pending, first_new, time, overtaken, not fifo)
+                _admit_backfill(
+                    admission, pending, first_new, running, time, job_by_idx, feasible_for,
+                    consolidated=True, empty=empty, overtaken=overtaken, is_backfill=not fifo,
+                )
         if priorities:
             pending.sort(key=lambda t: (-job_by_idx[t[0]].priority, job_by_idx[t[0]].submit_s))
         admitted: list[int] = []
@@ -1153,7 +1238,7 @@ def run_backfill_consolidated(
                 fairshare_behind.get(index, 0.0), fairshare_heads.get(index, 0.0),
             )
             admitted.append(queue_pos)
-        _count_overtaken(overtaken, pending, admitted)
+        _count_overtaken(overtaken, pending, admitted, queue_of)
         for queue_pos in reversed(admitted):
             pending.pop(queue_pos)
 

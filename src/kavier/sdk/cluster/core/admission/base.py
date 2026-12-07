@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
@@ -216,6 +217,10 @@ def resized_nodes(nodes: int, gpus: int, node_capacities: Sequence[int]) -> int:
 class BaseAdmission:
     """Base class for stateful admission policies."""
 
+    # Attribute names :meth:`for_queue` shares between the per-VC copies (and the parent) instead of copying: clients and
+    # the per-job records read after the run. A subclass lists its own; :meth:`for_queue` joins those of all base classes.
+    shared_across_queues: tuple[str, ...] = ()
+
     def nodes_after_admit(self, idx: int, nodes: int, gpus: int, node_capacities: Sequence[int]) -> int:
         """Node count of job ``idx`` that asked for ``nodes`` and now runs with ``gpus`` GPUs."""
         return resized_nodes(nodes, gpus, node_capacities)
@@ -247,6 +252,34 @@ class BaseAdmission:
         self.dominant_category: str | None = None
         self.dominant_category_idx: int | None = None
         self.weights: list[float] = [1.0 / len(self.categories)] * len(self.categories)
+        # One independent policy per queue (VC) when the kernel runs one queue per VC (``vc_queues``);
+        # filled by the kernel through :meth:`for_queue`, keyed by VC label. Empty for single-queue runs.
+        self.queue_policies: dict[str, BaseAdmission] = {}
+
+    def for_queue(self, key: str) -> BaseAdmission:
+        """A fresh policy for one queue (VC) of a multi-queue run: a deep copy with its own state.
+
+        The copy has its own starvation switch, weights, dominant category and (for halt policies) halted
+        queue, so one VC's starvation never halts or re-sizes another VC's jobs. ``queue_policies`` is not
+        copied (the copy starts with none). Attributes that cannot be deep-copied (e.g. an HTTP client
+        holding an ``SSLContext``) and those named in ``shared_across_queues`` are shared with this policy,
+        not copied, so they must not hold per-queue state. The per-job records a subclass keeps for the results
+        (e.g. ``resizes``) are listed there: every job belongs to exactly one queue, so all copies write
+        into the one object the parent exposes.
+        """
+        memo: dict[int, Any] = {id(self.queue_policies): {}}
+        shared_names = {name for cls in type(self).__mro__ for name in vars(cls).get("shared_across_queues", ())}
+        for name, value in vars(self).items():
+            if name == "queue_policies":
+                continue
+            if name not in shared_names:
+                try:
+                    copy.deepcopy(value)
+                    continue
+                except Exception:  # not copyable (SSLContext, lock, socket, ...): share it
+                    pass
+            memo[id(value)] = value  # deepcopy returns the memoised object itself: shared, not copied
+        return copy.deepcopy(self, memo)
 
     def check_starvation(self, now: float, pending: Sequence[Any], is_backfill: bool = False) -> None:
         """Update the switch and weights from the pending queue times (called at every admit).

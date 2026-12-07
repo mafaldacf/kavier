@@ -37,6 +37,14 @@ class AdmissionPolicyFairShare(BaseAdmission):
     # True: ``admit`` never applies a resize-down (the job keeps its original config); for subclasses that handle those jobs elsewhere
     disallow_resize_down = False
 
+    # Per-job records read after the run: shared by the per-VC copies (see ``BaseAdmission.for_queue``)
+    shared_across_queues = (
+        "recommendation_used", "resize_skipped", "recommended_nodes", "recommendation_source",
+        "recommendation_fallback_reason", "recommendation_linear_estimates", "resizes", "jain_index_before",
+        "jain_index", "jain_weights", "queue_job_gpus", "target_gpus", "best_gpus", "best_nodes",
+        "capped_reasons", "candidate_throughput", "new_throughput",
+    )
+
     def __init__(
         self,
         base_threshold_s: float = DEFAULT_BASE_THRESHOLD_S,

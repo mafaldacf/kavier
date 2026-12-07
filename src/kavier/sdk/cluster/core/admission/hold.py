@@ -17,6 +17,9 @@ class AdmissionPolicyHold(BaseAdmission):
     from the dominant starved category while policy_action_enabled is True.
     """
 
+    # Per-job records read after the run: shared by the per-VC copies (see ``BaseAdmission.for_queue``)
+    shared_across_queues = ("halted_indices", "halted_at_s", "halted_by", "released_at_s")
+
     def __init__(
         self,
         base_threshold_s: float = DEFAULT_BASE_THRESHOLD_S,

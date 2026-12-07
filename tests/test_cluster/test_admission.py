@@ -535,6 +535,88 @@ def test_invalid_categories_rejected_by_schedule() -> None:
         )
 
 
+# ---------------------------------------------------------------- one policy per VC (vc_queues)
+
+_VC_QUOTAS = {"vc_a": 1000, "vc_b": 1000}  # loose: the quotas never bind, only the per-VC queues matter
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_vc_queues_resize_is_recorded_and_only_the_starved_vc_is_resized(policy: str) -> None:
+    """Same starvation as :func:`_starvation_jobs`, all in vc_a (so it alone is starved); a 4-GPU job of vc_b, whose
+    queue is empty, arrives with it. With one policy per VC, vc_a's 'late' job becomes 5 GPUs / 80 s and the result
+    records it (the per-VC copies write into the parent's records); vc_b's job is left as it was."""
+    jobs = [{**job, "vc": "vc_a"} for job in _starvation_jobs()]
+    jobs.append({"submit_s": 100.0, "gpus": 4, "duration_s": 100.0, "nodes": 1, "job_id": "other", "vc": "vc_b"})
+    result = schedule(
+        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="job-resize", admission_base_threshold_s=10.0,
+        vc_quotas=_VC_QUOTAS, vc_queues=True,
+    )
+    rec = {r.job_id: r for r in result.jobs}
+    assert [j for j, r in rec.items() if r.resized] == ["late"]
+    late = rec["late"]
+    assert (late.orig_gpus, late.gpus) == (4, 5)
+    assert (late.orig_duration_s, late.runtime_s) == (100.0, 80.0)  # the duration the engine ran, not the original
+    assert late.end_s - late.start_s == pytest.approx(80.0)
+    assert late.jain_index > 0 and late.queue_job_gpus  # the other per-job records come through as well
+    assert (rec["other"].orig_gpus, rec["other"].gpus, rec["other"].runtime_s) == (4, 4, 100.0)
+    assert result.cluster.n_resized == 1
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_vc_queues_hold_is_recorded_and_only_the_starved_vc_holds(policy: str) -> None:
+    """Same trace as :func:`test_policy_halt_halts_jobs_from_different_categories` in vc_a, plus a 2-GPU (XS) job of
+    vc_b arriving with it. vc_a is starved (dominant category S): its XS job is halted until the hog ends, and the
+    result records the hold and the time held. vc_b is not starved, so its XS job is not halted."""
+    vc_a = [
+        {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
+        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s1"},
+        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s2"},
+        {"submit_s": 100.0, "gpus": 4, "duration_s": 50.0, "nodes": 1, "job_id": "late_s"},
+        {"submit_s": 100.0, "gpus": 2, "duration_s": 50.0, "nodes": 1, "job_id": "late_xs"},
+    ]
+    jobs = [{**job, "vc": "vc_a"} for job in vc_a]
+    jobs.append({"submit_s": 100.0, "gpus": 2, "duration_s": 50.0, "nodes": 1, "job_id": "other_xs", "vc": "vc_b"})
+    result = schedule(
+        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="hold", admission_base_threshold_s=10.0,
+        vc_quotas=_VC_QUOTAS, vc_queues=True,
+    )
+    rec = {r.job_id: r for r in result.jobs}
+    assert [j for j, r in rec.items() if r.halted] == ["late_xs"]
+    held = rec["late_xs"]
+    assert held.admission_time_s > 0  # held back from the queue until the hog ended the starvation
+    assert held.halted_by == "S"
+    assert held.released_at_s > held.halted_at_s == 100.0
+    assert rec["other_xs"].admission_time_s == 0
+    assert result.cluster.n_halted == 1
+
+
+def test_for_queue_copies_share_the_per_job_records_but_not_the_starvation_state() -> None:
+    parent = AdmissionPolicyFairShare(cluster_capacity_gpus=16)
+    copy_a, copy_b = parent.for_queue("vc_a"), parent.for_queue("vc_b")
+    assert copy_a.resizes is parent.resizes is copy_b.resizes
+    assert copy_a.jain_index is parent.jain_index and copy_a.best_gpus is parent.best_gpus
+    assert copy_a.weights is not parent.weights and copy_a._request_memo is not parent._request_memo
+    copy_a.policy_action_enabled = True
+    assert not parent.policy_action_enabled and not copy_b.policy_action_enabled
+
+
+def test_for_queue_hold_copies_share_halted_records_and_keep_their_own_halted_queue() -> None:
+    parent = AdmissionPolicyHold()
+    copy = parent.for_queue("vc_a")
+    assert copy.halted_indices is parent.halted_indices and copy.halted_at_s is parent.halted_at_s
+    assert copy.halted_by is parent.halted_by and copy.released_at_s is parent.released_at_s
+    assert copy.halted_queue is not parent.halted_queue
+
+
+def test_for_queue_mix_copies_share_both_the_resize_and_the_halt_records() -> None:
+    from kavier.sdk.cluster.core.admission import AdmissionPolicyMixFairShareHold
+
+    parent = AdmissionPolicyMixFairShareHold(cluster_capacity_gpus=16)
+    copy = parent.for_queue("vc_a")
+    assert copy.resizes is parent.resizes and copy.halted_indices is parent.halted_indices
+    assert copy.halted_queue is not parent.halted_queue
+
+
 # ---------------------------------------------------------------- CLI + YAML config
 
 _JOBS_CSV = (
