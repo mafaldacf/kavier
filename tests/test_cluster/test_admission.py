@@ -36,7 +36,7 @@ from kavier.sdk.cluster.core.admission import (
 )
 
 POLICIES = ["distributed-fcfs", "distributed-backfill", "consolidated-fcfs", "consolidated-backfill"]
-SML = Categories.from_mapping({"S": 8, "M": 16, "L": None})  # 3 categories keep the hand maths short
+SML = Categories.from_mapping({"S": 1, "M": 9, "L": 17})  # 3 categories keep the hand maths short
 
 
 @pytest.fixture(autouse=True)
@@ -78,7 +78,7 @@ def test_default_category_boundaries(gpus: int, expected: str) -> None:
 
 
 def test_custom_categories_and_index() -> None:
-    cats = Categories.from_mapping({"S": 8, "M": 16, "L": None})
+    cats = Categories.from_mapping({"S": 1, "M": 9, "L": 17})
     assert len(cats) == 3
     assert [cats.index(g) for g in (1, 8, 9, 16, 17, 99)] == [0, 0, 1, 1, 2, 2]
 
@@ -87,11 +87,12 @@ def test_custom_categories_and_index() -> None:
     ("spec", "message"),
     [
         ({}, "non-empty mapping"),
-        ({"S": 8, "L": 16}, "no upper bound"),  # last must be unbounded
-        ({"S": 8, "M": 8, "L": None}, "greater than the previous"),  # not strictly ascending
-        ({"S": 8, "M": 4, "L": None}, "greater than the previous"),
-        ({"S": 0, "L": None}, "greater than the previous"),
-        ({"S": 2.5, "L": None}, "greater than the previous"),
+        ({"S": 2, "L": 16}, "must start at 1"),  # first must be 1
+        ({"S": 1, "M": 9, "L": 9}, "greater than the previous"),  # not strictly ascending
+        ({"S": 1, "M": 9, "L": 4}, "greater than the previous"),
+        ({"S": 0, "L": 9}, "greater than the previous"),
+        ({"S": 1, "L": 2.5}, "greater than the previous"),
+        ({"S": 1, "L": None}, "greater than the previous"),  # null is no longer allowed
     ],
 )
 def test_invalid_categories_rejected(spec: dict, message: str) -> None:
@@ -149,7 +150,7 @@ def test_weights_are_epsilon_smoothed() -> None:
     # S job waited 100 s, M job 300 s, L job 600 s; the same epsilon (base_threshold_s = 10) for every category
     # Smoothed: S = 100+10=110, M = 300+10=310, L = 600+10=610; sum = 1030
     # Weights = [110/1030, 310/1030, 610/1030]
-    policy.check_starvation(1000.0, [(4, 900.0), (12, 700.0), (24, 400.0)])
+    policy.check_hol_blocking(1000.0, [(24, 400.0), (12, 700.0), (4, 900.0)])
     assert policy.policy_action_enabled
     assert policy.dominant_category == "L"
     assert policy.weights == pytest.approx([110 / 1030, 310 / 1030, 610 / 1030])
@@ -157,7 +158,7 @@ def test_weights_are_epsilon_smoothed() -> None:
 
 def test_category_without_waiting_jobs_gets_positive_smoothed_weight() -> None:
     policy = AdmissionPolicyFairShare(base_threshold_s=10.0)  # default 5 categories: XS, S, M, L, XL
-    policy.check_starvation(100.0, [(4, 0.0)])  # only an S job waits (wait 100 s)
+    policy.check_hol_blocking(100.0, [(4, 0.0)])  # only an S job waits (wait 100 s)
     # epsilon = base_threshold_s = 10 for every category; S smoothed = 100+10 = 110, others = 10; sum = 150
     # All weights remain strictly positive
     assert all(w > 0 for w in policy.weights)
@@ -166,9 +167,9 @@ def test_category_without_waiting_jobs_gets_positive_smoothed_weight() -> None:
 
 def test_weights_refresh_at_every_call() -> None:
     policy = AdmissionPolicyFairShare(base_threshold_s=10.0, categories=SML)
-    policy.check_starvation(100.0, [(4, 0.0)])  # S waits 100 s
+    policy.check_hol_blocking(100.0, [(4, 0.0)])  # S waits 100 s
     assert policy.weights == pytest.approx([110 / 130, 10 / 130, 10 / 130])
-    policy.check_starvation(101.0, [(24, 0.0)])  # L waits 101 s
+    policy.check_hol_blocking(101.0, [(24, 0.0)])  # L waits 101 s
     assert policy.weights == pytest.approx([10 / 131, 10 / 131, 111 / 131])
 
 
@@ -182,6 +183,7 @@ def _on(
     policy.policy_action_enabled = True
     policy.weights = weights
     policy.check_starvation = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    policy.check_hol_blocking = lambda *args, **kwargs: None  # type: ignore[method-assign]
     return policy
 
 
@@ -285,7 +287,7 @@ def test_queue_snapshot_includes_job_id_hash() -> None:
 def test_halt_admission_dormant_and_tracking() -> None:
     policy = AdmissionPolicyHold(base_threshold_s=10.0, categories=SML)
     # S job waited 100 s, M job 300 s, L job 600 s -> L is dominant starved (share 0.6 >= 0.5)
-    policy.check_starvation(1000.0, [(4, 900.0), (12, 700.0), (24, 400.0)])
+    policy.check_hol_blocking(1000.0, [(24, 400.0), (12, 700.0), (4, 900.0)])
     assert policy.policy_action_enabled
     assert policy.dominant_category == "L"
     # Job from L (dominant starved category) is NOT halted
@@ -408,8 +410,8 @@ def test_policy_halt_halts_jobs_from_different_categories(policy: str) -> None:
 
 @pytest.mark.parametrize("policy", POLICIES)
 def test_mix_fair_share_hold_holds_the_jobs_fair_share_would_shrink(policy: str) -> None:
-    # Same starvation as `_starvation_jobs`: fair-share shrinks 'late12' (12 -> 5 GPUs) and grows 'late3' (3 -> 5).
-    # Mix Fair-Share Hold grows 'late3' the same way, but holds 'late12' with its original 12 GPUs until the hog
+    # Same starvation as `_starvation_jobs`: fair-gpu shrinks 'late12' (12 -> 5 GPUs) and grows 'late3' (3 -> 5).
+    # Mix Fair-GPU Hold grows 'late3' the same way, but holds 'late12' with its original 12 GPUs until the hog
     # (t=1000) ends the starvation, instead of shrinking it.
     jobs = [
         {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
@@ -422,17 +424,17 @@ def test_mix_fair_share_hold_holds_the_jobs_fair_share_would_shrink(policy: str)
         "policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0,
         "admission_dominant_share": 0.5, "admission_max_growth_factor": 2, "admission_trigger_overtaken": 0,
     }
-    fair = {r.job_id: r for r in schedule(jobs, admission="fair-share", **kw).jobs}
+    fair = {r.job_id: r for r in schedule(jobs, admission="fair-gpu", **kw).jobs}
     assert (fair["late12"].gpus, fair["late3"].gpus) == (5, 5)  # the scenario shrinks one job
 
-    result = schedule(jobs, admission="mix-fair-share-hold", **kw)
+    result = schedule(jobs, admission="mix-fair-gpu-hold", **kw)
     rec = {r.job_id: r for r in result.jobs}
-    assert result.admission == "mix-fair-share-hold"
+    assert result.admission == "mix-fair-gpu-hold"
     assert rec["late12"].halted and not rec["late12"].resized
     assert (rec["late12"].gpus, rec["late12"].runtime_s) == (12, 100.0)  # original config
     assert rec["late12"].halted_at_s == 100.0 and rec["late12"].released_at_s >= 1000.0
     assert rec["late12"].admission_time_s > 0
-    assert rec["late3"].resized and not rec["late3"].halted and rec["late3"].gpus == 5  # grown as in fair-share
+    assert rec["late3"].resized and not rec["late3"].halted and rec["late3"].gpus == 5  # grown as in fair-gpu
     assert (result.cluster.n_resized, result.cluster.n_halted) == (1, 1)
     assert not any(r.gpus < r.orig_gpus for r in result.jobs)  # never shrunk
 
@@ -440,17 +442,17 @@ def test_mix_fair_share_hold_holds_the_jobs_fair_share_would_shrink(policy: str)
 def test_mix_fair_share_hold_dormant_below_threshold_changes_nothing() -> None:
     kw = {"policy": "consolidated-fcfs", "num_nodes": 2, "node_gpus": 8}
     base = schedule(_starvation_jobs(), **kw)
-    on = schedule(_starvation_jobs(), admission="mix-fair-share-hold", admission_base_threshold_s=1e9, **kw)
+    on = schedule(_starvation_jobs(), admission="mix-fair-gpu-hold", admission_base_threshold_s=1e9, **kw)
     assert _key(base) == _key(on)
 
 
 @pytest.mark.parametrize("policy", POLICIES)
 def test_custom_categories_change_the_decision(policy: str) -> None:
-    # With {A: 2, B: 8, C: null} the 4-GPU job is in B. Pending XS(2) -> A, M(6) -> B; hog (16) -> C has
+    # With {A: 1, B: 3, C: 9} the 4-GPU job is in B. Pending XS(2) -> A, M(6) -> B; hog (16) -> C has
     # weight 0. x=[4,12]; 2 GPUs (A) -> [8,12] 0.962 beats 1 GPU (A, 0.9) and any B size (<= 0.71).
     result = schedule(
         _starvation_jobs(), policy=policy, num_nodes=2, node_gpus=8, admission="job-resize",
-        admission_base_threshold_s=10.0, admission_categories={"A": 2, "B": 8, "C": None},
+        admission_base_threshold_s=10.0, admission_categories={"A": 1, "B": 3, "C": 9},
     )
     late = next(r for r in result.jobs if r.job_id == "late")
     assert (late.orig_category, late.category, late.gpus) == ("B", "B", 5)
@@ -529,7 +531,7 @@ def test_invalid_min_gpus_rejected() -> None:
 
 
 def test_invalid_categories_rejected_by_schedule() -> None:
-    with pytest.raises(ValueError, match="no upper bound"):
+    with pytest.raises(ValueError, match="must start at 1"):
         schedule(
             [(0, 1, 1)], num_nodes=1, node_gpus=1, admission="job-resize", admission_categories={"S": 4}
         )
@@ -709,7 +711,7 @@ def test_cli_inline_categories_in_yaml_config(tmp_path: Path) -> None:
     config.write_text(
         "admission_policy: job-resize\n"
         "admission_base_threshold_s: 10\n"
-        "admission_categories:\n  A: 2\n  B: 8\n  C: null\n"
+        "admission_categories:\n  A: 1\n  B: 3\n  C: 9\n"
     )
     proc = _run_cli(["--jobs", str(jobs), *_COMMON, "--config", str(config), "--out", str(out)])
     assert proc.returncode == 0, proc.stderr
@@ -719,7 +721,7 @@ def test_cli_inline_categories_in_yaml_config(tmp_path: Path) -> None:
 
 def test_cli_categories_from_separate_yaml_file(tmp_path: Path) -> None:
     jobs, out, cats = _jobs_file(tmp_path), tmp_path / "file.csv", tmp_path / "cats.yaml"
-    cats.write_text("A: 2\nB: 8\nC: null\n")
+    cats.write_text("A: 1\nB: 3\nC: 9\n")
     proc = _run_cli(
         ["--jobs", str(jobs), *_COMMON, "--admission-policy", "job-resize", "--admission-base-threshold-s", "10",
          "--admission-categories", str(cats), "--out", str(out)]
@@ -772,10 +774,10 @@ def test_cli_halt_policy(tmp_path: Path) -> None:
 
 def test_cli_rejects_bad_categories_and_policy(tmp_path: Path) -> None:
     jobs, cats = _jobs_file(tmp_path), tmp_path / "bad.yaml"
-    cats.write_text("A: 2\nB: 8\n")  # last category must be unbounded
+    cats.write_text("A: 2\nB: 8\n")  # the first category must start at 1
     base = ["--jobs", str(jobs), *_COMMON, "--admission-policy", "job-resize"]
     bad = _run_cli([*base, "--admission-categories", str(cats)])
-    assert bad.returncode == 2 and "no upper bound" in bad.stderr
+    assert bad.returncode == 2 and "must start at 1" in bad.stderr
     missing = _run_cli([*base, "--admission-categories", str(tmp_path / "nope.yaml")])
     assert missing.returncode == 2 and "not found" in missing.stderr
     assert _run_cli(["--jobs", str(jobs), *_COMMON, "--admission-policy", "bogus"]).returncode == 2
@@ -925,6 +927,7 @@ def test_changed_target_triggers_new_request() -> None:
     policy = AdmissionPolicyJobResize(categories=SML, cluster_capacity_gpus=64)
     policy.policy_action_enabled = True
     policy.check_starvation = lambda now, pending: None  # type: ignore[method-assign]
+    policy.check_hol_blocking = lambda now, pending: None  # type: ignore[method-assign]
     policy.service_recommend_fn = mock_recommend
     policy.job_specs = {0: _valid_job_spec("j0", 4, 1, 100.0)}
 
@@ -957,6 +960,7 @@ def test_flip_between_up_and_down_triggers_new_request() -> None:
     policy = AdmissionPolicyJobResize(categories=SML, cluster_capacity_gpus=64)
     policy.policy_action_enabled = True
     policy.check_starvation = lambda now, pending: None  # type: ignore[method-assign]
+    policy.check_hol_blocking = lambda now, pending: None  # type: ignore[method-assign]
     policy.service_recommend_fn = mock_recommend
     policy.job_specs = {0: _valid_job_spec("j0", 12, 1, 100.0)}
 
@@ -981,7 +985,7 @@ def test_cli_recommender_url_requires_job_resize(tmp_path: Path) -> None:
         "--jobs", str(jobs), *_COMMON, "--admission-policy", "hold",
         "--admission-recommender-url", "http://127.0.0.1:8765"
     ])
-    assert proc.returncode == 2 and ("fair-share" in proc.stderr or "job-resize" in proc.stderr)
+    assert proc.returncode == 2 and ("fair-gpu" in proc.stderr or "job-resize" in proc.stderr)
 
 
 @pytest.mark.parametrize(
@@ -1053,6 +1057,7 @@ def test_cli_with_recommender_service(
             "hog,0,16,1000,2,m,f,100,8,500,\n"
             "m,1,6,10,1,m,f,100,8,5,\n"
             f"late,100,4,100,1,m,f,100,8,50,{training_time}\n"
+            "small,5000,2,10,1,m,f,100,8,5,\n"  # 2 GPUs: the fewest requested by any job, so a candidate size
         )
         out = tmp_path / "out.csv"
         proc = _run_cli([
@@ -1096,6 +1101,132 @@ def test_cli_with_recommender_service(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_cli_sends_selection_rule_fraction_and_scheduling_policy(tmp_path: Path) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    bodies: dict[str, dict] = {}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def _reply(self, payload):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
+        def do_GET(self):
+            self._reply({"status": "ok"})
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            bodies[self.path] = req
+            if self.path == "/recommend":
+                best = min(req["candidates"], key=lambda c: abs(c["gpus"] - 2))
+                self._reply({"job_id": req["job_id"], "recommended": True, "gpus": best["gpus"], "nodes": 1,
+                             "throughput": 12.5, "jain_index": best["jain_index"], "throughput_gain": 1.0})
+            else:
+                self._reply({"job_id": req["job_id"], "recommended": True, "gpus": 2, "nodes": 1,
+                             "est_duration_s": 350.0, "est_duration_linear_s": 200.0})
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    jobs = tmp_path / "jobs.csv"
+    jobs.write_text(
+        "job_id,submit_s,gpus,duration_s,nodes,metadata.model_name,metadata.method,metadata.tokens_per_sample,metadata.batch_size,metadata.train_runtime\n"
+        "hog,0,16,1000,2,m,f,100,8,500\n"
+        "m,1,6,10,1,m,f,100,8,5\n"
+        "late,100,4,100,1,m,f,100,8,50\n"
+        "small,5000,2,10,1,m,f,100,8,5\n"  # 2 GPUs: the fewest requested by any job, so a candidate size
+    )
+    try:
+        proc = _run_cli([
+            "--jobs", str(jobs), *_COMMON, "--admission-policy", "job-resize", "--admission-base-threshold-s", "10",
+            "--admission-recommender-url", url,
+            "--admission-selection-rule", "pick_most_efficient_among_fairest",
+            "--admission-min-efficiency-ratio", "0.2",
+            "--out", str(tmp_path / "out.csv"),
+        ])
+        assert proc.returncode == 0, proc.stderr
+        assert bodies["/recommend"]["selection_rule"] == "pick_most_efficient_among_fairest"
+        assert bodies["/recommend"]["min_efficiency_ratio"] == 0.2
+        assert bodies["/recommend"]["scheduling_policy"] == "backfill"  # _COMMON uses consolidated-backfill
+        assert bodies["/duration"]["scheduling_policy"] == "backfill"
+        assert "selection_rule" not in bodies["/duration"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_cli_recommender_flags_are_forwarded_as_a_list(tmp_path: Path) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    bodies: dict[str, dict] = {}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def _reply(self, body):
+            data = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        def do_GET(self):
+            self._reply({"status": "ok"})
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            bodies[self.path] = req
+            if self.path == "/recommend":
+                best = min(req["candidates"], key=lambda c: abs(c["gpus"] - 2))
+                self._reply({"job_id": req["job_id"], "recommended": True, "gpus": best["gpus"], "nodes": 1,
+                             "throughput": 12.5, "jain_index": best["jain_index"], "throughput_gain": 1.0})
+            else:
+                self._reply({"job_id": req["job_id"], "recommended": True, "gpus": 2, "nodes": 1,
+                             "est_duration_s": 350.0, "est_duration_linear_s": 200.0})
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    jobs = tmp_path / "jobs.csv"
+    jobs.write_text(
+        "job_id,submit_s,gpus,duration_s,nodes,metadata.model_name,metadata.method,metadata.tokens_per_sample,metadata.batch_size,metadata.train_runtime\n"
+        "hog,0,16,1000,2,m,f,100,8,500\n"
+        "m,1,6,10,1,m,f,100,8,5\n"
+        "late,100,4,100,1,m,f,100,8,50\n"
+        "small,5000,2,10,1,m,f,100,8,5\n"  # 2 GPUs: the fewest requested by any job, so a candidate size
+    )
+    try:
+        proc = _run_cli([
+            "--jobs", str(jobs), *_COMMON, "--admission-policy", "job-resize", "--admission-base-threshold-s", "10",
+            "--admission-recommender-url", url,
+            "--admission-recommender-flags", "--max-shrink-slowdown 1.5 --x 'a b'",  # split like a shell command line
+            "--out", str(tmp_path / "out.csv"),
+        ])
+        assert proc.returncode == 0, proc.stderr
+        assert bodies["/recommend"]["flags"] == ["--max-shrink-slowdown", "1.5", "--x", "a b"]
+        assert "flags" not in bodies["/duration"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_cli_recommender_flags_need_the_recommender_url(tmp_path: Path) -> None:
+    jobs = tmp_path / "jobs.csv"
+    jobs.write_text("job_id,submit_s,gpus,duration_s,nodes\na,0,1,10,1\n")
+    proc = _run_cli(["--jobs", str(jobs), *_COMMON, "--admission-recommender-flags", "--max-shrink-slowdown 1.5"])
+    assert proc.returncode != 0
+    assert "need --admission-recommender-url" in proc.stderr
+
+
+def test_cli_selection_rule_needs_the_recommender_url(tmp_path: Path) -> None:
+    jobs = tmp_path / "jobs.csv"
+    jobs.write_text("job_id,submit_s,gpus,duration_s,nodes\na,0,1,10,1\n")
+    proc = _run_cli(["--jobs", str(jobs), *_COMMON, "--admission-selection-rule", "pick_progressive_filling"])
+    assert proc.returncode != 0
+    assert "need --admission-recommender-url" in proc.stderr
 
 
 def test_cli_with_recommender_service_fallback(tmp_path: Path) -> None:
@@ -1175,3 +1306,94 @@ def test_count_overtaken_counts_newer_jobs_started_ahead() -> None:
     assert counts == {10: 3, 11: 2}
     _count_overtaken(counts, [(10, 0.0)], admitted=[])  # nothing started: unchanged
     assert counts == {10: 3, 11: 2}
+
+def test_hol_blocked_per_category_computes_queue_depth_behind() -> None:
+    from kavier.sdk.cluster.core.admission.base import BaseAdmission
+
+    admission = BaseAdmission()
+    # pending: (gpus, submit_s)
+    # index 0: 32 GPUs (L), 4 jobs behind it
+    # index 1: 4 GPUs (S), 3 jobs behind it
+    # index 2: 4 GPUs (S), 2 jobs behind it
+    # index 3: 2 GPUs (XS), 1 job behind it
+    # index 4: 2 GPUs (XS), 0 jobs behind it
+    pending = [(32, 0.0), (4, 1.0), (4, 2.0), (2, 3.0), (2, 4.0)]
+    blocked = admission._hol_blocked_per_category(pending)
+    # categories: XS(0), S(1), M(2), L(3), XL(4)
+    # XS: [1.0, 0.0] -> p90 is 1.0
+    # S: [3.0, 2.0] -> p90 is 3.0
+    # M: [] -> 0.0
+    # L: [4.0] -> p90 is 4.0
+    # XL: [] -> 0.0
+    assert blocked[admission.categories.index(32)] == 4.0
+    assert blocked[admission.categories.index(4)] == 3.0
+    assert blocked[admission.categories.index(2)] == 1.0
+    assert blocked[admission.categories.index(12)] == 0.0
+
+
+def test_fcfs_starvation_with_trigger_hol_blocked_jobs() -> None:
+    from kavier.sdk.cluster.core.admission.base import BaseAdmission
+
+    # Category S (4 GPUs, upper bound 8, threshold_s = 10 * 8 = 80s)
+    # When now=200, submit=0: wait=200 > 80.
+    pending_few = [(4, 0.0), (2, 10.0)]  # only 1 job behind S
+    pending_many = [(4, 0.0), (2, 1.0), (2, 2.0), (2, 3.0), (2, 4.0)]  # 4 jobs behind S
+
+    # When trigger_hol_blocked_jobs is None (default), 1 job behind is enough
+    adm_default = BaseAdmission(trigger_hol_blocked_jobs=None)
+    adm_default.check_hol_blocking(now=200.0, pending=pending_few)
+    assert adm_default.policy_action_enabled is True
+
+    # When trigger_hol_blocked_jobs is 3, pending_few (1 job behind) does NOT trigger
+    adm_gated = BaseAdmission(trigger_hol_blocked_jobs=3)
+    adm_gated.check_hol_blocking(now=200.0, pending=pending_few)
+    assert adm_gated.policy_action_enabled is False
+
+    # But pending_many (4 jobs behind) DOES trigger
+    adm_gated.check_hol_blocking(now=200.0, pending=pending_many)
+    assert adm_gated.policy_action_enabled is True
+
+
+def test_hol_blocking_requires_dominant_share() -> None:
+    from kavier.sdk.cluster.core.admission.base import BaseAdmission
+
+    # Waits at now=1000: L (24 GPUs) 900 s, M (12 GPUs) 800 s, S (4 GPUs) 100 s. Thresholds: S 80 s, M 160 s, L 320 s.
+    # Shares of the waiting: L 50%, M ~44%, S ~6%. S exceeds its threshold but holds too little of the waiting.
+    pending = [(24, 100.0), (12, 200.0), (4, 900.0), (4, 900.0)]
+    policy = BaseAdmission(base_threshold_s=10.0, categories=SML, dominant_share=0.5)
+    policy.check_hol_blocking(now=1000.0, pending=pending)
+    assert policy.policy_action_enabled
+    assert policy.dominant_category == "L"  # the only category holding >= dominant_share of the waiting
+
+    # No category holds 100% of the waiting: the action stays off
+    policy = BaseAdmission(base_threshold_s=10.0, categories=SML, dominant_share=1.0)
+    policy.check_hol_blocking(now=1000.0, pending=pending)
+    assert not policy.policy_action_enabled
+    assert policy.dominant_category is None
+
+    # Without any category over its threshold the action stays off
+    policy.check_hol_blocking(now=10.0, pending=pending)
+    assert not policy.policy_action_enabled
+    assert policy.dominant_category is None
+
+
+def test_fcfs_schedule_with_admission_trigger_hol_blocked_jobs() -> None:
+    jobs = [
+        {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
+        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "m1"},
+        {"submit_s": 100.0, "gpus": 12, "duration_s": 100.0, "nodes": 2, "job_id": "late12"},
+    ]
+    kw = {
+        "policy": "consolidated-fcfs",
+        "num_nodes": 2,
+        "node_gpus": 8,
+        "admission_base_threshold_s": 10.0,
+        "admission_dominant_share": 0.5,
+    }
+    # With threshold = 5 blocked jobs: at late12 arrival, only 0 jobs blocked behind m1 -> no resize
+    res_high = schedule(jobs, admission="fair-gpu", admission_trigger_hol_blocked_jobs=5, **kw)
+    assert not any(r.resized for r in res_high.jobs)
+
+    # With threshold = 0 blocked jobs: starvation condition triggers -> late12 gets resized
+    res_low = schedule(jobs, admission="fair-gpu", admission_trigger_hol_blocked_jobs=0, **kw)
+    assert any(r.resized for r in res_low.jobs)

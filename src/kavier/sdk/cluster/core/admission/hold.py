@@ -27,6 +27,7 @@ class AdmissionPolicyHold(BaseAdmission):
         dominant_share: float | None = None,
         percentile: float | None = None,
         trigger_overtaken: int | None = None,
+        trigger_hol_blocked_jobs: int | None = None,
     ) -> None:
         super().__init__(
             base_threshold_s=base_threshold_s,
@@ -34,6 +35,7 @@ class AdmissionPolicyHold(BaseAdmission):
             dominant_share=dominant_share,
             percentile=percentile,
             trigger_overtaken=trigger_overtaken,
+            trigger_hol_blocked_jobs=trigger_hol_blocked_jobs,
         )
         self.halted_indices: set[int] = set()  # indices of all jobs that were halted
         self.halted_queue: list[tuple] = []  # jobs currently held back from entering the queue
@@ -77,7 +79,10 @@ class AdmissionPolicyHold(BaseAdmission):
         is_backfill: bool = False,
     ) -> tuple[int, float]:
         """Admit method for AdmissionPolicyHold (jobs are not resized)."""
-        self.check_starvation(now, pending, is_backfill=is_backfill)
+        if is_backfill:
+            self.check_starvation(now, pending)
+        else:
+            self.check_hol_blocking(now, pending)
         return gpus, duration_s
 
 

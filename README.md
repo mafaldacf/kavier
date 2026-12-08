@@ -125,8 +125,8 @@ With `job-halt`, jobs from categories different than the dominant starved catego
 | L | 17–32 |
 | XL | > 32 |
 
-The categories are configurable: give an ordered `name: max_gpus` mapping whose last entry is `null`
-(unbounded), either inline under `admission_categories` in the `--config` YAML or in a separate YAML file
+The categories are configurable: give an ordered `name: min_gpus` mapping (the first is `1`; a category ends
+before the next one's minimum and the last is unbounded), either inline under `admission_categories` in the `--config` YAML or in a separate YAML file
 passed with `--admission-categories`. Names are free-form and the number of categories is not fixed:
 
 ```yaml
@@ -134,11 +134,11 @@ passed with `--admission-categories`. Names are free-form and the number of cate
 admission_policy: job-resize
 admission_base_threshold_s: 300
 admission_categories:
-  XS: 2
-  S: 8
-  M: 16
-  L: 32
-  XL: null   # last category: no upper bound
+  XS: 1
+  S: 3
+  M: 9
+  L: 17
+  XL: 33   # last category: no upper bound
 ```
 
 With a policy active, `--out` gains these columns (`gpus` and `runtime_s` already hold the configuration

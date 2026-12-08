@@ -11,6 +11,7 @@ import argparse
 import csv
 import json
 import math
+import shlex
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -141,24 +142,25 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         choices=[a.value for a in Admission],
         default=Admission.NONE,
         help="Admission policy applied to every newly-submitted job: none leaves jobs as submitted; "
-        "fair-share (alias job-resize) re-sizes a job's GPU count to balance per-job queue fairness "
+        "fair-gpu (alias job-resize) re-sizes a job's GPU count to balance per-job queue fairness "
         "and throughput gain; hold (alias job-halt) halts newly-submitted jobs whose category is different from the "
         "dominant starved category once the queue time percentile (--admission-percentile) of a "
-        "category passes --admission-base-threshold-s; mix-fair-share-hold is fair-share, but a job it would shrink is "
+        "category passes --admission-base-threshold-s; mix-fair-gpu-hold is fair-gpu, but a job it would shrink is "
         "held back until the starvation ends instead (default: none)",
     )
     parser.add_argument(
         "--admission-categories",
         default=None,
-        help="Path to a YAML mapping of job category -> max GPUs, in ascending order, last one null "
-        "(unbounded), e.g. {XS: 2, S: 8, L: null}. In the --config YAML the same mapping can be given "
+        help="Path to a YAML mapping of job category -> min GPUs, in ascending order, the first one 1 "
+        "(a category ends before the next one's min; the last is unbounded), e.g. {XS: 1, S: 3, L: 9}. "
+        "In the --config YAML the same mapping can be given "
         "inline under the key admission_categories. Default: "
-        + ", ".join(f"{name}: {limit}" for name, limit in DEFAULT_CATEGORIES.items()),
+        + ", ".join(f"{name}: {low}" for name, low in DEFAULT_CATEGORIES.items()),
     )
     parser.add_argument(
         "--admission-recommender-url",
         default=None,
-        help="Base URL of the recommendation service (e.g. http://127.0.0.1:8765) for --admission-policy fair-share",
+        help="Base URL of the recommendation service (e.g. http://127.0.0.1:8765) for --admission-policy fair-gpu",
     )
     parser.add_argument(
         "--admission-recommender-timeout-s",
@@ -171,6 +173,29 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         choices=["fail", "fallback"],
         default="fail",
         help="Error handling mode for recoverable recommendation service errors: fail (default) or fallback",
+    )
+    parser.add_argument(
+        "--admission-selection-rule",
+        default=None,
+        help="Selection rule the recommendation service applies (sent in POST /recommend), e.g. "
+        "pick_most_efficient_among_fairest; the service validates it. Only with --admission-recommender-url "
+        "(default: the service's own rule)",
+    )
+    parser.add_argument(
+        "--admission-min-efficiency-ratio",
+        type=float,
+        default=None,
+        help="[0, 1] efficiency floor of the service's pick_most_efficient_among_fairest rule: a size above the job's "
+        "original must keep at least this fraction of the original's throughput per GPU (0.5 = 4x the GPUs must run "
+        "at least 2x faster, 0 = no floor); sent in POST /recommend. Only with --admission-recommender-url "
+        "(default: the service's own value)",
+    )
+    parser.add_argument(
+        "--admission-recommender-flags",
+        default=None,
+        help="Extra flags for the recommendation service, e.g. '--max-shrink-slowdown 1.5'. Split like a shell command "
+        "line and sent as-is, as a list of strings, in POST /recommend; kavier does not look at them, the service "
+        "parses and validates them. Only with --admission-recommender-url (default: none)",
     )
     parser.add_argument(
         "--admission-base-threshold-s",
@@ -198,27 +223,33 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--admission-max-growth-factor",
         type=int,
         default=None,
-        help="fair-share: a job may grow to at most this multiple of its GPUs; -1 = no limit, bounded only by "
+        help="fair-gpu: a job may grow to at most this multiple of its GPUs; -1 = no limit, bounded only by "
         f"the cluster (default: {DEFAULT_MAX_GROWTH_FACTOR})",
     )
     parser.add_argument(
         "--admission-alpha",
         type=float,
         default=0.3,
-        help="fair-share: balance between queue fairness (0.0) and normalized throughput gain (1.0) (default: 0.3)",
+        help="fair-gpu: balance between queue fairness (0.0) and normalized throughput gain (1.0) (default: 0.3)",
     )
     parser.add_argument(
         "--admission-allow-shrink",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="fair-share: a job may be given fewer GPUs than it asked for; --no-admission-allow-shrink only keeps "
+        help="fair-gpu: a job may be given fewer GPUs than it asked for; --no-admission-allow-shrink only keeps "
         "or grows jobs (default: allowed)",
     )
     parser.add_argument(
         "--admission-trigger-overtaken",
         type=int,
         default=5,
-        help="fair-share: starvation threshold for number of newer jobs started ahead (backfill only) (default: 5)",
+        help="fair-gpu: starvation threshold for number of newer jobs started ahead (backfill only) (default: 5)",
+    )
+    parser.add_argument(
+        "--admission-trigger-hol-blocked-jobs",
+        type=int,
+        default=None,
+        help="fair-gpu: starvation threshold for number of jobs queued behind head of line (FCFS only) (default: None)",
     )
     parser.add_argument(
         "--enable-priorities",
@@ -295,7 +326,7 @@ def _load_jobs(path: Path) -> list[dict[str, Any]]:
     return jobs
 
 
-def _load_admission_categories(value: Any) -> dict[str, int | None] | None:
+def _load_admission_categories(value: Any) -> dict[str, int] | None:
     """Resolve ``--admission-categories``: ``None``, an inline mapping (from ``--config``) or a YAML file path."""
     if value is None or isinstance(value, dict):
         return value
@@ -706,13 +737,22 @@ def main(argv: Sequence[str] | None = None) -> None:
             Admission.FAIR_SHARE,
             Admission.POLICY_JOB_RESIZE,
             Admission.JAIN_FAIRNESS,
-            "fair-share",
+            "fair-gpu",
             "job-resize",
             Admission.MIX_FAIR_SHARE_HOLD,
         )
         if args.admission_recommender_url and args.admission_policy not in _fair_share_policies:
             parser.error(
-                "--admission-recommender-url needs --admission-policy fair-share (or job-resize, mix-fair-share-hold)"
+                "--admission-recommender-url needs --admission-policy fair-gpu (or job-resize, mix-fair-gpu-hold)"
+            )
+        if not args.admission_recommender_url and (
+            args.admission_selection_rule is not None
+            or args.admission_min_efficiency_ratio is not None
+            or args.admission_recommender_flags is not None
+        ):
+            parser.error(
+                "--admission-selection-rule / --admission-min-efficiency-ratio / --admission-recommender-flags "
+                "need --admission-recommender-url"
             )
 
         recommender_client = None
@@ -735,6 +775,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                 url=args.admission_recommender_url,
                 timeout_s=args.admission_recommender_timeout_s,
                 on_error=args.admission_recommender_on_error,
+                selection_rule=args.admission_selection_rule,
+                min_efficiency_ratio=args.admission_min_efficiency_ratio,
+                flags=shlex.split(args.admission_recommender_flags) if args.admission_recommender_flags else None,
+                scheduling_policy="backfill" if str(args.policy).endswith("backfill") else "fcfs",
             )
             recommender_client.check_service()
             recommender_kind = "service"
@@ -762,6 +806,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             admission_alpha=args.admission_alpha,
             admission_allow_shrink=args.admission_allow_shrink,
             admission_trigger_overtaken=args.admission_trigger_overtaken,
+            admission_trigger_hol_blocked_jobs=args.admission_trigger_hol_blocked_jobs,
         )
     except (ValueError, KeyError, RuntimeError) as exc:
         parser.error(str(exc))
@@ -773,16 +818,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         _write_per_job(result, out_path, job_metadata, jobs)
         print(f"Per-job schedule → {out_path}", file=sys.stderr)
         if result.admission == Admission.MIX_FAIR_SHARE_HOLD:  # resizes (up) and holds (instead of resizing down)
-            resized_path = out_path.with_name(f"{out_path.stem}-summary-mix-fair-share-hold-resized-details.json")
+            resized_path = out_path.with_name(f"{out_path.stem}-summary-mix-fair-gpu-hold-resized-details.json")
             resized_path.write_text(_dumps_compact(_resized_details(result, job_metadata, selections)) + "\n", encoding="utf-8")
             print(f"Resized-job details → {resized_path}", file=sys.stderr)
-            halted_path = out_path.with_name(f"{out_path.stem}-summary-mix-fair-share-hold-halted-details.json")
+            halted_path = out_path.with_name(f"{out_path.stem}-summary-mix-fair-gpu-hold-halted-details.json")
             halted_path.write_text(json.dumps(_halted_details(result, job_metadata), indent=2) + "\n", encoding="utf-8")
             print(f"Halted-job details → {halted_path}", file=sys.stderr)
-        elif result.admission in (Admission.POLICY_FAIR_SHARE, Admission.POLICY_JOB_RESIZE, "fair-share", "job-resize"):
+        elif result.admission in (Admission.POLICY_FAIR_SHARE, Admission.POLICY_JOB_RESIZE, "fair-gpu", "job-resize"):
             details_name = (
-                f"{out_path.stem}-summary-fair-share-details.json"
-                if result.admission in (Admission.POLICY_FAIR_SHARE, "fair-share")
+                f"{out_path.stem}-summary-fair-gpu-details.json"
+                if result.admission in (Admission.POLICY_FAIR_SHARE, "fair-gpu")
                 else f"{out_path.stem}-summary-job-resize-details.json"
             )
             details_path = out_path.with_name(details_name)

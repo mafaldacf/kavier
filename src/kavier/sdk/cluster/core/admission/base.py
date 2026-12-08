@@ -16,13 +16,14 @@ DEFAULT_DOMINANT_SHARE = 0.75  # dominant share of total queue time (at least 75
 DEFAULT_OVERTAKEN = 5  # starvation threshold for number of newer jobs started ahead (backfill only)
 DEFAULT_ALPHA = 0.3  # balance: 0.0 = pure Jain fairness, 1.0 = max throughput gain
 
-# name -> inclusive upper bound of GPUs; the last category must be unbounded (None). Order = ascending.
-DEFAULT_CATEGORIES: dict[str, int | None] = {
-    "XS": 2,
-    "S": 8,
-    "M": 16,
-    "L": 32,
-    "XL": None,
+# name -> minimum GPUs of the category (it ends before the next one's minimum; the last one is unbounded).
+# The first must be 1; order = ascending.
+DEFAULT_CATEGORIES: dict[str, int] = {
+    "XS": 1,
+    "S": 3,
+    "M": 9,
+    "L": 17,
+    "XL": 33,
 }
 
 
@@ -34,23 +35,26 @@ class Categories:
     bounds: tuple[int, ...]  # inclusive upper bound of every category but the last
 
     @classmethod
-    def from_mapping(cls, spec: Mapping[str, int | None]) -> Categories:
-        """Build from ``{name: max_gpus}`` in ascending order; the last entry's ``max_gpus`` must be ``None``."""
+    def from_mapping(cls, spec: Mapping[str, int]) -> Categories:
+        """Build from ``{name: min_gpus}`` in ascending order: a category covers ``min_gpus <= gpus < next min_gpus``.
+
+        The first ``min_gpus`` must be 1; the last category has no upper bound.
+        """
         if not isinstance(spec, Mapping) or not spec:
-            raise ValueError("admission categories must be a non-empty mapping of name: max_gpus")
+            raise ValueError("admission categories must be a non-empty mapping of name: min_gpus")
         names = tuple(str(name) for name in spec)
-        limits = list(spec.values())
-        if limits[-1] is not None:
-            raise ValueError(f"the last admission category ({names[-1]!r}) must have no upper bound (null)")
+        minimums = list(spec.values())
         previous = 0
-        for name, limit in zip(names, limits[:-1]):
-            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= previous:
+        for name, low in zip(names, minimums):
+            if isinstance(low, bool) or not isinstance(low, int) or low <= previous:
                 raise ValueError(
-                    f"admission category {name!r}: max_gpus must be an integer greater than the previous "
-                    f"category's ({previous}), got {limit!r}"
+                    f"admission category {name!r}: min_gpus must be an integer greater than the previous "
+                    f"category's ({previous}), got {low!r}"
                 )
-            previous = limit
-        return cls(names, tuple(limits[:-1]))  # type: ignore[arg-type]  # validated above
+            previous = low
+        if minimums[0] != 1:
+            raise ValueError(f"the first admission category ({names[0]!r}) must start at 1 GPU, got {minimums[0]!r}")
+        return cls(names, tuple(low - 1 for low in minimums[1:]))
 
     def index(self, gpus: int) -> int:
         """Index of the category of a ``gpus``-GPU job."""
@@ -232,6 +236,7 @@ class BaseAdmission:
         dominant_share: float | None = None,
         percentile: float | None = None,
         trigger_overtaken: int | None = None,
+        trigger_hol_blocked_jobs: int | None = None,
     ) -> None:
         if base_threshold_s <= 0:
             raise ValueError(f"base_threshold_s must be > 0, got {base_threshold_s}")
@@ -247,6 +252,7 @@ class BaseAdmission:
         self.base_threshold_s = base_threshold_s
         self.dominant_share = dominant_share
         self.trigger_overtaken = DEFAULT_OVERTAKEN if trigger_overtaken is None else trigger_overtaken
+        self.trigger_hol_blocked_jobs = trigger_hol_blocked_jobs
         self.categories = categories or Categories.from_mapping(DEFAULT_CATEGORIES)
         self.policy_action_enabled = False
         self.dominant_category: str | None = None
@@ -281,43 +287,59 @@ class BaseAdmission:
             memo[id(value)] = value  # deepcopy returns the memoised object itself: shared, not copied
         return copy.deepcopy(self, memo)
 
-    def check_starvation(self, now: float, pending: Sequence[Any], is_backfill: bool = False) -> None:
-        """Update the switch and weights from the pending queue times (called at every admit).
+    def check_starvation(self, now: float, pending: Sequence[Any]) -> None:
+        """Backfill starvation check: update the switch and weights from the pending queue (called at every admit).
 
-        ``pending`` is a sequence of pending jobs, either ``(gpus, submit_s)`` or ``(gpus, submit_s, overtaken)``.
+        A category is starved when its wait exceeds its threshold, it holds ``dominant_share`` of the waiting
+        and its overtaken percentile reaches ``trigger_overtaken``; the dominant category is the first such one.
+        ``pending`` is a sequence of ``(gpus, submit_s, overtaken)``.
         """
-        p90_waits = self._p90_waits_per_category(now, pending)
-        thresholds = [self.threshold_s(idx) for idx in range(len(self.categories))]
+        self._check_dominant_category(now, pending, self._overtaken_by_per_category(pending), self.trigger_overtaken)
 
-        # Epsilon-smoothed weights: weight_c = (queue_time_c + epsilon) / sum(queue_time_k + epsilon),
-        # with the same epsilon (base_threshold_s) for every category
-        epsilon = self.base_threshold_s
-        smoothed = [w + epsilon for w in p90_waits]
-        sum_smoothed = sum(smoothed)
-        self.weights = [s / sum_smoothed if sum_smoothed > 0 else 1.0 / len(self.categories) for s in smoothed]
+    def check_hol_blocking(self, now: float, pending: Sequence[Any]) -> None:
+        """FCFS head-of-line blocking check: update the switch and weights from the pending queue (called at every admit).
 
+        Same rule as :meth:`check_starvation`, with the head-of-line blocked jobs percentile (jobs queued behind
+        each pending job) in place of the overtaken percentile, and ``trigger_hol_blocked_jobs`` (optional) as its
+        trigger. ``pending`` is a sequence of ``(gpus, submit_s)``, in queue order.
+        """
+        self._check_dominant_category(now, pending, self._hol_blocked_per_category(pending), self.trigger_hol_blocked_jobs)
+
+    def _check_dominant_category(
+        self, now: float, pending: Sequence[Any], trigger_metric: Sequence[float], trigger: float | None
+    ) -> None:
+        """Shared starvation rule: update the switch and weights, then pick the dominant category.
+
+        A category is starved when its percentile wait exceeds its threshold, it holds ``dominant_share`` of the
+        waiting and, if ``trigger`` is defined, its ``trigger_metric`` (percentile per category) reaches it. The
+        dominant category is the first such one.
+        """
+        p90_waits = self._update_weights(now, pending)
         total_wait = sum(p90_waits)
-        queue_time_shares = [w / total_wait if total_wait > 0 else 0.0 for w in p90_waits]
-
-        # Overtaken percentile per category (backfill only)
-        overtaken_per_cat = self._overtaken_per_category(pending) if is_backfill else [0.0] * len(self.categories)
-
         starved_indices = [
             idx
             for idx in range(len(self.categories))
-            if p90_waits[idx] > thresholds[idx]
-            and (not is_backfill or overtaken_per_cat[idx] >= self.trigger_overtaken)
-            and queue_time_shares[idx] >= self.dominant_share
+            if p90_waits[idx] > self.threshold_s(idx)
+            and (trigger is None or trigger_metric[idx] >= trigger)
+            and (p90_waits[idx] / total_wait if total_wait > 0 else 0.0) >= self.dominant_share
         ]
+        self._set_dominant_category(starved_indices[0] if starved_indices else None)
 
-        if starved_indices:
-            self.policy_action_enabled = True
-            self.dominant_category_idx = starved_indices[0]
-            self.dominant_category = self.categories.names[starved_indices[0]]
-        else:
-            self.policy_action_enabled = False
-            self.dominant_category_idx = None
-            self.dominant_category = None
+    def _update_weights(self, now: float, pending: Sequence[Any]) -> list[float]:
+        """Refresh the epsilon-smoothed weights from the pending queue; returns the percentile wait per category."""
+        p90_waits = self._p90_waits_per_category(now, pending)
+        # weight_c = (queue_time_c + epsilon) / sum(queue_time_k + epsilon), with the same epsilon
+        # (base_threshold_s) for every category
+        smoothed = [w + self.base_threshold_s for w in p90_waits]
+        sum_smoothed = sum(smoothed)
+        self.weights = [s / sum_smoothed if sum_smoothed > 0 else 1.0 / len(self.categories) for s in smoothed]
+        return p90_waits
+
+    def _set_dominant_category(self, idx: int | None) -> None:
+        """Switch the policy action on for the dominant category ``idx``, or off when ``idx`` is None."""
+        self.policy_action_enabled = idx is not None
+        self.dominant_category_idx = idx
+        self.dominant_category = None if idx is None else self.categories.names[idx]
 
     def _p90_waits_per_category(self, now: float, pending: Sequence[Any]) -> list[float]:
         """``percentile`` of the queue time (``now - submit_s``) of the pending jobs of each category (0 if none wait)."""
@@ -328,7 +350,7 @@ class BaseAdmission:
             waits[self.categories.index(gpus)].append(now - submit_s)
         return [percentile(category_waits, self.percentile) for category_waits in waits]
 
-    def _overtaken_per_category(self, pending: Sequence[Any]) -> list[float]:
+    def _overtaken_by_per_category(self, pending: Sequence[Any]) -> list[float]:
         """``percentile`` of overtaken count of the pending jobs of each category (0 if none wait or not tracked)."""
         skipped: list[list[float]] = [[] for _ in self.categories.names]
         for item in pending:
@@ -337,6 +359,16 @@ class BaseAdmission:
                 skipped_val = float(item[2])
                 skipped[self.categories.index(gpus)].append(skipped_val)
         return [percentile(cat_skipped, self.percentile) if cat_skipped else 0.0 for cat_skipped in skipped]
+
+    def _hol_blocked_per_category(self, pending: Sequence[Any]) -> list[float]:
+        """``percentile`` of jobs queued behind each pending job of each category (0 if none wait)."""
+        blocked: list[list[float]] = [[] for _ in self.categories.names]
+        n_pending = len(pending)
+        for i, item in enumerate(pending):
+            gpus = item[0]
+            blocked_count = float(n_pending - 1 - i)
+            blocked[self.categories.index(gpus)].append(blocked_count)
+        return [percentile(cat_blocked, self.percentile) if cat_blocked else 0.0 for cat_blocked in blocked]
 
     def threshold_s(self, category_idx: int) -> float:
         """Queue time a category's percentile wait must exceed to count as starved.

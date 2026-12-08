@@ -42,19 +42,19 @@ class Oversized(StrEnum):
 class Admission(StrEnum):
     """Admission policy applied to every newly-submitted job (see :mod:`kavier.sdk.cluster.core.admission`).
 
-    ``"none"`` (default) leaves every job as submitted; ``"fair-share"`` (formerly ``"job-resize"``)
+    ``"none"`` (default) leaves every job as submitted; ``"fair-gpu"`` (formerly ``"job-resize"``)
     re-sizes a job's GPU count to maximise fairness and throughput across pending jobs once the
     pending queue time of any category passes a threshold; ``"hold"`` (formerly ``"job-halt"``) holds jobs from non-starved
-    categories while a dominant starved category is waiting; ``"mix-fair-share-hold"`` is ``"fair-share"`` where a job
+    categories while a dominant starved category is waiting; ``"mix-fair-gpu-hold"`` is ``"fair-gpu"`` where a job
     that would be shrunk is held back (with its original size) until the starvation ends instead.
     """
 
     NONE = "none"
-    POLICY_FAIR_SHARE = "fair-share"
-    FAIR_SHARE = "fair-share"
+    POLICY_FAIR_SHARE = "fair-gpu"
+    FAIR_SHARE = "fair-gpu"
     POLICY_HOLD = "hold"
     HOLD = "hold"
-    MIX_FAIR_SHARE_HOLD = "mix-fair-share-hold"
+    MIX_FAIR_SHARE_HOLD = "mix-fair-gpu-hold"
     POLICY_JOB_RESIZE = "job-resize"
     POLICY_JOB_HALT = "job-halt"
     POLICY_HALT = "job-halt"

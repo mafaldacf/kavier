@@ -1,4 +1,4 @@
-"""Fair-share (job-resize) admission policy."""
+"""Fair-GPU (job-resize) admission policy."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ DEFAULT_NODE_GPUS = 8
 
 
 class AdmissionPolicyFairShare(BaseAdmission):
-    """Fair-share admission policy (fair-share): re-sizes each newly-submitted job to balance fairness and throughput."""
+    """Fair-GPU admission policy (fair-gpu): re-sizes each newly-submitted job to balance fairness and throughput."""
 
     # True: ``admit`` never applies a resize-down (the job keeps its original config); for subclasses that handle those jobs elsewhere
     disallow_resize_down = False
@@ -60,6 +60,7 @@ class AdmissionPolicyFairShare(BaseAdmission):
         max_growth_factor: int | None = None,
         percentile: float | None = None,
         trigger_overtaken: int | None = None,
+        trigger_hol_blocked_jobs: int | None = None,
         alpha: float | None = None,
         allow_shrink: bool = True,
     ) -> None:
@@ -69,6 +70,7 @@ class AdmissionPolicyFairShare(BaseAdmission):
             dominant_share=dominant_share,
             percentile=percentile,
             trigger_overtaken=trigger_overtaken,
+            trigger_hol_blocked_jobs=trigger_hol_blocked_jobs,
         )
         self.allow_shrink = allow_shrink  # False: a job never gets fewer GPUs than it asked for
         self.alpha = DEFAULT_ALPHA if alpha is None else alpha
@@ -107,6 +109,9 @@ class AdmissionPolicyFairShare(BaseAdmission):
         self.best_nodes: dict[int, int] = {}  # job idx -> nodes the policy gives the job at ``best_gpus`` (resized jobs)
         self.capped_reasons: dict[int, str] = {}  # job idx -> what kept the job from its target (resized jobs)
         self._request_memo: dict[Any, tuple[Any | None, str, str]] = {}
+        # fewest / most GPUs requested across all jobs: bounds the candidate sizes sent to the service (None = unknown)
+        requested_gpus = [int(s["gpus"]) for s in self.job_specs.values() if s.get("gpus") is not None]
+        self.observed_gpu_range: tuple[int, int] | None = (min(requested_gpus), max(requested_gpus)) if requested_gpus else None
         # job idx -> (GPU count the service chose, its throughput): sent as ``new_throughput`` to ``/duration``
         self.candidate_throughput: dict[int, tuple[int, float | None]] = {}
         # job idx -> throughput (samples/s) the service gave for the job's new GPU count (resized jobs, when known)
@@ -146,10 +151,10 @@ class AdmissionPolicyFairShare(BaseAdmission):
         the job's VC quota do not cap the choice. A changed job is recorded in :attr:`resizes`. A job with
         an entry in :attr:`min_gpus` is never shrunk below it; one without may shrink down to 1 GPU.
         """
-        try:
-            self.check_starvation(now, pending, is_backfill=is_backfill)
-        except TypeError:
+        if is_backfill:
             self.check_starvation(now, pending)
+        else:
+            self.check_hol_blocking(now, pending)
         if not self.policy_action_enabled:
             return gpus, duration_s
         fairest = self._fairest_gpus_within_limits(idx, gpus, pending)
@@ -373,9 +378,12 @@ class AdmissionPolicyFairShare(BaseAdmission):
         are whole nodes (64, 128, ...), and the requested size itself (so the job can always keep what it asked for).
         Sizes in between (e.g. 14 or 40 GPUs) are left out: the model would give them the throughput of the next smaller
         size (or a straight-line extrapolation above it), so the job would hold more GPUs for little or no real gain.
+        The sizes sent to the service also stay between the fewest and the most GPUs requested by any job.
         """
         if self._service_client() is None:
             return list(range(low, high + 1))
+        if self.observed_gpu_range is not None:
+            low, high = max(low, self.observed_gpu_range[0]), min(high, self.observed_gpu_range[1])
         node_gpus = max(self.node_capacities, default=DEFAULT_NODE_GPUS)
         above_model = []
         g = MODEL_GPU_COUNTS[-1] * 2

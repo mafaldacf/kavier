@@ -12,7 +12,7 @@ sizes are evaluated. A category triggers policy action when its percentile queue
 queue time share is at least ``DEFAULT_DOMINANT_SHARE`` (75%), and (under backfill) its overtaken count
 meets ``DEFAULT_OVERTAKEN``.
 
-*Fair-Share Admission Policy* (:class:`AdmissionPolicyFairShare`, ``fair-share``, alias ``job-resize``).
+*Fair-GPU Admission Policy* (:class:`AdmissionPolicyFairShare`, ``fair-gpu``, alias ``job-resize``).
 On every job arrival, while ``policy_action_enabled`` is on, candidate GPU counts are evaluated by balancing
 per-job pending queue fairness (Jain's index computed over pending jobs) and normalized throughput gain.
 Duration scales inversely with GPU count (or follows recommender throughput estimates).
@@ -21,9 +21,9 @@ Duration scales inversely with GPU count (or follows recommender throughput esti
 submitted jobs whose category is different from the dominant starved category are held back from
 entering the queue until ``policy_action_enabled`` becomes false again.
 
-*Mix Fair-Share Hold Policy* (:class:`AdmissionPolicyMixFairShareHold`, ``mix-fair-share-hold``). Fair-share, but a job
-that fair-share would shrink is held back (like ``hold``, with its original size) until ``policy_action_enabled``
-becomes false again instead of being resized down. Jobs fair-share grows or keeps enter the queue as in fair-share.
+*Mix Fair-GPU Hold Policy* (:class:`AdmissionPolicyMixFairShareHold`, ``mix-fair-gpu-hold``). Fair-GPU, but a job
+that fair-gpu would shrink is held back (like ``hold``, with its original size) until ``policy_action_enabled``
+becomes false again instead of being resized down. Jobs fair-gpu grows or keeps enter the queue as in fair-gpu.
 """
 
 from kavier.sdk.cluster.core.admission.base import (
@@ -95,7 +95,7 @@ __all__ = [
     "AdmissionPolicyFairShare",
     "AdmissionPolicyHold",
     "AdmissionPolicyMixFairShareHold",
-    # fair-share aliases
+    # fair-gpu aliases
     "AdmissionPolicyJobResize",
     "FairShareAdmission",
     "JainFairnessAdmission",
@@ -106,6 +106,6 @@ __all__ = [
     "HaltAdmission",
     "HoldAdmission",
     "JobHaltAdmission",
-    # mix-fair-share-hold alias
+    # mix-fair-gpu-hold alias
     "MixFairShareHoldAdmission",
 ]

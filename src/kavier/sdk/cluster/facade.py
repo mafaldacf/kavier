@@ -424,12 +424,13 @@ def schedule(
     vc_queues: bool = False,
     admission: str = Admission.NONE,
     admission_base_threshold_s: float = _admission.DEFAULT_BASE_THRESHOLD_S,
-    admission_categories: Mapping[str, int | None] | None = None,
+    admission_categories: Mapping[str, int] | None = None,
     admission_recommend: Callable[[Any], Any] | None = None,
     admission_dominant_share: float | None = None,
     admission_max_growth_factor: int | None = None,
     admission_percentile: float | None = None,
     admission_trigger_overtaken: int | None = None,
+    admission_trigger_hol_blocked_jobs: int | None = None,
     admission_alpha: float = _admission.DEFAULT_ALPHA,
     admission_allow_shrink: bool = True,
 ) -> ClusterSimResult:
@@ -470,17 +471,17 @@ def schedule(
     cluster's GPUs. With ``vc_queues=False`` (default) quotas only cap each VC's in-flight GPUs.
 
     **Admission policy.** ``admission="none"`` (default) runs every job as submitted.
-    ``admission="fair-share"`` (alias ``"job-resize"``) re-sizes each job's GPU count on submission to balance
+    ``admission="fair-gpu"`` (alias ``"job-resize"``) re-sizes each job's GPU count on submission to balance
     per-job queue fairness and normalized throughput gain (see
     :mod:`kavier.sdk.cluster.core.admission`). ``admission="hold"`` (alias ``"job-halt"``) holds back newly-submitted jobs whose
     category is different from the dominant starved category while policy_action_enabled is True.
-    ``admission="mix-fair-share-hold"`` is fair-share where a job it would shrink is instead held back, with its
+    ``admission="mix-fair-gpu-hold"`` is fair-gpu where a job it would shrink is instead held back, with its
     original size, until policy_action_enabled turns False again.
-    ``admission_categories`` is an ordered ``{name: max_gpus}``
-    mapping whose last entry has ``None`` (no upper bound); the default is ``XS: 2, S: 8, M: 16, L: 32,
-    XL: None``. The policy is dormant until the ``admission_percentile`` (default 90) queue time of a category's pending
+    ``admission_categories`` is an ordered ``{name: min_gpus}``
+    mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is
+    ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue time of a category's pending
     jobs exceeds ``admission_base_threshold_s`` (default 10 s; checked at every job arrival),
-    then stays on with epsilon-smoothed category weights. For ``fair-share``, a job may grow to at most double its GPUs, or shrink
+    then stays on with epsilon-smoothed category weights. For ``fair-gpu``, a job may grow to at most double its GPUs, or shrink
     down to its optional ``min_gpus`` input column (fewest GPUs that avoid OOM); a job without one may shrink
     down to 1 GPU (no OOM check). Its duration scales inversely (``new = old * old_gpus / new_gpus``, so
     +100% GPUs halves it). ``JobRecord.gpus`` / ``runtime_s`` are the values actually run; ``resized`` /
@@ -591,13 +592,13 @@ def schedule(
         Admission.FAIR_SHARE,
         Admission.POLICY_JOB_RESIZE,
         Admission.JAIN_FAIRNESS,
-        "fair-share",
+        "fair-gpu",
         "job-resize",
     )
-    _mix_admissions = (Admission.MIX_FAIR_SHARE_HOLD, "mix-fair-share-hold")
+    _mix_admissions = (Admission.MIX_FAIR_SHARE_HOLD, "mix-fair-gpu-hold")
     if admission_recommend is not None and admission not in (*_fair_share_admissions, *_mix_admissions):
         raise ValueError(
-            f"admission_recommend needs admission='fair-share' (or 'job-resize', 'mix-fair-share-hold'), got {admission!r}"
+            f"admission_recommend needs admission='fair-gpu' (or 'job-resize', 'mix-fair-gpu-hold'), got {admission!r}"
         )
     admission_policy: _admission.BaseAdmission | None = None
     if admission in (*_fair_share_admissions, *_mix_admissions):
@@ -618,6 +619,7 @@ def schedule(
             max_growth_factor=admission_max_growth_factor,
             percentile=admission_percentile,
             trigger_overtaken=admission_trigger_overtaken,
+            trigger_hol_blocked_jobs=admission_trigger_hol_blocked_jobs,
             alpha=admission_alpha,
             allow_shrink=admission_allow_shrink,
         )
@@ -638,6 +640,7 @@ def schedule(
             dominant_share=admission_dominant_share,
             percentile=admission_percentile,
             trigger_overtaken=admission_trigger_overtaken,
+            trigger_hol_blocked_jobs=admission_trigger_hol_blocked_jobs,
         )
 
     spread = placement == PlacementStrategy.SPREAD

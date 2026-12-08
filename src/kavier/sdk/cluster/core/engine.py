@@ -576,7 +576,10 @@ def _admit_halt(
     ``released`` (they re-enter the queue ahead of ``arrivals``); while it is on, the ``arrivals`` it rejects
     are held back (halted) and the rest are ``admitted``. Rows are ``(idx, submit, gpus, ...)``.
     """
-    admission.check_starvation(now, queued, is_backfill=is_backfill)
+    if is_backfill:
+        admission.check_starvation(now, queued)
+    else:
+        admission.check_hol_blocking(now, queued)
     released = admission.release_halted(now)
     admitted = []
     for row in arrivals:

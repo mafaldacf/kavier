@@ -8,7 +8,7 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from kavier.sdk.cluster.core.recommender.types import (
@@ -106,8 +106,26 @@ class RecommendationClient:
         url: str,
         timeout_s: float = 120.0,
         on_error: Literal["fail", "fallback"] = "fail",
+        selection_rule: str | None = None,
+        scheduling_policy: Literal["fcfs", "backfill"] | None = None,
+        min_efficiency_ratio: float | None = None,
+        flags: Sequence[str] | None = None,
     ) -> None:
         self.url = _validate_loopback_url(url)
+        if min_efficiency_ratio is not None and not 0.0 <= min_efficiency_ratio <= 1.0:
+            raise ValueError(
+                f"admission recommender min_efficiency_ratio must be in [0, 1], got {min_efficiency_ratio}"
+            )
+        if scheduling_policy not in (None, "fcfs", "backfill"):
+            raise ValueError(
+                f"admission recommender scheduling_policy must be 'fcfs' or 'backfill', got {scheduling_policy!r}"
+            )
+        # Sent to the service in /recommend (rule, efficiency floor) and /recommend + /duration (scheduling policy) when set
+        self.selection_rule = selection_rule
+        self.min_efficiency_ratio = min_efficiency_ratio
+        # Opaque to kavier: sent as-is in /recommend, the service parses and validates them
+        self.flags = list(flags) if flags else None
+        self.scheduling_policy = scheduling_policy
         if timeout_s <= 0 or not math.isfinite(timeout_s):
             raise ValueError(f"admission recommender timeout_s must be > 0, got {timeout_s}")
         self.timeout_s = timeout_s
@@ -185,6 +203,8 @@ class RecommendationClient:
             "admission_policy": {"new_gpus": request.target_gpus, "new_nodes": request.target_nodes},
         }
 
+        if self.scheduling_policy is not None:
+            payload["scheduling_policy"] = self.scheduling_policy
         if request.new_throughput is not None:
             payload["new_throughput"] = request.new_throughput
         if request.orig_throughput is not None:
@@ -218,6 +238,14 @@ class RecommendationClient:
         }
         if request.orig_gpus is not None:
             payload["orig_gpus"] = request.orig_gpus
+        if self.selection_rule is not None:
+            payload["selection_rule"] = self.selection_rule
+        if self.min_efficiency_ratio is not None:
+            payload["min_efficiency_ratio"] = self.min_efficiency_ratio
+        if self.flags:
+            payload["flags"] = self.flags
+        if self.scheduling_policy is not None:
+            payload["scheduling_policy"] = self.scheduling_policy
         data = self._post_json("/recommend", payload, request.job_id)
         if data is _FAILED:
             return None

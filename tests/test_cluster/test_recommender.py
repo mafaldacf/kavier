@@ -454,3 +454,78 @@ def test_missing_required_request_field_aborts(fake_service, kw, missing_field) 
 
     # Confirm no request was sent over HTTP
     assert len(fake_service.received_requests) == 0
+
+
+# ---------------------------------------------------------------- selection rule, efficiency floor, scheduling policy
+
+
+def test_client_init_validation_of_selection_options() -> None:
+    with pytest.raises(ValueError, match="min_efficiency_ratio"):
+        RecommendationClient("http://127.0.0.1:8765", min_efficiency_ratio=1.5)
+    with pytest.raises(ValueError, match="scheduling_policy"):
+        RecommendationClient("http://127.0.0.1:8765", scheduling_policy="lifo")  # type: ignore[arg-type]
+
+
+def test_duration_request_carries_the_scheduling_policy_only_when_set(fake_service) -> None:
+    RecommendationClient(fake_service.url).recommend(_valid_request())
+    RecommendationClient(fake_service.url, scheduling_policy="backfill").recommend(_valid_request())
+    plain, with_policy = (body for body, _ in fake_service.received_requests)
+    assert "scheduling_policy" not in plain
+    assert with_policy["scheduling_policy"] == "backfill"
+
+
+def test_recommend_request_carries_rule_efficiency_floor_and_scheduling_policy_only_when_set(monkeypatch) -> None:
+    from kavier.sdk.cluster.core.recommender import CandidatesRequest
+
+    request = CandidatesRequest(
+        job_id="a.yaml",
+        training={"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 1},
+        candidates=((1, 0.5), (2, 0.7)),
+        max_nodes=1,
+        alpha_throughput=0.3,
+        orig_gpus=1,
+    )
+    sent: list[dict[str, Any]] = []
+
+    def run(client: RecommendationClient) -> dict[str, Any]:
+        monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: sent.append(payload) or {"recommended": False})
+        client.best_candidate(request)
+        return sent[-1]
+
+    plain = run(RecommendationClient("http://127.0.0.1:8765"))
+    assert not {"selection_rule", "min_efficiency_ratio", "scheduling_policy"} & plain.keys()
+    full = run(RecommendationClient(
+        "http://127.0.0.1:8765",
+        selection_rule="pick_most_efficient_among_fairest",
+        min_efficiency_ratio=0.2,
+        scheduling_policy="fcfs",
+    ))
+    assert full["selection_rule"] == "pick_most_efficient_among_fairest"
+    assert full["min_efficiency_ratio"] == 0.2
+    assert full["scheduling_policy"] == "fcfs"
+
+
+def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) -> None:
+    from kavier.sdk.cluster.core.recommender import CandidatesRequest
+
+    request = CandidatesRequest(
+        job_id="a.yaml",
+        training={"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 1},
+        candidates=((1, 0.5), (2, 0.7)),
+        max_nodes=1,
+        alpha_throughput=0.3,
+        orig_gpus=1,
+    )
+    sent: list[dict[str, Any]] = []
+
+    def run(client: RecommendationClient) -> dict[str, Any]:
+        monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: sent.append(payload) or {"recommended": False})
+        client.best_candidate(request)
+        return sent[-1]
+
+    assert "flags" not in run(RecommendationClient("http://127.0.0.1:8765"))
+    assert "flags" not in run(RecommendationClient("http://127.0.0.1:8765", flags=[]))
+    # kavier does not look at the flags: an unknown flag is sent untouched (the service validates it)
+    flags = ["--max-shrink-slowdown", "1.5", "--unknown-to-kavier", "x"]
+    assert run(RecommendationClient("http://127.0.0.1:8765", flags=flags))["flags"] == flags
+
