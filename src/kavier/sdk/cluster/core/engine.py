@@ -559,7 +559,9 @@ def _admit_fcfs(
         if entry[1] > submit
     ]
     running = [entry[3] for entry in log if entry[1] <= submit]
-    return admission.admit(submit, index, gpus, duration, pending, running, feasible)
+    new_gpus, new_duration = admission.admit(submit, index, gpus, duration, pending, running, feasible)
+    admission.record_fairness(submit, index, new_gpus, [entry[0] for entry in pending])
+    return new_gpus, new_duration
 
 
 def _admit_halt(
@@ -651,6 +653,8 @@ def _admit_backfill_halt(
     queued = [(other[2], other[1], overtaken.get(other[0], 0), other[0]) for other in pending_without_new_arrivals]
     released, admitted = _admit_halt(admission, time, queued, arrivals, is_backfill=is_backfill)
     pending[first_new:] = released + admitted
+    for pos in range(first_new, first_new + len(released)):  # released jobs enter the queue now (they skip ``admit``)
+        admission.record_fairness(time, pending[pos][0], pending[pos][2], [row[2] for row in pending[:pos]])
     return first_new + len(released)
 
 
@@ -709,6 +713,7 @@ def _admit_backfill(
         new_gpus, new_duration = admission.admit(
             time, row[0], gpus, duration, queued, in_use, feasible_for(row), is_backfill=is_backfill
         )
+        admission.record_fairness(time, row[0], new_gpus, [other[0] for other in queued])
         if new_gpus == gpus:
             continue
         job_by_idx[row[0]] = job_by_idx[row[0]]._replace(gpus=new_gpus, duration_s=new_duration)

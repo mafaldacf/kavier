@@ -17,9 +17,10 @@ On every job arrival, while ``policy_action_enabled`` is on, candidate GPU count
 per-job pending queue fairness (Jain's index computed over pending jobs) and normalized throughput gain.
 Duration scales inversely with GPU count (or follows recommender throughput estimates).
 
-*Hold Policy* (:class:`AdmissionPolicyHold`, ``hold``, alias ``job-halt``). While ``policy_action_enabled`` is on, newly
-submitted jobs whose category is different from the dominant starved category are held back from
-entering the queue until ``policy_action_enabled`` becomes false again.
+*Hold Policy* (:class:`AdmissionPolicyHold`, ``hold``, alias ``job-halt``). Sizes each job like fair-gpu (asking the
+recommendation service, if any), but never resizes it: while ``policy_action_enabled`` is on, a newly submitted job
+whose size would change (grow or shrink) is held back from entering the queue, with its original size, until
+``policy_action_enabled`` becomes false again.
 
 *Mix Fair-GPU Hold Policy* (:class:`AdmissionPolicyMixFairShareHold`, ``mix-fair-gpu-hold``). Fair-GPU, but a job
 that fair-gpu would shrink is held back (like ``hold``, with its original size) until ``policy_action_enabled``
@@ -63,6 +64,7 @@ from kavier.sdk.cluster.core.admission.hold import (
     HoldAdmission,
     JobHaltAdmission,
 )
+from kavier.sdk.cluster.core.admission.observe import AdmissionPolicyObserve
 from kavier.sdk.cluster.core.admission.mix_fair_share_hold import (
     AdmissionPolicyMixFairShareHold,
     MixFairShareHoldAdmission,
@@ -95,6 +97,7 @@ __all__ = [
     "AdmissionPolicyFairShare",
     "AdmissionPolicyHold",
     "AdmissionPolicyMixFairShareHold",
+    "AdmissionPolicyObserve",
     # fair-gpu aliases
     "AdmissionPolicyJobResize",
     "FairShareAdmission",

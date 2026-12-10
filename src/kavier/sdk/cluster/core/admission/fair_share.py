@@ -101,8 +101,8 @@ class AdmissionPolicyFairShare(BaseAdmission):
         self.jain_index: dict[int, float] = {}  # job idx -> index with the job at its new GPU count
         # job idx -> {category name: weight} that index was computed with (only resized jobs)
         self.jain_weights: dict[int, dict[str, float]] = {}  # only the categories with weight > 0
-        # job idx -> (job_id, GPUs, seconds waited until the admission, jobs overtaken) of the queued jobs (queue order, without the job
-        # itself) at its admission (resized jobs)
+        # job idx -> (job_id, GPUs, seconds waited until the admission, jobs overtaken | jobs HOL-blocked behind it under FCFS) of the
+        # queued jobs (queue order, without the job itself) at its admission (resized jobs)
         self.queue_job_gpus: dict[int, list[tuple[str, int, float, int]]] = {}
         self.target_gpus: dict[int, int] = {}  # job idx -> best GPU count with no limit at all (resized jobs)
         self.best_gpus: dict[int, int] = {}  # job idx -> GPU count the policy picked under its limits (resized jobs)
@@ -186,7 +186,7 @@ class AdmissionPolicyFairShare(BaseAdmission):
             self.recommendation_fallback_reason[idx] = fallback_reason
             self.jain_index_before[idx] = self._jain_with(pending, gpus)
             self.jain_weights[idx] = {name: w for name, w in zip(self.categories.names, self.weights) if w > 0}
-            self.queue_job_gpus[idx] = self._queue_snapshot(now, pending)
+            self.queue_job_gpus[idx] = self._queue_snapshot(now, pending, is_backfill)
             return gpus, duration_s
         self._record_resize(
             idx,
@@ -197,6 +197,7 @@ class AdmissionPolicyFairShare(BaseAdmission):
             recommended,
             source=source,
             fallback_reason=fallback_reason,
+            is_backfill=is_backfill,
         )
         return best, new_duration_s
 
@@ -441,13 +442,14 @@ class AdmissionPolicyFairShare(BaseAdmission):
         recommended: Any | None,
         source: str = "none",
         fallback_reason: str = "",
+        is_backfill: bool = True,
     ) -> None:
         """Remember how and why job ``idx`` was resized (for the job records and the details JSON)."""
         self.resizes[idx] = resize
         self.jain_index_before[idx] = self._jain_with(pending, resize.orig_gpus)
         self.jain_index[idx] = self._jain_with(pending, resize.new_gpus)
         self.jain_weights[idx] = {name: w for name, w in zip(self.categories.names, self.weights) if w > 0}
-        self.queue_job_gpus[idx] = self._queue_snapshot(now, pending)
+        self.queue_job_gpus[idx] = self._queue_snapshot(now, pending, is_backfill)
         new_throughput = self._service_throughput(idx, resize.new_gpus)
         if new_throughput is not None:
             self.new_throughput[idx] = new_throughput
@@ -475,13 +477,22 @@ class AdmissionPolicyFairShare(BaseAdmission):
                 return recommended
         return resized_nodes(nodes, gpus, node_capacities)
 
-    def _queue_snapshot(self, now: float, pending: Sequence[tuple]) -> list[tuple[str, int, float, int]]:
-        """``(job_id, GPUs, seconds waited until now, jobs overtaken)`` of each queued job, in queue order."""
+    def _queue_snapshot(
+        self, now: float, pending: Sequence[tuple], is_backfill: bool = True
+    ) -> list[tuple[str, int, float, int]]:
+        """``(job_id, GPUs, seconds waited until now, jobs overtaken)`` of each queued job, in queue order.
+
+        Under FCFS (``is_backfill=False``) nothing is overtaken, so the last field is instead the number of jobs
+        head-of-line blocked by the job (queued behind it).
+        """
         snapshot = []
-        for item in pending:
+        for pos, item in enumerate(pending):
             gpus = item[0]
             wait = now - item[1]
-            overtaken = item[2] if len(item) > 2 else 0
+            if is_backfill:
+                overtaken = item[2] if len(item) > 2 else 0
+            else:
+                overtaken = len(pending) - 1 - pos
             job_id_val = item[3] if len(item) > 3 else ""
             if self.job_specs and job_id_val in self.job_specs:
                 job_id = str(self.job_specs[job_id_val].get("job_id", job_id_val))

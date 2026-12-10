@@ -281,21 +281,22 @@ def test_queue_snapshot_includes_job_id_hash() -> None:
     ]
 
 
+def test_queue_snapshot_under_fcfs_counts_hol_blocked_jobs() -> None:
+    policy = AdmissionPolicyFairShare(categories=SML)
+    pending = [(8, 10.0, 0, 10), (16, 20.0, 0, 20), (4, 30.0, 0, 30)]
+    snapshot = policy._queue_snapshot(100.0, pending, is_backfill=False)
+    assert [entry[3] for entry in snapshot] == [2, 1, 0]  # jobs queued behind each one
+
 # ---------------------------------------------------------------- job-halt unit tests
 
 
 def test_halt_admission_dormant_and_tracking() -> None:
-    policy = AdmissionPolicyHold(base_threshold_s=10.0, categories=SML)
+    policy = AdmissionPolicyHold(base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=64)
+    assert not policy.should_halt(2, 4)  # dormant: nothing is held before the starvation check
     # S job waited 100 s, M job 300 s, L job 600 s -> L is dominant starved (share 0.6 >= 0.5)
     policy.check_hol_blocking(1000.0, [(24, 400.0), (12, 700.0), (4, 900.0)])
     assert policy.policy_action_enabled
     assert policy.dominant_category == "L"
-    # Job from L (dominant starved category) is NOT halted
-    assert not policy.should_halt(1, 24)
-    # Job from S (different category) IS halted
-    assert policy.should_halt(2, 4)
-    # Job from M (different category) IS halted
-    assert policy.should_halt(3, 12)
 
     # Halt and release buffer
     policy.halt((2, 1000.0, 4, 50.0), 1000.0)
@@ -348,6 +349,14 @@ def test_default_is_no_admission(policy: str) -> None:
 
 
 @pytest.mark.parametrize("policy", POLICIES)
+def test_no_admission_still_records_the_jain_index(policy: str) -> None:
+    result = schedule(_starvation_jobs(), policy=policy, num_nodes=2, node_gpus=8)
+    assert len(result.jain_trace) == len(result.jobs)  # one point per job entering the queue
+    assert all(0.0 < jain <= 1.0 for *_, jain in result.jain_trace)
+    assert result.cluster.avg_jain_index == pytest.approx(sum(p[3] for p in result.jain_trace) / len(result.jain_trace))
+
+
+@pytest.mark.parametrize("policy", POLICIES)
 def test_policy_dormant_below_threshold_changes_nothing(policy: str) -> None:
     kw = {"policy": policy, "num_nodes": 2, "node_gpus": 8}
     base = schedule(_starvation_jobs(), **kw)
@@ -373,39 +382,65 @@ def test_policy_resizes_the_late_job_and_records_the_change(policy: str) -> None
     assert result.admission == "job-resize"
 
 
+_HOLD_JOBS = [
+    # hog (16 GPUs) runs 0..1000; s1, s2 (6 GPUs) queue behind it from t=1, so at t=100 S is the dominant starved category.
+    # At t=100 fair-gpu would grow 'late_s' (4 -> 6) and 'late_xs' (2 -> 4).
+    {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
+    {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s1"},
+    {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s2"},
+    {"submit_s": 100.0, "gpus": 4, "duration_s": 50.0, "nodes": 1, "job_id": "late_s"},
+    {"submit_s": 100.0, "gpus": 2, "duration_s": 50.0, "nodes": 1, "job_id": "late_xs"},
+]
+
+
 @pytest.mark.parametrize("policy", POLICIES)
-def test_policy_halt_halts_jobs_from_different_categories(policy: str) -> None:
-    # Trace where S is dominant starved:
-    # hog (16 GPUs, category M) runs 0..1000.
-    # s1 (6 GPUs, category S) submitted at t=1, waits behind hog.
-    # s2 (6 GPUs, category S) submitted at t=1, waits behind hog.
-    # At t=100, S has waited 99s (> threshold 10s) and holds 100% of queue wait.
-    # Dominant starved category is S.
-    # At t=100:
-    # - 'late_s' (4 GPUs, category S): same category -> NOT halted -> enters queue.
-    # - 'late_xs' (2 GPUs, category XS): different category -> HALTED -> does not enter queue.
-    # At t=1000: hog finishes, s1 and s2 run 1000..1010, then late_s runs.
-    # When queue is no longer starved (t=1000), late_xs is unhalted and enters queue.
-    jobs = [
-        {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
-        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s1"},
-        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s2"},
-        {"submit_s": 100.0, "gpus": 4, "duration_s": 50.0, "nodes": 1, "job_id": "late_s"},
-        {"submit_s": 100.0, "gpus": 2, "duration_s": 50.0, "nodes": 1, "job_id": "late_xs"},
-    ]
-    result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="hold",
-        admission_base_threshold_s=10.0,
-    )
+def test_policy_hold_holds_the_jobs_fair_gpu_would_resize_and_never_resizes(policy: str) -> None:
+    # Hold evaluates each arrival like fair-gpu: both late jobs would change size (a grow), so both are held with their
+    # original size until the hog ends the starvation (t=1000). The jobs that keep their size (hog, s1, s2: submitted
+    # before the starvation) are not held. Nothing is resized.
+    kw = {"policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0}
+    fair = {r.job_id: r for r in schedule(_HOLD_JOBS, admission="fair-gpu", **kw).jobs}
+    assert (fair["late_s"].gpus, fair["late_xs"].gpus) == (6, 4)  # fair-gpu grows both
+    result = schedule(_HOLD_JOBS, admission="hold", **kw)
     rec = {r.job_id: r for r in result.jobs}
     assert result.admission == "hold"
-    assert rec["late_xs"].halted
-    assert not rec["late_s"].halted
-    assert not rec["s1"].halted
-    assert not rec["s2"].halted
-    assert not rec["hog"].halted
-    assert result.cluster.n_halted == 1
+    assert rec["late_s"].halted and rec["late_xs"].halted
+    assert not any(rec[j].halted for j in ("hog", "s1", "s2"))
+    assert (rec["late_s"].gpus, rec["late_xs"].gpus) == (4, 2)  # original sizes
+    assert all(r.gpus == r.orig_gpus and not r.resized for r in result.jobs)
+    assert rec["late_s"].released_at_s >= 1000.0 and rec["late_s"].admission_time_s > 0
+    assert result.cluster.n_halted == 2
     assert result.cluster.n_resized == 0
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_policy_hold_holds_both_a_grow_and_a_shrink(policy: str) -> None:
+    # `test_mix_fair_share_hold_holds_the_jobs_fair_share_would_shrink` trace: fair-gpu shrinks 'late12' (12 -> 5) and
+    # grows 'late3' (3 -> 5). Hold holds both with their original size (mix-fair-gpu-hold only holds the shrink).
+    jobs = [
+        {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
+        {"submit_s": 1.0, "gpus": 2, "duration_s": 10.0, "nodes": 1, "job_id": "xs"},
+        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "m"},
+        {"submit_s": 100.0, "gpus": 12, "duration_s": 100.0, "nodes": 2, "job_id": "late12"},
+        {"submit_s": 100.0, "gpus": 3, "duration_s": 100.0, "nodes": 1, "job_id": "late3"},
+    ]
+    result = schedule(
+        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="hold", admission_base_threshold_s=10.0,
+        admission_dominant_share=0.5, admission_max_growth_factor=2, admission_trigger_overtaken=0,
+    )
+    rec = {r.job_id: r for r in result.jobs}
+    assert rec["late12"].halted and rec["late3"].halted
+    assert (rec["late12"].gpus, rec["late12"].runtime_s) == (12, 100.0)
+    assert (rec["late3"].gpus, rec["late3"].runtime_s) == (3, 100.0)
+    assert all(r.gpus == r.orig_gpus and not r.resized for r in result.jobs)
+    assert (result.cluster.n_resized, result.cluster.n_halted) == (0, 2)
+
+
+def test_policy_hold_dormant_below_threshold_changes_nothing() -> None:
+    kw = {"policy": "consolidated-fcfs", "num_nodes": 2, "node_gpus": 8}
+    base = schedule(_starvation_jobs(), **kw)
+    on = schedule(_starvation_jobs(), admission="hold", admission_base_threshold_s=1e9, **kw)
+    assert _key(base) == _key(on)
 
 
 @pytest.mark.parametrize("policy", POLICIES)
@@ -566,30 +601,23 @@ def test_vc_queues_resize_is_recorded_and_only_the_starved_vc_is_resized(policy:
 
 @pytest.mark.parametrize("policy", POLICIES)
 def test_vc_queues_hold_is_recorded_and_only_the_starved_vc_holds(policy: str) -> None:
-    """Same trace as :func:`test_policy_halt_halts_jobs_from_different_categories` in vc_a, plus a 2-GPU (XS) job of
-    vc_b arriving with it. vc_a is starved (dominant category S): its XS job is halted until the hog ends, and the
-    result records the hold and the time held. vc_b is not starved, so its XS job is not halted."""
-    vc_a = [
-        {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
-        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s1"},
-        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s2"},
-        {"submit_s": 100.0, "gpus": 4, "duration_s": 50.0, "nodes": 1, "job_id": "late_s"},
-        {"submit_s": 100.0, "gpus": 2, "duration_s": 50.0, "nodes": 1, "job_id": "late_xs"},
-    ]
-    jobs = [{**job, "vc": "vc_a"} for job in vc_a]
+    """Same trace as :func:`test_policy_hold_holds_the_jobs_fair_gpu_would_resize_and_never_resizes` in vc_a, plus a
+    2-GPU (XS) job of vc_b arriving with it. vc_a is starved: its late jobs are held until the hog ends, and the
+    result records the hold and the time held. vc_b is not starved, so its job is not held."""
+    jobs = [{**job, "vc": "vc_a"} for job in _HOLD_JOBS]
     jobs.append({"submit_s": 100.0, "gpus": 2, "duration_s": 50.0, "nodes": 1, "job_id": "other_xs", "vc": "vc_b"})
     result = schedule(
         jobs, policy=policy, num_nodes=2, node_gpus=8, admission="hold", admission_base_threshold_s=10.0,
         vc_quotas=_VC_QUOTAS, vc_queues=True,
     )
     rec = {r.job_id: r for r in result.jobs}
-    assert [j for j, r in rec.items() if r.halted] == ["late_xs"]
+    assert sorted(j for j, r in rec.items() if r.halted) == ["late_s", "late_xs"]
     held = rec["late_xs"]
     assert held.admission_time_s > 0  # held back from the queue until the hog ended the starvation
     assert held.halted_by == "S"
     assert held.released_at_s > held.halted_at_s == 100.0
     assert rec["other_xs"].admission_time_s == 0
-    assert result.cluster.n_halted == 1
+    assert result.cluster.n_halted == 2
 
 
 def test_for_queue_copies_share_the_per_job_records_but_not_the_starvation_state() -> None:
@@ -677,7 +705,7 @@ def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
     assert policy["jain"]["jain_index"] >= policy["jain"]["jain_index_before"]  # the policy only resizes to the best index
     assert list(policy["jain"]) == ["jain_index_before", "jain_index", "jain_weights"] and list(policy)[-1] == "jain"
     assert "jain_weights" not in detail and "jain_index" not in detail
-    queue_gpus = detail["queue_state_before_admission"]["job_gpus_wait_overtaken"]  # (job_id, GPUs, wait until admission, jobs overtaken) of the queued jobs, without this job
+    queue_gpus = detail["queue_state_before_admission"]["job_gpus_wait_overtaken_by"]  # (job_id, GPUs, wait until admission, jobs overtaken) of the queued jobs, without this job
     assert len(queue_gpus) == 1 and queue_gpus[0][0] == "m" and queue_gpus[0][1] == 6 and queue_gpus[0][2] >= 0
     assert len(queue_gpus[0]) == 4 and queue_gpus[0][3] >= 0  # (job_id, GPUs, wait, jobs overtaken)
     # every float in the entry (including the nested weights) is rounded to 2 decimals
@@ -686,7 +714,7 @@ def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
             assert value == round(value, 2)
     perf = detail["job_performance"]
     assert set(perf) == {"wait_s", "queue_time_s", "total_wait_s", "queue_wait_behind_jobs_s", "queue_wait_gpus_s"}
-    assert perf["queue_wait_behind_jobs_s"] + perf["queue_wait_gpus_s"] == pytest.approx(perf["wait_s"])
+    assert perf["queue_wait_behind_jobs_s"] + perf["queue_wait_gpus_s"] == pytest.approx(perf["queue_time_s"])
     assert detail["queue_state_before_admission"]["length"] == len(queue_gpus)
     rows = _rows(out)
     late = rows["late"]
@@ -766,10 +794,11 @@ def test_cli_halt_policy(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     summary = json.loads(proc.stdout[proc.stdout.index("{") :])
     assert summary["admission"] == "hold"
-    assert summary["n_halted"] == 1
+    assert summary["n_halted"] == 2  # both late jobs would be resized by fair-gpu: held, never resized
     rows = _rows(out)
     assert rows["late_xs"]["halted"] == "True"
-    assert rows["late_s"]["halted"] == "False"
+    assert rows["late_s"]["halted"] == "True"
+    assert rows["late_s"]["gpus"] == "4"
 
 
 def test_cli_rejects_bad_categories_and_policy(tmp_path: Path) -> None:
@@ -890,6 +919,47 @@ def test_service_recommendation_none_skips_resize() -> None:
     assert policy.recommendation_source[0] == "fallback"
     assert policy.recommendation_fallback_reason[0] == "no-recommendation"
 
+def _hold_policy_with_service(answer_gpus: int | None, calls: list) -> AdmissionPolicyHold:
+    from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+
+    def mock_recommend(req):
+        calls.append(req)
+        return None if answer_gpus is None else ServiceRecommendation(gpus=answer_gpus, nodes=1, duration_s=321.0)
+
+    policy = AdmissionPolicyHold(base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=64, service_recommend_fn=mock_recommend)
+    policy.job_specs = {0: _valid_job_spec("j0", 20, 1, 100.0)}
+    policy.policy_action_enabled = True
+    policy.weights = [1 / 3, 1 / 3, 1 / 3]
+    policy._queue_at_check = [(8, 0.0)]  # as in `_admit_job0`: the policy's own choice for the 20-GPU job is 8, so it asks the service
+    return policy
+
+
+@pytest.mark.parametrize(("answer", "held"), [(4, True), (32, True), (20, False), (None, False)])
+def test_hold_asks_the_recommender_and_holds_a_job_whose_size_would_change(answer: int | None, held: bool) -> None:
+    # The service's answer decides: a smaller (4) or a larger (32) size than the 20 GPUs asked holds the job, the same
+    # size (20) or no answer (fair-gpu would skip the resize) lets it in. The job is never resized.
+    calls: list = []
+    policy = _hold_policy_with_service(answer, calls)
+    assert policy.should_halt(0, 20) is held
+    assert len(calls) == 1 and calls[0].orig_gpus == 20
+    assert policy.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12], _anything) == (20, 100.0)
+    assert policy.resizes == {}
+
+
+@pytest.mark.parametrize(("answer", "held"), [(4, True), (32, False)])
+def test_mix_fair_share_hold_holds_only_the_recommenders_shrink(answer: int, held: bool) -> None:
+    from kavier.sdk.cluster.core.admission import AdmissionPolicyMixFairShareHold
+
+    calls: list = []
+    policy = _hold_policy_with_service(answer, calls)
+    mix = AdmissionPolicyMixFairShareHold(
+        base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=64, service_recommend_fn=policy.service_recommend_fn
+    )
+    mix.job_specs, mix.policy_action_enabled, mix.weights = policy.job_specs, True, policy.weights
+    mix._queue_at_check = policy._queue_at_check
+    assert mix.should_halt(0, 20) is held
+
+
 
 def test_memoization_same_request_calls_once() -> None:
     from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
@@ -978,11 +1048,11 @@ def test_flip_between_up_and_down_triggers_new_request() -> None:
     assert calls[1].orig_gpus == 10 and calls[1].target_gpus > 10
 
 
-def test_cli_recommender_url_requires_job_resize(tmp_path: Path) -> None:
+def test_cli_recommender_url_requires_a_sizing_policy(tmp_path: Path) -> None:
     jobs = tmp_path / "jobs.csv"
     jobs.write_text("job_id,submit_s,gpus,duration_s,nodes\nj1,0,4,100,1\n")
     proc = _run_cli([
-        "--jobs", str(jobs), *_COMMON, "--admission-policy", "hold",
+        "--jobs", str(jobs), *_COMMON, "--admission-policy", "none",
         "--admission-recommender-url", "http://127.0.0.1:8765"
     ])
     assert proc.returncode == 2 and ("fair-gpu" in proc.stderr or "job-resize" in proc.stderr)

@@ -10,11 +10,13 @@ from kavier.sdk.cluster.core.admission.base import (
     BaseAdmission,
     Categories,
 )
+from kavier.sdk.cluster.core.admission.fair_share import AdmissionPolicyFairShare
 
 
-class AdmissionPolicyHold(BaseAdmission):
-    """Hold admission policy (hold / job-halt): halts newly-submitted jobs whose category is different
-    from the dominant starved category while policy_action_enabled is True.
+class AdmissionPolicyHaltBase(BaseAdmission):
+    """Halt mechanism shared by the hold policies: the buffer of held jobs and its records.
+
+    Subclasses decide which arrivals are held (:meth:`should_halt`) and what the others run with (``admit``).
     """
 
     # Per-job records read after the run: shared by the per-VC copies (see ``BaseAdmission.for_queue``)
@@ -45,10 +47,7 @@ class AdmissionPolicyHold(BaseAdmission):
 
     def should_halt(self, idx: int, gpus: int) -> bool:
         """True if the job should be halted instead of entering the queue."""
-        if not self.policy_action_enabled or self.dominant_category is None:
-            return False
-        job_category = self.categories.name(gpus)
-        return job_category != self.dominant_category
+        raise NotImplementedError
 
     def halt(self, row: tuple, now: float) -> None:
         """Record and buffer a job halted at ``now``."""
@@ -66,6 +65,58 @@ class AdmissionPolicyHold(BaseAdmission):
             self.released_at_s[row[0]] = now
         self.halted_queue.clear()
         return released
+
+
+class AdmissionPolicyHold(AdmissionPolicyFairShare, AdmissionPolicyHaltBase):
+    """Hold admission policy (hold / job-halt): a job the fair-gpu policy would resize is held back instead.
+
+    While ``policy_action_enabled`` is on, each newly-submitted job is evaluated like fair-gpu does it: the fairest
+    size within the limits, then the recommendation service (if configured) for the size to run it with. If that
+    size differs from the one the job asked for (a grow or a shrink), the job is held back from the queue with its
+    original size until the starvation ends, then released unchanged. A job whose size would not change enters the
+    queue as submitted. A job is never resized.
+
+    It is both a fair-gpu policy (``resizes`` ...) and a hold policy (``halted_indices`` ...), so the engine
+    (``should_halt`` / ``halt`` / ``release_halted``) and the result records treat it as both.
+    """
+
+    disallow_resize_down = True  # ``admit`` never resizes: the jobs it would resize are held by ``should_halt``
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._queue_at_check: Sequence[Any] = ()  # pending queue of the last starvation / HOL-blocking check
+
+    def check_starvation(self, now: float, pending: Sequence[Any]) -> None:
+        super().check_starvation(now, pending)
+        self._queue_at_check = list(pending)
+
+    def check_hol_blocking(self, now: float, pending: Sequence[Any]) -> None:
+        super().check_hol_blocking(now, pending)
+        self._queue_at_check = list(pending)
+
+    def should_halt(self, idx: int, gpus: int) -> bool:
+        """True if the policy action is on and the size fair-gpu would give job ``idx`` is one this policy holds it for.
+
+        Judged against the queue of the last :meth:`check_starvation` / :meth:`check_hol_blocking` (the jobs waiting before this arrival).
+        """
+        if not self.policy_action_enabled:
+            return False
+        duration_s = float(self.job_specs.get(idx, {}).get("duration_s", 0.0))
+        return self._is_held(gpus, self._resize_target(idx, gpus, duration_s, self._queue_at_check))
+
+    def _is_held(self, gpus: int, target: int) -> bool:
+        """True if a job that asked for ``gpus`` GPUs and would be run with ``target`` is held back (here: any change)."""
+        return target != gpus
+
+    def _resize_target(self, idx: int, gpus: int, duration_s: float, pending: Sequence[Any]) -> int:
+        """GPU count fair-gpu would run job ``idx`` with, as in :meth:`AdmissionPolicyFairShare.admit` (without recording it)."""
+        best = self._fairest_gpus_within_limits(idx, gpus, pending).gpus
+        if best == gpus:
+            return gpus
+        recommended, source, _ = self._query_recommender_service(idx, gpus, duration_s, best)
+        if recommended is None and source == "fallback":  # the service had no answer: fair-gpu skips the resize
+            return gpus
+        return recommended.gpus if recommended is not None else best
 
     def admit(
         self,

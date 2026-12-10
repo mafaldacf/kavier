@@ -223,7 +223,7 @@ class BaseAdmission:
 
     # Attribute names :meth:`for_queue` shares between the per-VC copies (and the parent) instead of copying: clients and
     # the per-job records read after the run. A subclass lists its own; :meth:`for_queue` joins those of all base classes.
-    shared_across_queues: tuple[str, ...] = ()
+    shared_across_queues: tuple[str, ...] = ("jain_trace",)
 
     def nodes_after_admit(self, idx: int, nodes: int, gpus: int, node_capacities: Sequence[int]) -> int:
         """Node count of job ``idx`` that asked for ``nodes`` and now runs with ``gpus`` GPUs."""
@@ -261,6 +261,13 @@ class BaseAdmission:
         # One independent policy per queue (VC) when the kernel runs one queue per VC (``vc_queues``);
         # filled by the kernel through :meth:`for_queue`, keyed by VC label. Empty for single-queue runs.
         self.queue_policies: dict[str, BaseAdmission] = {}
+        # One point per job that entered the queue: (time_s, job idx, queue length incl. the job, Jain index)
+        self.jain_trace: list[tuple[float, int, int, float]] = []
+
+    def record_fairness(self, now: float, idx: int, gpus: int, queued_gpus: Sequence[int]) -> None:
+        """Record the per-job weighted Jain index of the queue ``queued_gpus`` plus job ``idx`` (``gpus`` GPUs) entering it at ``now``."""
+        jain = weighted_jain_per_job(queued_gpus, gpus, self.weights, self.categories)
+        self.jain_trace.append((now, idx, len(queued_gpus) + 1, jain))
 
     def for_queue(self, key: str) -> BaseAdmission:
         """A fresh policy for one queue (VC) of a multi-queue run: a deep copy with its own state.

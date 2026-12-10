@@ -143,9 +143,10 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         default=Admission.NONE,
         help="Admission policy applied to every newly-submitted job: none leaves jobs as submitted; "
         "fair-gpu (alias job-resize) re-sizes a job's GPU count to balance per-job queue fairness "
-        "and throughput gain; hold (alias job-halt) halts newly-submitted jobs whose category is different from the "
-        "dominant starved category once the queue time percentile (--admission-percentile) of a "
-        "category passes --admission-base-threshold-s; mix-fair-gpu-hold is fair-gpu, but a job it would shrink is "
+        "and throughput gain; hold (alias job-halt) sizes jobs like fair-gpu but never resizes them: a job whose "
+        "size would change (grow or shrink) is held back, with its original size, until the starvation ends "
+        "(starvation = the queue time percentile (--admission-percentile) of a category passes "
+        "--admission-base-threshold-s); mix-fair-gpu-hold is fair-gpu, but a job it would shrink is "
         "held back until the starvation ends instead (default: none)",
     )
     parser.add_argument(
@@ -160,7 +161,8 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument(
         "--admission-recommender-url",
         default=None,
-        help="Base URL of the recommendation service (e.g. http://127.0.0.1:8765) for --admission-policy fair-gpu",
+        help="Base URL of the recommendation service (e.g. http://127.0.0.1:8765) for --admission-policy fair-gpu, "
+        "hold or mix-fair-gpu-hold",
     )
     parser.add_argument(
         "--admission-recommender-timeout-s",
@@ -397,6 +399,7 @@ def _summary(
                 summary_dict["recommender_answered"] = client.answered_count
                 summary_dict["recommender_no_recommendation"] = client.no_recommendation_count
                 summary_dict["recommender_fallbacks"] = dict(client.fallbacks)
+    summary_dict["avg_jain_index"] = cluster.avg_jain_index  # also without an admission policy (recorded passively)
     return summary_dict
 
 
@@ -481,6 +484,10 @@ def _resized_details(
     """
     job_metadata = job_metadata or {}
     selections = selections or {}
+    # FCFS never overtakes: the last field counts the jobs blocked behind each queued job instead
+    queue_key = (
+        "job_gpus_wait_overtaken_by" if str(result.policy).endswith("backfill") else "job_gpus_wait_hol_blocked"
+    )
     out: list[dict[str, Any]] = []
     for job in result.jobs:
         if not job.resized and not job.resize_skipped:
@@ -547,8 +554,9 @@ def _resized_details(
             },
             "queue_state_before_admission": {
                 "length": len(job.queue_job_gpus),
-                # (job_id, GPUs, seconds waited until this job's admission, jobs overtaken) of the queued jobs, in queue order, without this job
-                "job_gpus_wait_overtaken": job.queue_job_gpus,
+                # (job_id, GPUs, seconds waited until this job's admission, jobs overtaken | jobs HOL-blocked behind it
+                # under FCFS) of the queued jobs, in queue order, without this job
+                queue_key: job.queue_job_gpus,
             },
             "admission_policy": admission_policy_dict,
         }
@@ -740,10 +748,17 @@ def main(argv: Sequence[str] | None = None) -> None:
             "fair-gpu",
             "job-resize",
             Admission.MIX_FAIR_SHARE_HOLD,
+            Admission.POLICY_HOLD,
+            Admission.HOLD,
+            Admission.POLICY_JOB_HALT,
+            Admission.POLICY_HALT,
+            "hold",
+            "job-halt",
+            "halt",
         )
         if args.admission_recommender_url and args.admission_policy not in _fair_share_policies:
             parser.error(
-                "--admission-recommender-url needs --admission-policy fair-gpu (or job-resize, mix-fair-gpu-hold)"
+                "--admission-recommender-url needs --admission-policy fair-gpu (or job-resize, hold, mix-fair-gpu-hold)"
             )
         if not args.admission_recommender_url and (
             args.admission_selection_rule is not None
@@ -842,6 +857,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             details_path = out_path.with_name(details_name)
             details_path.write_text(json.dumps(_halted_details(result, job_metadata), indent=2) + "\n", encoding="utf-8")
             print(f"Halted-job details → {details_path}", file=sys.stderr)
+    if args.out and result.jain_trace:
+        jain_path = Path(args.out).expanduser().with_name(f"{Path(args.out).expanduser().stem}-summary-jain-index.json")
+        jain_points = [
+            {"time_s": time_s, "job_idx": idx, "queue_len": queue_len, "jain_index": jain}
+            for time_s, idx, queue_len, jain in result.jain_trace
+        ]
+        jain_path.write_text(json.dumps(jain_points, indent=2) + "\n", encoding="utf-8")
+        print(f"Jain index over time → {jain_path}", file=sys.stderr)
     if args.out_nodes:
         out_nodes_path = Path(args.out_nodes).expanduser()
         _write_per_node(result, out_nodes_path)

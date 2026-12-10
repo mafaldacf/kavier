@@ -114,7 +114,7 @@ avoid OOM); a job **without** `min_gpus` has no OOM check and may shrink down to
 rescaled linearly with the GPU count (`new = old × old_gpus / new_gpus`: +100% GPUs → duration ÷ 2,
 +50% → ÷ 1.5), so GPU-time is conserved.
 
-With `job-halt`, jobs from categories different than the dominant starved category are halted (not allowed to enter the queue) until starvation resolves. Works with all four `--policy` values, including
+With `hold` (alias `job-halt`), each job is sized like `fair-gpu` does it (asking `--admission-recommender-url` if given), but never resized: a job whose size would change (grow or shrink) is halted (not allowed to enter the queue, original size kept) until starvation resolves. Works with all four `--policy` values, including
 `distributed-backfill` and `consolidated-backfill`.
 
 | Job Category | GPU Range |

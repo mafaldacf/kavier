@@ -44,8 +44,9 @@ class Admission(StrEnum):
 
     ``"none"`` (default) leaves every job as submitted; ``"fair-gpu"`` (formerly ``"job-resize"``)
     re-sizes a job's GPU count to maximise fairness and throughput across pending jobs once the
-    pending queue time of any category passes a threshold; ``"hold"`` (formerly ``"job-halt"``) holds jobs from non-starved
-    categories while a dominant starved category is waiting; ``"mix-fair-gpu-hold"`` is ``"fair-gpu"`` where a job
+    pending queue time of any category passes a threshold; ``"hold"`` (formerly ``"job-halt"``) sizes jobs like
+    ``"fair-gpu"`` but never resizes them: a job whose size would change (grow or shrink) is held back, with its
+    original size, until the starvation ends; ``"mix-fair-gpu-hold"`` is ``"fair-gpu"`` where a job
     that would be shrunk is held back (with its original size) until the starvation ends instead.
     """
 

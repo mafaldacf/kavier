@@ -50,13 +50,13 @@ class JobRecord:
     ``ready_s = max(submit_s, last_dep_end_s)``; ``admission_time_s`` is the part of
     ``[halted_at_s, released_at_s]`` that falls inside ``[ready_s, start_s]``.
 
-    ``wait_s`` (queueing time after the job became ready) is split into two complementary parts:
+    ``queue_time_s`` (pure queueing time after the job became ready, excluding admission wait) is split into two complementary parts:
 
     ``wait_behind_jobs_s`` (M4)
         Time from when the job became ready (``ready_s = max(submit_s, last_dep_end_s)``) until
         it first reached the **head of the queue** -- i.e. no other pending job was ranked ahead
-        of it under the policy's ordering. Includes the part spent blocked by the VC quota
-        (``fairshare_behind_s``).
+        of it under the policy's ordering, excluding any time spent halted by the admission policy.
+        Includes the part spent blocked by the VC quota (``fairshare_behind_s``).
 
         - *FCFS policies*: the head is the oldest pending job.  A job reaches the head the
           moment all earlier-submitted jobs have themselves been started (FCFS head-of-line
@@ -67,9 +67,10 @@ class JobRecord:
           ranked ahead of it, it **never** reached the head -- its entire wait is charged here.
 
     ``wait_gpus_s`` (M5)
-        Time from reaching the head of the queue until actually starting: ``start_s -
-        head_of_queue_s``.  This reflects waiting for enough free GPUs / node slots. Includes the
-        part spent blocked by the VC quota (``fairshare_head_s``).
+        Time from reaching the head of the queue until actually starting, excluding any time spent
+        halted by the admission policy: ``start_s - head_of_queue_s - admission_head_s``.
+        This reflects waiting for enough free GPUs / node slots. Includes the part spent blocked by
+        the VC quota (``fairshare_head_s``).
 
         For a backfill job that started without ever reaching the head, this is 0.
 
@@ -83,7 +84,7 @@ class JobRecord:
         - ``fairshare_head_s``: quota time from the head until the job started; part of
           ``wait_gpus_s``.
 
-    Invariant: ``wait_behind_jobs_s + wait_gpus_s == wait_s`` (up to floating-point rounding), and
+    Invariant: ``wait_behind_jobs_s + wait_gpus_s == queue_time_s`` (up to floating-point rounding), and
     ``fairshare_behind_s <= wait_behind_jobs_s``, ``fairshare_head_s <= wait_gpus_s``. A job that
     starts the moment it becomes ready has all values at 0.
 
@@ -218,6 +219,7 @@ class ClusterMetrics:
     peak_queue: int
     n_resized: int = 0  # jobs the admission policy re-sized (0 when no policy ran)
     n_halted: int = 0  # jobs the admission policy halted (0 when no policy ran)
+    avg_jain_index: float | None = None  # mean per-job Jain index over the queue each job entered (None without jobs)
 
     @property
     def makespan_h(self) -> float:
@@ -275,6 +277,8 @@ class ClusterSimResult:
     nodes: list[NodeRecord]
     drop_reasons: dict[Any, str] = field(default_factory=dict)  # job_id -> why the job was dropped
     admission: str = Admission.NONE  # admission policy the run used
+    # Jain index at every job admission: ``(time_s, job idx, jobs in the queue incl. the job, index)``
+    jain_trace: list[tuple[float, int, int, float]] = field(default_factory=list)
 
 
 def _expand_capacities(node_capacities: Mapping[int, int] | Sequence[int]) -> list[int]:
@@ -473,8 +477,9 @@ def schedule(
     **Admission policy.** ``admission="none"`` (default) runs every job as submitted.
     ``admission="fair-gpu"`` (alias ``"job-resize"``) re-sizes each job's GPU count on submission to balance
     per-job queue fairness and normalized throughput gain (see
-    :mod:`kavier.sdk.cluster.core.admission`). ``admission="hold"`` (alias ``"job-halt"``) holds back newly-submitted jobs whose
-    category is different from the dominant starved category while policy_action_enabled is True.
+    :mod:`kavier.sdk.cluster.core.admission`). ``admission="hold"`` (alias ``"job-halt"``) sizes each job like fair-gpu
+    (asking ``admission_recommend`` if given) but never resizes it: a job whose size would change (grow or shrink) is
+    held back, with its original size, until policy_action_enabled turns False again.
     ``admission="mix-fair-gpu-hold"`` is fair-gpu where a job it would shrink is instead held back, with its
     original size, until policy_action_enabled turns False again.
     ``admission_categories`` is an ordered ``{name: min_gpus}``
@@ -596,15 +601,27 @@ def schedule(
         "job-resize",
     )
     _mix_admissions = (Admission.MIX_FAIR_SHARE_HOLD, "mix-fair-gpu-hold")
-    if admission_recommend is not None and admission not in (*_fair_share_admissions, *_mix_admissions):
+    _hold_admissions = (
+        Admission.POLICY_HOLD,
+        Admission.HOLD,
+        Admission.POLICY_JOB_HALT,
+        Admission.POLICY_HALT,
+        "hold",
+        "job-halt",
+        "halt",
+    )
+    if admission_recommend is not None and admission not in (*_fair_share_admissions, *_mix_admissions, *_hold_admissions):
         raise ValueError(
-            f"admission_recommend needs admission='fair-gpu' (or 'job-resize', 'mix-fair-gpu-hold'), got {admission!r}"
+            f"admission_recommend needs admission='fair-gpu' (or 'job-resize', 'hold', 'mix-fair-gpu-hold'), got {admission!r}"
         )
     admission_policy: _admission.BaseAdmission | None = None
-    if admission in (*_fair_share_admissions, *_mix_admissions):
-        fair_share_class = (
-            _admission.AdmissionPolicyMixFairShareHold if admission in _mix_admissions else _admission.AdmissionPolicyFairShare
-        )
+    if admission in (*_fair_share_admissions, *_mix_admissions, *_hold_admissions):
+        if admission in _mix_admissions:
+            fair_share_class = _admission.AdmissionPolicyMixFairShareHold
+        elif admission in _hold_admissions:
+            fair_share_class = _admission.AdmissionPolicyHold
+        else:
+            fair_share_class = _admission.AdmissionPolicyFairShare
         admission_policy = fair_share_class(
             base_threshold_s=admission_base_threshold_s,
             categories=_admission.Categories.from_mapping(admission_categories)
@@ -623,16 +640,8 @@ def schedule(
             alpha=admission_alpha,
             allow_shrink=admission_allow_shrink,
         )
-    elif admission in (
-        Admission.POLICY_HOLD,
-        Admission.HOLD,
-        Admission.POLICY_JOB_HALT,
-        Admission.POLICY_HALT,
-        "hold",
-        "job-halt",
-        "halt",
-    ):
-        admission_policy = _admission.AdmissionPolicyHold(
+    else:  # no policy: a passive one that leaves every job unchanged and only records the Jain index
+        admission_policy = _admission.AdmissionPolicyObserve(
             base_threshold_s=admission_base_threshold_s,
             categories=_admission.Categories.from_mapping(admission_categories)
             if admission_categories is not None
@@ -719,15 +728,29 @@ def schedule(
         # not credited with negative wait_behind_jobs_s.
         head_of_queue_s = max(ready_s, min(placement.head_of_queue_s, start_s))
 
+        # split admission_time_s by head_of_queue_s:
+        # any admission halt duration before the job reaches the head of the queue is subtracted
+        # from wait_behind_jobs_s, and any admission halt duration after the head is subtracted
+        # from wait_gpus_s.
+        if halted_at is not None and released_at is not None:
+            halt_start = max(halted_at, ready_s)
+            halt_end = min(released_at, start_s)
+            admission_behind_s = max(0.0, min(halt_end, head_of_queue_s) - halt_start)
+            admission_head_s = max(0.0, halt_end - max(halt_start, head_of_queue_s))
+        else:
+            admission_behind_s = 0.0
+            admission_head_s = 0.0
+
+        wait_behind_jobs_s = (head_of_queue_s - ready_s) - admission_behind_s
+        wait_gpus_s = (start_s - head_of_queue_s) - admission_head_s
+
         # time held back by the VC quota, split by head_of_queue_s: the part before the head is a subset
         # of wait_behind_jobs_s, the part from the head on is a subset of wait_gpus_s (neither is
-        # subtracted, so wait_behind_jobs_s + wait_gpus_s == wait_s). Clamp each part to the bucket it
+        # subtracted, so wait_behind_jobs_s + wait_gpus_s == queue_time_s). Clamp each part to the bucket it
         # belongs to, in case head_of_queue_s was clamped.
-        fairshare_behind_s = max(0.0, min(placement.fairshare_behind_s, head_of_queue_s - ready_s))
-        fairshare_head_s = max(0.0, min(placement.fairshare_head_s, start_s - head_of_queue_s))
+        fairshare_behind_s = max(0.0, min(placement.fairshare_behind_s, wait_behind_jobs_s))
+        fairshare_head_s = max(0.0, min(placement.fairshare_head_s, wait_gpus_s))
         fairshare_delay_s = fairshare_behind_s + fairshare_head_s
-        wait_behind_jobs_s = head_of_queue_s - ready_s
-        wait_gpus_s = start_s - head_of_queue_s
         head_times.append(head_of_queue_s)
         requested_nodes.append(job["nodes"])
         record_vcs.append(job["vc"])
@@ -735,7 +758,7 @@ def schedule(
         resize = resizes.get(job["index"])
         orig_gpus = resize.orig_gpus if resize else gpus
         orig_duration_s = resize.orig_duration_s if resize else runtime_s
-        categories = admission_policy.categories if admission_policy is not None else None
+        categories = admission_policy.categories if admission != Admission.NONE else None  # none: passive policy, no categories
 
         records.append(
             JobRecord(
@@ -846,9 +869,12 @@ def schedule(
             drop_reasons[job["job_id"]] = "dropped: could not be scheduled"
     cluster, timeline = _summarise(records, capacity)
     nodes = _node_records(records, capacities if heterogeneous else [node_gpus] * num_nodes)
+    jain_trace = sorted(admission_policy.jain_trace, key=lambda point: point[0]) if admission_policy is not None else []
+    if jain_trace:
+        cluster = replace(cluster, avg_jain_index=sum(point[3] for point in jain_trace) / len(jain_trace))
     return ClusterSimResult(
         policy=policy, jobs=records, cluster=cluster, timeline=timeline, dropped=dropped, nodes=nodes,
-        drop_reasons=drop_reasons, admission=admission,
+        drop_reasons=drop_reasons, admission=admission, jain_trace=jain_trace,
     )
 
 

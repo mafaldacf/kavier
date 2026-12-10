@@ -2,7 +2,7 @@
 
 Rules implemented
 -----------------
-``wait_behind_jobs_s + wait_gpus_s == wait_s`` for every job.
+``wait_behind_jobs_s + wait_gpus_s == queue_time_s`` for every job.
 
 **FCFS policies** (distributed-fcfs, consolidated-fcfs):
   A job reaches the head of the queue when all earlier-submitted jobs have themselves been
@@ -47,13 +47,13 @@ def _by_id(result: object) -> dict[str, object]:
 
 
 # ---------------------------------------------------------------------------
-# Invariant: wait_behind_jobs_s + wait_gpus_s == wait_s
+# Invariant: wait_behind_jobs_s + wait_gpus_s == queue_time_s
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("policy", _ALL_POLICIES)
-def test_wait_decomposition_sums_to_wait_s(policy: str) -> None:
-    """For every job, wait_behind_jobs_s + wait_gpus_s must equal wait_s."""
+def test_wait_decomposition_sums_to_queue_time_s(policy: str) -> None:
+    """For every job, wait_behind_jobs_s + wait_gpus_s must equal queue_time_s."""
     jobs = [
         {"job_id": "J0", "submit_s": 0,    "gpus": 8, "duration_s": 7200, "nodes": 1},
         {"job_id": "J1", "submit_s": 0,    "gpus": 8, "duration_s": 3600, "nodes": 1},
@@ -62,10 +62,10 @@ def test_wait_decomposition_sums_to_wait_s(policy: str) -> None:
     ]
     res = schedule(jobs, policy=policy, num_nodes=2, node_gpus=8)
     for job in res.jobs:
-        assert job.wait_behind_jobs_s + job.wait_gpus_s == pytest.approx(job.wait_s), (
+        assert job.wait_behind_jobs_s + job.wait_gpus_s == pytest.approx(job.queue_time_s), (
             f"policy={policy} job={job.job_id}: "
             f"wait_behind={job.wait_behind_jobs_s} + wait_gpus={job.wait_gpus_s} "
-            f"!= wait_s={job.wait_s}"
+            f"!= queue_time_s={job.queue_time_s}"
         )
 
 
@@ -256,7 +256,7 @@ def test_backfill_small_job_backfills_full_wait_is_behind_jobs(policy: str) -> N
     ]
     res = schedule(jobs, policy=policy, num_nodes=2, node_gpus=8)
     for job in res.jobs:
-        assert job.wait_behind_jobs_s + job.wait_gpus_s == pytest.approx(job.wait_s), (
+        assert job.wait_behind_jobs_s + job.wait_gpus_s == pytest.approx(job.queue_time_s), (
             f"policy={policy} job={job.job_id}: decomposition fails"
         )
 
@@ -336,7 +336,7 @@ def test_priorities_wait_decomposition_invariant(policy: str) -> None:
     ]
     res = schedule(jobs, policy=policy, num_nodes=1, node_gpus=4, enable_priorities=True)
     for job in res.jobs:
-        assert job.wait_behind_jobs_s + job.wait_gpus_s == pytest.approx(job.wait_s), (
+        assert job.wait_behind_jobs_s + job.wait_gpus_s == pytest.approx(job.queue_time_s), (
             f"policy={policy} job={job.job_id}: decomposition fails"
         )
 

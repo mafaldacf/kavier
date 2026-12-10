@@ -224,8 +224,8 @@ def test_fairshare_delay_is_zero_without_quotas(policy):
 
 
 @pytest.mark.parametrize("policy", POLICIES)
-def test_wait_buckets_plus_fairshare_add_up_to_wait(policy):
-    """wait_behind_jobs_s + wait_gpus_s == wait_s, fair-share is a subset of its bucket, every part non-negative."""
+def test_wait_buckets_plus_fairshare_add_up_to_queue_time(policy):
+    """wait_behind_jobs_s + wait_gpus_s == queue_time_s, fair-share is a subset of its bucket, every part non-negative."""
     jobs = _jobs([
         (0.0, 4, 10.0, "vc_a"),
         (0.0, 4, 5.0, "vc_b"),
@@ -238,7 +238,7 @@ def test_wait_buckets_plus_fairshare_add_up_to_wait(policy):
         parts = (r.wait_behind_jobs_s, r.wait_gpus_s, r.fairshare_behind_s, r.fairshare_head_s)
         assert all(p >= -1e-9 for p in parts), (r.job_id, parts)
         assert r.fairshare_delay_s == pytest.approx(r.fairshare_behind_s + r.fairshare_head_s)
-        assert r.wait_behind_jobs_s + r.wait_gpus_s == pytest.approx(r.wait_s), r.job_id
+        assert r.wait_behind_jobs_s + r.wait_gpus_s == pytest.approx(r.queue_time_s), r.job_id
         assert r.fairshare_behind_s <= r.wait_behind_jobs_s + 1e-9, r.job_id
         assert r.fairshare_head_s <= r.wait_gpus_s + 1e-9, r.job_id
         if policy.endswith("fcfs"):  # FCFS counts only at the head
