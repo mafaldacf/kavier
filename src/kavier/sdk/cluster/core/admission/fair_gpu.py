@@ -1,4 +1,4 @@
-"""Fair-GPU (job-resize) admission policy."""
+"""Fair-GPU admission policy."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ MODEL_GPU_COUNTS = (1, 2, 4, 8, 16, 32)
 DEFAULT_NODE_GPUS = 8
 
 
-class AdmissionPolicyFairShare(BaseAdmission):
+class AdmissionPolicyFairGPU(BaseAdmission):
     """Fair-GPU admission policy (fair-gpu): re-sizes each newly-submitted job to balance fairness and throughput."""
 
     # True: ``admit`` never applies a resize-down (the job keeps its original config); for subclasses that handle those jobs elsewhere
@@ -547,8 +547,5 @@ class AdmissionPolicyFairShare(BaseAdmission):
         return "none"
 
 
-# Aliases for backward compatibility
-AdmissionPolicyJobResize = AdmissionPolicyFairShare
-FairShareAdmission = AdmissionPolicyFairShare
-JobResizeAdmission = AdmissionPolicyFairShare
-JainFairnessAdmission = AdmissionPolicyFairShare    
+# Alias
+FairGPUAdmission = AdmissionPolicyFairGPU

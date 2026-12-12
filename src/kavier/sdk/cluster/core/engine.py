@@ -560,7 +560,7 @@ def _admit_fcfs(
     ]
     running = [entry[3] for entry in log if entry[1] <= submit]
     new_gpus, new_duration = admission.admit(submit, index, gpus, duration, pending, running, feasible)
-    admission.record_fairness(submit, index, new_gpus, [entry[0] for entry in pending])
+    admission.record_fairness(submit, index, new_gpus, [entry[0] for entry in pending], gpus)
     return new_gpus, new_duration
 
 
@@ -713,7 +713,7 @@ def _admit_backfill(
         new_gpus, new_duration = admission.admit(
             time, row[0], gpus, duration, queued, in_use, feasible_for(row), is_backfill=is_backfill
         )
-        admission.record_fairness(time, row[0], new_gpus, [other[0] for other in queued])
+        admission.record_fairness(time, row[0], new_gpus, [other[0] for other in queued], gpus)
         if new_gpus == gpus:
             continue
         job_by_idx[row[0]] = job_by_idx[row[0]]._replace(gpus=new_gpus, duration_s=new_duration)

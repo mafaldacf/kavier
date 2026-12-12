@@ -279,6 +279,8 @@ class ClusterSimResult:
     admission: str = Admission.NONE  # admission policy the run used
     # Jain index at every job admission: ``(time_s, job idx, jobs in the queue incl. the job, index)``
     jain_trace: list[tuple[float, int, int, float]] = field(default_factory=list)
+    # Queue state at every job submission (only with ``enable_queue_snapshots``), see ``BaseAdmission.queue_snapshots``
+    queue_snapshots: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _expand_capacities(node_capacities: Mapping[int, int] | Sequence[int]) -> list[int]:
@@ -437,6 +439,7 @@ def schedule(
     admission_trigger_hol_blocked_jobs: int | None = None,
     admission_alpha: float = _admission.DEFAULT_ALPHA,
     admission_allow_shrink: bool = True,
+    enable_queue_snapshots: bool = False,
 ) -> ClusterSimResult:
     """Simulate ``jobs`` on a homogeneous ``num_nodes x node_gpus`` datacenter and return per-job,
     per-cluster, and per-node metrics.
@@ -475,13 +478,15 @@ def schedule(
     cluster's GPUs. With ``vc_queues=False`` (default) quotas only cap each VC's in-flight GPUs.
 
     **Admission policy.** ``admission="none"`` (default) runs every job as submitted.
-    ``admission="fair-gpu"`` (alias ``"job-resize"``) re-sizes each job's GPU count on submission to balance
+    ``admission="fair-gpu"`` re-sizes each job's GPU count on submission to balance
     per-job queue fairness and normalized throughput gain (see
     :mod:`kavier.sdk.cluster.core.admission`). ``admission="hold"`` (alias ``"job-halt"``) sizes each job like fair-gpu
     (asking ``admission_recommend`` if given) but never resizes it: a job whose size would change (grow or shrink) is
     held back, with its original size, until policy_action_enabled turns False again.
     ``admission="mix-fair-gpu-hold"`` is fair-gpu where a job it would shrink is instead held back, with its
     original size, until policy_action_enabled turns False again.
+    ``admission="fair-gpu-jobcount"`` is fair-gpu whose category weights are the queue time share divided by the
+    share of pending jobs the category holds, penalizing categories with many jobs in the queue.
     ``admission_categories`` is an ordered ``{name: min_gpus}``
     mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is
     ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue time of a category's pending
@@ -592,15 +597,14 @@ def schedule(
         for j in norm
     ]
 
-    _fair_share_admissions = (
-        Admission.POLICY_FAIR_SHARE,
-        Admission.FAIR_SHARE,
-        Admission.POLICY_JOB_RESIZE,
-        Admission.JAIN_FAIRNESS,
+    _fair_gpu_admissions = (
+        Admission.POLICY_FAIR_GPU,
+        Admission.FAIR_GPU,
         "fair-gpu",
-        "job-resize",
     )
-    _mix_admissions = (Admission.MIX_FAIR_SHARE_HOLD, "mix-fair-gpu-hold")
+    _jobcount_admissions = (Admission.FAIR_GPU_JOBCOUNT, "fair-gpu-jobcount")
+    _no_recommender_admissions = (Admission.FAIR_GPU_NO_RECOMMENDER, "fair-gpu-no-recommender")
+    _mix_admissions = (Admission.MIX_FAIR_GPU_HOLD, "mix-fair-gpu-hold")
     _hold_admissions = (
         Admission.POLICY_HOLD,
         Admission.HOLD,
@@ -610,19 +614,27 @@ def schedule(
         "job-halt",
         "halt",
     )
-    if admission_recommend is not None and admission not in (*_fair_share_admissions, *_mix_admissions, *_hold_admissions):
+    _all_sizing_admissions = (
+        *_fair_gpu_admissions, *_jobcount_admissions, *_no_recommender_admissions, *_mix_admissions, *_hold_admissions
+    )
+    if admission_recommend is not None and admission not in _all_sizing_admissions:
         raise ValueError(
-            f"admission_recommend needs admission='fair-gpu' (or 'job-resize', 'hold', 'mix-fair-gpu-hold'), got {admission!r}"
+            f"admission_recommend needs admission='fair-gpu' (or 'fair-gpu-jobcount', 'fair-gpu-no-recommender', "
+            f"'hold', 'mix-fair-gpu-hold'), got {admission!r}"
         )
     admission_policy: _admission.BaseAdmission | None = None
-    if admission in (*_fair_share_admissions, *_mix_admissions, *_hold_admissions):
-        if admission in _mix_admissions:
-            fair_share_class = _admission.AdmissionPolicyMixFairShareHold
+    if admission in _all_sizing_admissions:
+        if admission in _jobcount_admissions:
+            fair_gpu_class = _admission.AdmissionPolicyFairGPUJobCount
+        elif admission in _no_recommender_admissions:
+            fair_gpu_class = _admission.AdmissionPolicyFairGPUNoRecommender
+        elif admission in _mix_admissions:
+            fair_gpu_class = _admission.AdmissionPolicyMixFairGPUHold
         elif admission in _hold_admissions:
-            fair_share_class = _admission.AdmissionPolicyHold
+            fair_gpu_class = _admission.AdmissionPolicyHold
         else:
-            fair_share_class = _admission.AdmissionPolicyFairShare
-        admission_policy = fair_share_class(
+            fair_gpu_class = _admission.AdmissionPolicyFairGPU
+        admission_policy = fair_gpu_class(
             base_threshold_s=admission_base_threshold_s,
             categories=_admission.Categories.from_mapping(admission_categories)
             if admission_categories is not None
@@ -652,6 +664,9 @@ def schedule(
             trigger_hol_blocked_jobs=admission_trigger_hol_blocked_jobs,
         )
 
+    if enable_queue_snapshots:
+        admission_policy.queue_snapshots = []
+
     spread = placement == PlacementStrategy.SPREAD
     if policy == Policy.DISTRIBUTED_FCFS:
         placements = engine.run_fcfs(
@@ -677,7 +692,7 @@ def schedule(
         )
 
     placed = {p.idx: p for p in placements}
-    resizes = admission_policy.resizes if isinstance(admission_policy, _admission.AdmissionPolicyJobResize) else {}
+    resizes = admission_policy.resizes if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else {}
     halts = admission_policy.halted_indices if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else set()
     # Duration actually run: the admission policy may have rescaled it along with the GPU count.
     for job in norm:
@@ -784,7 +799,7 @@ def schedule(
                 priority=job["priority"],
                 vc=job["vc"],
                 resized=resize is not None,
-                resize_skipped=isinstance(admission_policy, _admission.AdmissionPolicyJobResize)
+                resize_skipped=isinstance(admission_policy, _admission.AdmissionPolicyFairGPU)
                 and job["index"] in admission_policy.resize_skipped,
                 halted=job["index"] in halts,
                 orig_gpus=orig_gpus,
@@ -792,20 +807,20 @@ def schedule(
                 orig_nodes=job["nodes"],
                 orig_category=categories.name(orig_gpus) if categories else "",
                 category=categories.name(gpus) if categories else "",
-                target_gpu=admission_policy.best_gpus.get(job["index"], 0) if isinstance(admission_policy, _admission.AdmissionPolicyJobResize) else 0,
-                target_nodes=admission_policy.best_nodes.get(job["index"], 0) if isinstance(admission_policy, _admission.AdmissionPolicyJobResize) else 0,
-                capped_reason=admission_policy.capped_reasons.get(job["index"], "") if isinstance(admission_policy, _admission.AdmissionPolicyJobResize) else "",
-                recommendation_used=isinstance(admission_policy, _admission.AdmissionPolicyJobResize)
+                target_gpu=admission_policy.best_gpus.get(job["index"], 0) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else 0,
+                target_nodes=admission_policy.best_nodes.get(job["index"], 0) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else 0,
+                capped_reason=admission_policy.capped_reasons.get(job["index"], "") if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else "",
+                recommendation_used=isinstance(admission_policy, _admission.AdmissionPolicyFairGPU)
                 and job["index"] in admission_policy.recommendation_used,
-                recommendation_source=admission_policy.recommendation_source.get(job["index"], "none") if isinstance(admission_policy, _admission.AdmissionPolicyJobResize) else "none",
-                recommendation_fallback_reason=admission_policy.recommendation_fallback_reason.get(job["index"], "") if isinstance(admission_policy, _admission.AdmissionPolicyJobResize) else "",
-                recommendation_linear_estimate=admission_policy.recommendation_linear_estimates.get(job["index"]) if isinstance(admission_policy, _admission.AdmissionPolicyJobResize) else None,
+                recommendation_source=admission_policy.recommendation_source.get(job["index"], "none") if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else "none",
+                recommendation_fallback_reason=admission_policy.recommendation_fallback_reason.get(job["index"], "") if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else "",
+                recommendation_linear_estimate=admission_policy.recommendation_linear_estimates.get(job["index"]) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else None,
 
-                jain_index_before=admission_policy.jain_index_before.get(job["index"], 0.0) if isinstance(admission_policy, _admission.AdmissionPolicyJobResize) else 0.0,
-                jain_index=admission_policy.jain_index.get(job["index"], 0.0) if isinstance(admission_policy, _admission.AdmissionPolicyJobResize) else 0.0,
-                jain_weights=dict(admission_policy.jain_weights.get(job["index"], {})) if isinstance(admission_policy, _admission.AdmissionPolicyJobResize) else {},
-                queue_job_gpus=list(admission_policy.queue_job_gpus.get(job["index"], [])) if isinstance(admission_policy, _admission.AdmissionPolicyJobResize) else [],
-                new_throughput=admission_policy.new_throughput.get(job["index"]) if isinstance(admission_policy, _admission.AdmissionPolicyJobResize) else None,
+                jain_index_before=admission_policy.jain_index_before.get(job["index"], 0.0) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else 0.0,
+                jain_index=admission_policy.jain_index.get(job["index"], 0.0) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else 0.0,
+                jain_weights=dict(admission_policy.jain_weights.get(job["index"], {})) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else {},
+                queue_job_gpus=list(admission_policy.queue_job_gpus.get(job["index"], [])) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else [],
+                new_throughput=admission_policy.new_throughput.get(job["index"]) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else None,
                 halted_at_s=admission_policy.halted_at_s.get(job["index"], 0.0) if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else 0.0,
                 released_at_s=admission_policy.released_at_s.get(job["index"], 0.0) if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else 0.0,
                 halted_by=admission_policy.halted_by.get(job["index"], "") if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else "",
@@ -875,6 +890,7 @@ def schedule(
     return ClusterSimResult(
         policy=policy, jobs=records, cluster=cluster, timeline=timeline, dropped=dropped, nodes=nodes,
         drop_reasons=drop_reasons, admission=admission, jain_trace=jain_trace,
+        queue_snapshots=sorted(admission_policy.queue_snapshots or [], key=lambda s: s["time_s"]),
     )
 
 

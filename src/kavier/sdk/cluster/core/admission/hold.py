@@ -10,7 +10,7 @@ from kavier.sdk.cluster.core.admission.base import (
     BaseAdmission,
     Categories,
 )
-from kavier.sdk.cluster.core.admission.fair_share import AdmissionPolicyFairShare
+from kavier.sdk.cluster.core.admission.fair_gpu import AdmissionPolicyFairGPU
 
 
 class AdmissionPolicyHaltBase(BaseAdmission):
@@ -67,7 +67,7 @@ class AdmissionPolicyHaltBase(BaseAdmission):
         return released
 
 
-class AdmissionPolicyHold(AdmissionPolicyFairShare, AdmissionPolicyHaltBase):
+class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
     """Hold admission policy (hold / job-halt): a job the fair-gpu policy would resize is held back instead.
 
     While ``policy_action_enabled`` is on, each newly-submitted job is evaluated like fair-gpu does it: the fairest
@@ -109,7 +109,7 @@ class AdmissionPolicyHold(AdmissionPolicyFairShare, AdmissionPolicyHaltBase):
         return target != gpus
 
     def _resize_target(self, idx: int, gpus: int, duration_s: float, pending: Sequence[Any]) -> int:
-        """GPU count fair-gpu would run job ``idx`` with, as in :meth:`AdmissionPolicyFairShare.admit` (without recording it)."""
+        """GPU count fair-gpu would run job ``idx`` with, as in :meth:`AdmissionPolicyFairGPU.admit` (without recording it)."""
         best = self._fairest_gpus_within_limits(idx, gpus, pending).gpus
         if best == gpus:
             return gpus

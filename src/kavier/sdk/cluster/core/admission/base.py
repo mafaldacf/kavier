@@ -13,7 +13,7 @@ DEFAULT_MAX_GROWTH_FACTOR = -1  # max growth factor (-1 = only cluster capacity)
 DEFAULT_PERCENTILE = 90.0  # percentile (0-100] of the pending queue time used by the policy
 DEFAULT_BASE_THRESHOLD_S = 10.0  # starvation threshold per GPU of the category's upper bound (s)
 DEFAULT_DOMINANT_SHARE = 0.75  # dominant share of total queue time (at least 75%)
-DEFAULT_OVERTAKEN = 5  # starvation threshold for number of newer jobs started ahead (backfill only)
+DEFAULT_OVERTAKEN = 0  # starvation threshold for number of newer jobs started ahead (backfill only)
 DEFAULT_ALPHA = 0.3  # balance: 0.0 = pure Jain fairness, 1.0 = max throughput gain
 
 # name -> minimum GPUs of the category (it ends before the next one's minimum; the last one is unbounded).
@@ -223,7 +223,7 @@ class BaseAdmission:
 
     # Attribute names :meth:`for_queue` shares between the per-VC copies (and the parent) instead of copying: clients and
     # the per-job records read after the run. A subclass lists its own; :meth:`for_queue` joins those of all base classes.
-    shared_across_queues: tuple[str, ...] = ("jain_trace",)
+    shared_across_queues: tuple[str, ...] = ("jain_trace", "queue_snapshots")
 
     def nodes_after_admit(self, idx: int, nodes: int, gpus: int, node_capacities: Sequence[int]) -> int:
         """Node count of job ``idx`` that asked for ``nodes`` and now runs with ``gpus`` GPUs."""
@@ -263,11 +263,34 @@ class BaseAdmission:
         self.queue_policies: dict[str, BaseAdmission] = {}
         # One point per job that entered the queue: (time_s, job idx, queue length incl. the job, Jain index)
         self.jain_trace: list[tuple[float, int, int, float]] = []
+        # Queue state at each submission, filled only when set to a list (``enable_queue_snapshots``): dicts with
+        # time_s, job_idx, queue (queued jobs' (category, gpus), newest first) and the job's before/after values
+        self.queue_snapshots: list[dict[str, Any]] | None = None
 
-    def record_fairness(self, now: float, idx: int, gpus: int, queued_gpus: Sequence[int]) -> None:
-        """Record the per-job weighted Jain index of the queue ``queued_gpus`` plus job ``idx`` (``gpus`` GPUs) entering it at ``now``."""
+    def record_fairness(
+        self, now: float, idx: int, gpus: int, queued_gpus: Sequence[int], orig_gpus: int | None = None
+    ) -> None:
+        """Record the per-job weighted Jain index of the queue ``queued_gpus`` plus job ``idx`` (``gpus`` GPUs) entering it at ``now``.
+
+        ``orig_gpus`` is the job's size before the admission policy (default: ``gpus``); with queue snapshots enabled
+        it is recorded together with the queue (``queued_gpus`` is oldest first) and the before/after values.
+        """
         jain = weighted_jain_per_job(queued_gpus, gpus, self.weights, self.categories)
         self.jain_trace.append((now, idx, len(queued_gpus) + 1, jain))
+        if self.queue_snapshots is not None:
+            orig = gpus if orig_gpus is None else orig_gpus
+            jain_before = jain if orig == gpus else weighted_jain_per_job(queued_gpus, orig, self.weights, self.categories)
+            self.queue_snapshots.append({
+                "time_s": now,
+                "job_idx": idx,
+                "queue": [(self.categories.name(g), g) for g in reversed(list(queued_gpus))],
+                "orig_category": self.categories.name(orig),
+                "orig_gpus": orig,
+                "orig_jain": jain_before,
+                "new_category": self.categories.name(gpus),
+                "new_gpus": gpus,
+                "new_jain": jain,
+            })
 
     def for_queue(self, key: str) -> BaseAdmission:
         """A fresh policy for one queue (VC) of a multi-queue run: a deep copy with its own state.

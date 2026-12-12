@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from kavier.sdk.cluster.core.admission.fair_share import AdmissionPolicyFairShare
+from kavier.sdk.cluster.core.admission.fair_gpu import AdmissionPolicyFairGPU
 from kavier.sdk.cluster.core.admission.hold import AdmissionPolicyHold
 
 
-class AdmissionPolicyMixFairShareHold(AdmissionPolicyHold):
+class AdmissionPolicyMixFairGPUHold(AdmissionPolicyHold):
     """Mix Fair-GPU Hold (mix-fair-gpu-hold): the fair-gpu policy, but a job it would shrink is held back instead.
 
     While the policy action is on, every newly-submitted job is sized like fair-gpu does it. A job that fair-gpu
@@ -18,11 +18,11 @@ class AdmissionPolicyMixFairShareHold(AdmissionPolicyHold):
     shrink is held.
     """
 
-    admit = AdmissionPolicyFairShare.admit  # resizes up; ``disallow_resize_down`` keeps it from shrinking
+    admit = AdmissionPolicyFairGPU.admit  # resizes up; ``disallow_resize_down`` keeps it from shrinking
 
     def _is_held(self, gpus: int, target: int) -> bool:
         return target < gpus
 
 
 # Aliases
-MixFairShareHoldAdmission = AdmissionPolicyMixFairShareHold
+MixFairGPUHoldAdmission = AdmissionPolicyMixFairGPUHold

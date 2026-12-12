@@ -88,7 +88,7 @@ The input CSV columns:
 | `job_id` | | Unique identifier, defaults to row index |
 | `nodes` | | Number of nodes for gang placement (honoured by `consolidated-*` policies only) |
 | `power_w_per_gpu` | | Per-GPU power draw in watts; used for energy estimates |
-| `min_gpus` | | Fewest GPUs the job can run on without OOM. Only used by `--admission-policy job-resize`: the policy never shrinks the job below it. Blank/absent = unknown, no OOM check (the job may shrink down to 1 GPU). |
+| `min_gpus` | | Fewest GPUs the job can run on without OOM. Only used by `--admission-policy fair-gpu`: the policy never shrinks the job below it. Blank/absent = unknown, no OOM check (the job may shrink down to 1 GPU). |
 | `dependencies` | | JSON-encoded array of `job_id` strings this job waits for, e.g. `["job-1","job-2"]`. Each dependency must have a strictly earlier `submit_s`. The job becomes eligible to run only after all dependencies finish — `wait_s` is measured from that point. |
 | `metadata.*` | | Any number of columns whose names start with `metadata.` (e.g. `metadata.owner`). Values are carried through unchanged to the output CSV. |
 
@@ -102,12 +102,12 @@ on exactly that many distinct, co-located nodes (evenly split, one replica per n
 wider — waiting until such a placement is free rather than fragmenting across nodes.
 
 **Admission policy (optional).** By default every job runs exactly as submitted. `--admission-policy
-job-resize` (or `job-halt`) adds a policy that acts on each newly-submitted job. Jobs are grouped by GPU count into
+fair-gpu` (or `job-halt`) adds a policy that acts on each newly-submitted job. Jobs are grouped by GPU count into
 categories (table below). At every job arrival the policy takes the p90 (`--admission-percentile`, default 90) of the queue time of
 the pending jobs of each category; once any category exceeds its threshold (`--admission-base-threshold-s`, default 10 s,
 times the category's upper GPU bound, so bigger jobs may wait longer) it switches on, records the dominant starved category, with each category's weight set to its share of the summed p90 queue time.
 
-With `job-resize`, each arriving job's GPU count is replaced by the count that maximises the weighted Jain fairness index of the GPUs allocated to
+With `fair-gpu`, each arriving job's GPU count is replaced by the count that maximises the weighted Jain fairness index of the GPUs allocated to
 the categories (pending + running). The count is at most 2× the requested GPUs and never exceeds the cluster
 size or the job's VC quota. It is at least the job's optional `min_gpus` input column (the fewest GPUs that
 avoid OOM); a job **without** `min_gpus` has no OOM check and may shrink down to 1 GPU. The duration is
@@ -131,7 +131,7 @@ passed with `--admission-categories`. Names are free-form and the number of cate
 
 ```yaml
 # run.yaml  (kavier cluster --jobs jobs.csv --num-nodes 4 --node-gpus 8 --config run.yaml)
-admission_policy: job-resize
+admission_policy: fair-gpu
 admission_base_threshold_s: 300
 admission_categories:
   XS: 1

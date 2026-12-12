@@ -42,24 +42,28 @@ class Oversized(StrEnum):
 class Admission(StrEnum):
     """Admission policy applied to every newly-submitted job (see :mod:`kavier.sdk.cluster.core.admission`).
 
-    ``"none"`` (default) leaves every job as submitted; ``"fair-gpu"`` (formerly ``"job-resize"``)
+    ``"none"`` (default) leaves every job as submitted; ``"fair-gpu"``
     re-sizes a job's GPU count to maximise fairness and throughput across pending jobs once the
     pending queue time of any category passes a threshold; ``"hold"`` (formerly ``"job-halt"``) sizes jobs like
     ``"fair-gpu"`` but never resizes them: a job whose size would change (grow or shrink) is held back, with its
     original size, until the starvation ends; ``"mix-fair-gpu-hold"`` is ``"fair-gpu"`` where a job
-    that would be shrunk is held back (with its original size) until the starvation ends instead.
+    that would be shrunk is held back (with its original size) until the starvation ends instead;
+    ``"fair-gpu-jobcount"`` is ``"fair-gpu"`` whose category weights also penalise the categories with many
+    pending jobs (queue time share divided by pending job count share);
+    ``"fair-gpu-no-recommender"`` is ``"fair-gpu"`` where the recommendation service does not pick the size: it
+    resizes to the size with the best fairness index and only asks the service for the estimated duration.
     """
 
     NONE = "none"
-    POLICY_FAIR_SHARE = "fair-gpu"
-    FAIR_SHARE = "fair-gpu"
+    POLICY_FAIR_GPU = "fair-gpu"
+    FAIR_GPU = "fair-gpu"
+    FAIR_GPU_JOBCOUNT = "fair-gpu-jobcount"
+    FAIR_GPU_NO_RECOMMENDER = "fair-gpu-no-recommender"
     POLICY_HOLD = "hold"
     HOLD = "hold"
-    MIX_FAIR_SHARE_HOLD = "mix-fair-gpu-hold"
-    POLICY_JOB_RESIZE = "job-resize"
+    MIX_FAIR_GPU_HOLD = "mix-fair-gpu-hold"
     POLICY_JOB_HALT = "job-halt"
     POLICY_HALT = "job-halt"
-    JAIN_FAIRNESS = "job-resize"
 
 
 class PlacementStrategy(StrEnum):

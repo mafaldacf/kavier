@@ -10,19 +10,27 @@ accumulated queue time (``now - submit_s``) of the pending jobs of each category
 grow with job size (``base_threshold_s`` times upper GPU bound). Epsilon-smoothed weights ensure all candidate
 sizes are evaluated. A category triggers policy action when its percentile queue time exceeds its threshold, its
 queue time share is at least ``DEFAULT_DOMINANT_SHARE`` (75%), and (under backfill) its overtaken count
-meets ``DEFAULT_OVERTAKEN``.
+meets ``DEFAULT_OVERTAKEN`` (0 by default: always met).
 
-*Fair-GPU Admission Policy* (:class:`AdmissionPolicyFairShare`, ``fair-gpu``, alias ``job-resize``).
+*Fair-GPU Admission Policy* (:class:`AdmissionPolicyFairGPU`, ``fair-gpu``).
 On every job arrival, while ``policy_action_enabled`` is on, candidate GPU counts are evaluated by balancing
 per-job pending queue fairness (Jain's index computed over pending jobs) and normalized throughput gain.
 Duration scales inversely with GPU count (or follows recommender throughput estimates).
+
+*Fair-GPU Job-Count Policy* (:class:`AdmissionPolicyFairGPUJobCount`, ``fair-gpu-jobcount``). Fair-GPU, but the
+category weight is its queue time share divided by its share of the pending jobs, so categories with many jobs in
+the queue are penalized.
+
+*Fair-GPU No-Recommender Policy* (:class:`AdmissionPolicyFairGPUNoRecommender`, ``fair-gpu-no-recommender``).
+Fair-GPU, but the recommendation service does not pick the size: a job is resized to the size with the best fairness
+index, and the service is only asked for the estimated duration at that size.
 
 *Hold Policy* (:class:`AdmissionPolicyHold`, ``hold``, alias ``job-halt``). Sizes each job like fair-gpu (asking the
 recommendation service, if any), but never resizes it: while ``policy_action_enabled`` is on, a newly submitted job
 whose size would change (grow or shrink) is held back from entering the queue, with its original size, until
 ``policy_action_enabled`` becomes false again.
 
-*Mix Fair-GPU Hold Policy* (:class:`AdmissionPolicyMixFairShareHold`, ``mix-fair-gpu-hold``). Fair-GPU, but a job
+*Mix Fair-GPU Hold Policy* (:class:`AdmissionPolicyMixFairGPUHold`, ``mix-fair-gpu-hold``). Fair-GPU, but a job
 that fair-gpu would shrink is held back (like ``hold``, with its original size) until ``policy_action_enabled``
 becomes false again instead of being resized down. Jobs fair-gpu grows or keeps enter the queue as in fair-gpu.
 """
@@ -49,12 +57,17 @@ from kavier.sdk.cluster.core.admission.base import (
     weighted_jain,
     weighted_jain_per_job,
 )
-from kavier.sdk.cluster.core.admission.fair_share import (
-    AdmissionPolicyFairShare,
-    AdmissionPolicyJobResize,
-    FairShareAdmission,
-    JainFairnessAdmission,
-    JobResizeAdmission,
+from kavier.sdk.cluster.core.admission.fair_gpu import (
+    AdmissionPolicyFairGPU,
+    FairGPUAdmission,
+)
+from kavier.sdk.cluster.core.admission.fair_gpu_jobcount import (
+    AdmissionPolicyFairGPUJobCount,
+    FairGPUJobCountAdmission,
+)
+from kavier.sdk.cluster.core.admission.fair_gpu_no_recommender import (
+    AdmissionPolicyFairGPUNoRecommender,
+    FairGPUNoRecommenderAdmission,
 )
 from kavier.sdk.cluster.core.admission.hold import (
     AdmissionPolicyHalt,
@@ -65,9 +78,9 @@ from kavier.sdk.cluster.core.admission.hold import (
     JobHaltAdmission,
 )
 from kavier.sdk.cluster.core.admission.observe import AdmissionPolicyObserve
-from kavier.sdk.cluster.core.admission.mix_fair_share_hold import (
-    AdmissionPolicyMixFairShareHold,
-    MixFairShareHoldAdmission,
+from kavier.sdk.cluster.core.admission.mix_fair_gpu_hold import (
+    AdmissionPolicyMixFairGPUHold,
+    MixFairGPUHoldAdmission,
 )
 
 __all__ = [
@@ -94,21 +107,24 @@ __all__ = [
     "weighted_jain",
     "weighted_jain_per_job",
     # policies
-    "AdmissionPolicyFairShare",
+    "AdmissionPolicyFairGPU",
+    "AdmissionPolicyFairGPUJobCount",
+    "AdmissionPolicyFairGPUNoRecommender",
     "AdmissionPolicyHold",
-    "AdmissionPolicyMixFairShareHold",
+    "AdmissionPolicyMixFairGPUHold",
     "AdmissionPolicyObserve",
-    # fair-gpu aliases
-    "AdmissionPolicyJobResize",
-    "FairShareAdmission",
-    "JainFairnessAdmission",
-    "JobResizeAdmission",
+    # fair-gpu alias
+    "FairGPUAdmission",
     # hold aliases
     "AdmissionPolicyHalt",
     "AdmissionPolicyJobHalt",
     "HaltAdmission",
     "HoldAdmission",
     "JobHaltAdmission",
+    # fair-gpu-jobcount alias
+    "FairGPUJobCountAdmission",
+    # fair-gpu-no-recommender alias
+    "FairGPUNoRecommenderAdmission",
     # mix-fair-gpu-hold alias
-    "MixFairShareHoldAdmission",
+    "MixFairGPUHoldAdmission",
 ]
