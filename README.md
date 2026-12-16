@@ -92,93 +92,51 @@ The input CSV columns:
 | `dependencies` | | JSON-encoded array of `job_id` strings this job waits for, e.g. `["job-1","job-2"]`. Each dependency must have a strictly earlier `submit_s`. The job becomes eligible to run only after all dependencies finish — `wait_s` is measured from that point. |
 | `metadata.*` | | Any number of columns whose names start with `metadata.` (e.g. `metadata.owner`). Values are carried through unchanged to the output CSV. |
 
-Four `--policy` values pick the scheduling discipline **and** the placement mode. `distributed-fcfs`
-(strict First-Come-First-Served) and `distributed-backfill` (FIFO + aggressive backfill so small jobs
-jump the queue) both **spread**-place tight-packed for a fast start and **ignore** the `nodes` column (a
-10-GPU job on 8-GPU nodes runs 8+2). `consolidated-fcfs` (the **default**) and `consolidated-backfill`
-add **consolidated (gang)**
-placement that **honours** each job's `nodes`: a job of `gpus` GPUs asking for `nodes` replicas lands
-on exactly that many distinct, co-located nodes (evenly split, one replica per node), never scattered
-wider — waiting until such a placement is free rather than fragmenting across nodes.
+Four `--policy` values pick the scheduling discipline **and** the placement mode. `distributed-fcfs` (strict First-Come-First-Served) and `distributed-backfill` (FIFO + aggressive backfill so small jobs jump the queue) both **spread**-place tight-packed for a fast start and **ignore** the `nodes` column (a 10-GPU job on 8-GPU nodes runs 8+2). `consolidated-fcfs` (the **default**) and `consolidated-backfill` add **consolidated (gang)** placement that **honours** each job's `nodes`: a job of `gpus` GPUs asking for `nodes` replicas lands on exactly that many distinct, co-located nodes (evenly split, one replica per node), never scattered wider — waiting until such a placement is free rather than fragmenting across nodes.
 
-**Admission policy (optional).** By default every job runs exactly as submitted. `--admission-policy
-fair-gpu` (or `job-halt`) adds a policy that acts on each newly-submitted job. Jobs are grouped by GPU count into
-categories (table below). At every job arrival the policy takes the p90 (`--admission-percentile`, default 90) of the queue time of
-the pending jobs of each category; once any category exceeds its threshold (`--admission-base-threshold-s`, default 10 s,
-times the category's upper GPU bound, so bigger jobs may wait longer) it switches on, records the dominant starved category, with each category's weight set to its share of the summed p90 queue time.
+### Admission policies (optional)
 
-With `fair-gpu`, each arriving job's GPU count is replaced by the count that maximises the weighted Jain fairness index of the GPUs allocated to
-the categories (pending + running). The count is at most 2× the requested GPUs and never exceeds the cluster
-size or the job's VC quota. It is at least the job's optional `min_gpus` input column (the fewest GPUs that
-avoid OOM); a job **without** `min_gpus` has no OOM check and may shrink down to 1 GPU. The duration is
-rescaled linearly with the GPU count (`new = old × old_gpus / new_gpus`: +100% GPUs → duration ÷ 2,
-+50% → ÷ 1.5), so GPU-time is conserved.
+By default, jobs run exactly as submitted. Add `--admission-policy <name>` to resize or hold new jobs when others wait too long:
 
-With `hold` (alias `job-halt`), each job is sized like `fair-gpu` does it (asking `--admission-recommender-url` if given), but never resized: a job whose size would change (grow or shrink) is halted (not allowed to enter the queue, original size kept) until starvation resolves. Works with all four `--policy` values, including
-`distributed-backfill` and `consolidated-backfill`.
+| Policy | What happens to a new job |
+|---|---|
+| `fair-gpu` | Gets the GPU count that is fairest to the waiting jobs |
+| `fair-gpu-jobcount` | Like `fair-gpu`, but categories with many waiting jobs count less |
+| `fair-gpu-no-recommender` | Like `fair-gpu`, but the recommendation service only estimates the duration |
+| `hold` | Waits outside the queue if `fair-gpu` would resize it. Never resized |
+| `mix-fair-gpu-hold` | Like `fair-gpu`, but held instead of shrunk |
 
-A trace can have the training columns (`metadata.model_name`, `metadata.method`, `metadata.tokens_per_sample`, `metadata.batch_size`)
-but leave all of them empty for some jobs. The throughput of these jobs is unknown, so the recommendation service is never asked about them.
-`fair-gpu` and `fair-gpu-jobcount` let them pass unchanged. `hold` still halts them if their fairest size differs from the requested one.
-A job with only some of these columns empty stops the simulation with an error.
-
-| Job Category | GPU Range |
-|:--|:--|
-| XS | 1–2 |
-| S | 3–8 |
-| M | 9–16 |
-| L | 17–32 |
-| XL | > 32 |
-
-The categories are configurable: give an ordered `name: min_gpus` mapping (the first is `1`; a category ends
-before the next one's minimum and the last is unbounded), either inline under `admission_categories` in the `--config` YAML or in a separate YAML file
-passed with `--admission-categories`. Names are free-form and the number of categories is not fixed:
+Jobs are grouped into categories by GPU count. A policy acts only while one category waits too long (`--admission-base-threshold-s`). To change the categories, pass a file with `--config run.yaml`:
 
 ```yaml
-# run.yaml  (kavier cluster --jobs jobs.csv --num-nodes 4 --node-gpus 8 --config run.yaml)
 admission_policy: fair-gpu
-admission_base_threshold_s: 300
-admission_categories:
+admission_categories:  # fewest GPUs per category (default values)
   XS: 1
   S: 3
   M: 9
   L: 17
-  XL: 33   # last category: no upper bound
+  XL: 33
 ```
 
-With a policy active, `--out` gains these columns (`gpus` and `runtime_s` already hold the configuration
-that actually ran, i.e. the new one):
+To let a recommendation service choose the GPU count, set `--admission-recommender-url`. See `kavier cluster --help` for all options.
 
-| Column | Description |
-|:--|:--|
-| `resized` | `True` when the policy changed the job's GPUs (and duration) |
-| `orig_gpus` / `new_gpus` | GPUs requested vs. GPUs run (equal when not resized) |
-| `orig_duration_s` / `new_duration_s` | Duration before vs. after rescaling (equal when not resized) |
-| `orig_category` / `new_category` | Job category before vs. after |
+### Output
 
-The stdout summary also reports `admission`, `n_resized` and `n_resized_details` (one entry per resized job: original and new category, original and new GPUs and duration, queue time, wait behind jobs, wait for GPUs, queue length at submit, `jain_index_before` and `jain_index`, the weighted Jain index with the original and the new GPU count, and `target_gpu`, the GPU count the policy picked under its limits (growth cap, `min_gpus`; before any recommendation), `capped_reason` (`min_gpus`, `growth_limit`, `cluster_or_vc_limit` or `none`: what kept the job from its target), `jain_weights`, a dict of category to weight for the categories with weight above 0, all at the moment of resizing; floats are rounded to 2 decimals).
-
-The cluster is a homogeneous `--num-nodes × --node-gpus` datacenter (both required). Per-job results go
-to `--out` (CSV). The output contains all input columns plus the following:
+`--out` writes one row per job. The main columns are:
 
 | Column | Description |
 |---|---|
-| `start_s` | Time the job started running (seconds) |
-| `end_s` | Time the job finished (seconds) |
-| `wait_s` | Time spent queued after becoming eligible — measured from `submit_s` or the last dependency's `end_s`, whichever is later |
-| `runtime_s` | Actual wall time on the cluster (equals `duration_s`) |
-| `turnaround_s` | `wait_s + runtime_s` — total elapsed time from eligibility to completion |
-| `energy_kwh` | Energy consumed (`power_w_per_gpu × gpus × runtime_s`); empty when no power is known |
-| `node:gpus` | Node assignment, e.g. `0:8;1:2` (node\_id:gpus, semicolon-separated) |
-| `placement` | Human-readable placement, e.g. `8 GPUs on node 0 + 2 GPUs on node 1` |
-| `metadata.*` | Input `metadata.*` columns carried through verbatim |
+| `start_s`, `end_s` | When the job started and finished |
+| `wait_s` | Time in the queue, counted after all dependencies finish |
+| `runtime_s` | Time the job ran |
+| `turnaround_s` | `wait_s + runtime_s` |
+| `energy_kwh` | Energy used (empty if the power is unknown) |
+| `node:gpus` | GPUs used on each node, e.g. `0:8;1:2` |
+| `metadata.*` | Copied from the input |
 
-Per-node results go to `--out-nodes` (utilisation, jobs hosted, peak GPUs, idle time, energy). The
-cluster summary prints as JSON.
-`--plot timeline.pdf` renders the operational timeline — needs the `[plot]` extra (`uv sync --extra
-plot`). Programmatic use: `from kavier.sdk.cluster import schedule` — call
-`schedule(pd.read_csv("trace.csv"), policy="distributed-backfill", num_nodes=4, node_gpus=8)`, read `result.jobs` /
-`result.cluster` / `result.nodes`, and optionally `plot_timeline(result, "timeline.pdf")`.
+With an admission policy, `resized` and `halted` show which jobs changed. `orig_*` and `new_*` give their GPUs, duration and category before and after.
+
+Per-node results go to `--out-nodes` (utilisation, jobs hosted, peak GPUs, idle time, energy). The cluster summary prints as JSON. `--plot timeline.pdf` renders the operational timeline — needs the `[plot]` extra (`uv sync --extra plot`). Programmatic use: `from kavier.sdk.cluster import schedule` — call `schedule(pd.read_csv("trace.csv"), policy="distributed-backfill", num_nodes=4, node_gpus=8)`, read `result.jobs` / `result.cluster` / `result.nodes`, and optionally `plot_timeline(result, "timeline.pdf")`.
 
 ## Structure
 
