@@ -320,15 +320,17 @@ def _assign_nodes(
 ) -> dict[int, tuple[tuple[int, int], ...]]:
     """Post-hoc node placement for an already-timed schedule (used by FCFS).
 
-    Replays ``scheduled`` (``(idx, start, gpus, duration)``) in ``(start, idx)`` order on a fresh
-    ``num_nodes x node_gpus`` datacenter, tight-packing each job with :func:`place`. Any schedule a
-    flat pool of ``num_nodes*node_gpus`` GPUs produced is node-feasible under tight-pack, so
-    :func:`place` never returns ``None`` here.
+    Replays ``scheduled`` (``(idx, start, gpus, duration)``, in scheduling order) on an empty
+    ``num_nodes x node_gpus`` datacenter, tight-packing each job with :func:`place`. The schedule never uses more
+    than ``num_nodes*node_gpus`` GPUs at once, and tight-pack can split a job across any nodes, so every job fits.
     """
     free = [node_gpus] * num_nodes
     running: list[tuple[float, tuple[tuple[int, int], ...]]] = []  # (end_s, node_assignment)
     assignments: dict[int, tuple[tuple[int, int], ...]] = {}
-    for idx, start, gpus, duration in sorted(scheduled, key=lambda s: (s[1], s[0])):
+    # Sort by start time only (instead of the previous start time, then trace order), so that jobs with the same
+    # start keep their scheduling order (the sort is stable). This matters for 0-second jobs: the next job may start
+    # at the same time, on the GPUs they just freed.
+    for idx, start, gpus, duration in sorted(scheduled, key=lambda s: s[1]):
         while running and running[0][0] <= start:
             _, freed = heapq.heappop(running)
             for node_id, count in freed:
