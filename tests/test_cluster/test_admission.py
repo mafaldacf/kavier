@@ -1517,3 +1517,96 @@ def test_fair_gpu_jobcount_weight_is_wait_share_over_squared_count_share() -> No
     policy.check_starvation(100.0, [(2, 0.0, 0)] * 3 + [(24, 0.0, 0)])
     wait_share = [110 / 230, 10 / 230, 110 / 230]  # (wait_c + eps) / (total_wait + K * eps)
     assert policy.weights == pytest.approx([wait_share[0] / (3 / 4) ** 2, wait_share[1], wait_share[2] / (1 / 4) ** 2])
+
+
+# ---------------------------------------------------------------- jobs with empty training metadata
+
+
+_EMPTY_TRAINING = {
+    "metadata.model_name": "",
+    "metadata.method": "",
+    "metadata.tokens_per_sample": "",
+    "metadata.batch_size": "",
+}
+
+
+def _unreachable_service():
+    """The bound ``recommend`` of a client whose service does not exist: any request to it raises an error."""
+    from kavier.sdk.cluster.core.recommender import RecommendationClient
+
+    return RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fail").recommend
+
+
+@pytest.mark.parametrize("admission", ["fair-gpu", "fair-gpu-jobcount"])
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("with_service", [True, False])
+def test_fair_gpu_lets_jobs_with_empty_training_metadata_pass(admission: str, policy: str, with_service: bool) -> None:
+    # Same trace as the hold tests: fair-gpu grows both late jobs, unless their training metadata is empty.
+    kw = {"policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0}
+    without_columns = schedule(_HOLD_JOBS, admission=admission, **kw)
+    assert {r.job_id for r in without_columns.jobs if r.resized} == {"late_s", "late_xs"}
+
+    jobs = [{**job, "metadata": dict(_EMPTY_TRAINING)} for job in _HOLD_JOBS]
+    service = {"admission_recommend": _unreachable_service()} if with_service else {}
+    result = schedule(jobs, admission=admission, **service, **kw)
+    assert not any(r.resized or r.halted for r in result.jobs)
+    assert _key(result) == _key(schedule(_HOLD_JOBS, **{k: v for k, v in kw.items() if not k.startswith("admission")}))
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_hold_holds_jobs_with_empty_training_metadata_without_asking_the_service(policy: str) -> None:
+    kw = {"policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0}
+    jobs = [{**job, "metadata": dict(_EMPTY_TRAINING)} for job in _HOLD_JOBS]
+    result = schedule(jobs, admission="hold", admission_recommend=_unreachable_service(), **kw)
+    rec = {r.job_id: r for r in result.jobs}
+    assert {j for j, r in rec.items() if r.halted} == {"late_s", "late_xs"}  # as without a service
+    assert rec["late_s"].released_at_s >= 1000.0
+    assert not any(r.resized for r in result.jobs)
+
+
+@pytest.mark.parametrize("admission", ["fair-gpu", "fair-gpu-jobcount", "hold"])
+@pytest.mark.parametrize("policy", POLICIES)
+def test_zero_gpu_jobs_with_empty_training_metadata_do_not_fail(admission: str, policy: str) -> None:
+    cpu = {"submit_s": 100.0, "gpus": 0, "duration_s": 50.0, "nodes": 1, "job_id": "cpu"}
+    jobs = [{**job, "metadata": dict(_EMPTY_TRAINING)} for job in [*_HOLD_JOBS, cpu]]
+    result = schedule(
+        jobs,
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission=admission,
+        admission_base_threshold_s=10.0,
+        admission_recommend=_unreachable_service(),
+    )
+    rec = {r.job_id: r for r in result.jobs}
+    assert rec["cpu"].gpus == 0 and not rec["cpu"].resized
+
+
+def test_only_the_jobs_with_empty_training_metadata_skip_the_service() -> None:
+    from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+
+    calls: list = []
+
+    def mock_recommend(req):
+        calls.append(req.job_id)
+        return ServiceRecommendation(gpus=4, nodes=1, duration_s=321.0)
+
+    policy = _on([1 / 3, 1 / 3, 1 / 3])
+    policy.cluster_capacity_gpus = 64
+    policy.service_recommend_fn = mock_recommend
+    unmatched = {**_valid_job_spec("unmatched"), "metadata": {**_EMPTY_TRAINING, "metadata.status": "failed"}}
+    policy.job_specs = {0: _valid_job_spec("matched"), 1: unmatched}
+    assert policy.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12, 20], _anything) == (4, 321.0)
+    assert policy.admit(1.0, 1, 20, 100.0, [(8, 0.0)], [12, 20], _anything) == (20, 100.0)
+    assert calls == ["matched"] and list(policy.resizes) == [0]
+
+
+def test_a_job_with_only_some_training_metadata_still_fails() -> None:
+    policy = _on([1 / 3, 1 / 3, 1 / 3])
+    policy.cluster_capacity_gpus = 64
+    policy.service_recommend_fn = _unreachable_service()
+    spec = _valid_job_spec()
+    spec["metadata"]["metadata.batch_size"] = ""
+    policy.job_specs = {0: spec}
+    with pytest.raises(ValueError, match="training.batch_size"):
+        _admit_job0(policy)

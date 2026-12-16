@@ -30,6 +30,9 @@ TEMP_DISALLOW_RESIZE_DOWN = False
 MODEL_GPU_COUNTS = (1, 2, 4, 8, 16, 32)
 DEFAULT_NODE_GPUS = 8
 
+# Trace columns the recommendation service needs to estimate the throughput of a job
+TRAINING_COLUMNS = ("metadata.model_name", "metadata.method", "metadata.tokens_per_sample", "metadata.batch_size")
+
 
 class AdmissionPolicyFairGPU(BaseAdmission):
     """Fair-GPU admission policy (fair-gpu): re-sizes each newly-submitted job to balance fairness and throughput."""
@@ -150,12 +153,15 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         each running job. ``feasible`` is accepted for the callers' sake but ignored: the cluster size and
         the job's VC quota do not cap the choice. A changed job is recorded in :attr:`resizes`. A job with
         an entry in :attr:`min_gpus` is never shrunk below it; one without may shrink down to 1 GPU.
+        A job with empty training metadata is never resized (see :meth:`_has_empty_training_metadata`).
         """
         if is_backfill:
             self.check_starvation(now, pending)
         else:
             self.check_hol_blocking(now, pending)
         if not self.policy_action_enabled:
+            return gpus, duration_s
+        if self._has_empty_training_metadata(idx):  # the throughput of this job is unknown: let it pass unchanged
             return gpus, duration_s
         fairest = self._fairest_gpus_within_limits(idx, gpus, pending)
         if fairest.gpus == gpus:
@@ -201,6 +207,16 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         )
         return best, new_duration_s
 
+    def _has_empty_training_metadata(self, idx: int) -> bool:
+        """True if the trace has the training columns but all of them are empty for job ``idx``.
+
+        For example, a job of an external trace without a match in the IBM trace. False for a trace without these
+        columns, and for a job with only some of them empty (the service client reports the missing one).
+        """
+        meta = self.job_specs.get(idx, {}).get("metadata") or {}
+        values = [meta[column] for column in TRAINING_COLUMNS if column in meta]
+        return bool(values) and all(value in (None, "") for value in values)
+
     @staticmethod
     def _training_meta(meta: Mapping[str, Any]) -> dict[str, Any]:
         """The ``training`` section of a recommendation request, from the job's ``metadata.*`` columns."""
@@ -222,10 +238,10 @@ class AdmissionPolicyFairGPU(BaseAdmission):
     ) -> tuple[Any | None, str, str]:
         """Query the recommendation service and return ``(rec, source, fallback_reason)``.
 
-        Returns ``("none", "")`` when no service is configured, ``("service", "")`` on success,
-        or ``("fallback", reason)`` when the service returns no recommendation.
+        Returns ``("none", "")`` when no service is configured or the job has empty training metadata,
+        ``("service", "")`` on success, or ``("fallback", reason)`` when the service returns no recommendation.
         """
-        if self.service_recommend_fn is None:
+        if self.service_recommend_fn is None or self._has_empty_training_metadata(idx):
             return None, "none", ""
 
         from kavier.sdk.cluster.core.recommender import RecommendationRequest

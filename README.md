@@ -117,6 +117,11 @@ rescaled linearly with the GPU count (`new = old × old_gpus / new_gpus`: +100% 
 With `hold` (alias `job-halt`), each job is sized like `fair-gpu` does it (asking `--admission-recommender-url` if given), but never resized: a job whose size would change (grow or shrink) is halted (not allowed to enter the queue, original size kept) until starvation resolves. Works with all four `--policy` values, including
 `distributed-backfill` and `consolidated-backfill`.
 
+A trace can have the training columns (`metadata.model_name`, `metadata.method`, `metadata.tokens_per_sample`, `metadata.batch_size`)
+but leave all of them empty for some jobs. The throughput of these jobs is unknown, so the recommendation service is never asked about them.
+`fair-gpu` and `fair-gpu-jobcount` let them pass unchanged. `hold` still halts them if their fairest size differs from the requested one.
+A job with only some of these columns empty stops the simulation with an error.
+
 | Job Category | GPU Range |
 |:--|:--|
 | XS | 1–2 |

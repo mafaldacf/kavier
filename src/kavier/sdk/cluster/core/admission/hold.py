@@ -74,7 +74,8 @@ class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
     size within the limits, then the recommendation service (if configured) for the size to run it with. If that
     size differs from the one the job asked for (a grow or a shrink), the job is held back from the queue with its
     original size until the starvation ends, then released unchanged. A job whose size would not change enters the
-    queue as submitted. A job is never resized.
+    queue as submitted. A job is never resized. A job with empty training metadata is judged by its fairest size
+    only, because the service cannot estimate its throughput.
 
     It is both a fair-gpu policy (``resizes`` ...) and a hold policy (``halted_indices`` ...), so the engine
     (``should_halt`` / ``halt`` / ``release_halted``) and the result records treat it as both.
