@@ -49,7 +49,7 @@ class Admission(StrEnum):
     original size, until the starvation ends; ``"mix-fair-gpu-hold"`` is ``"fair-gpu"`` where a job
     that would be shrunk is held back (with its original size) until the starvation ends instead;
     ``"fair-gpu-jobcount"`` is ``"fair-gpu"`` whose category weights also penalise the categories with many
-    pending jobs (queue time share divided by pending job count share);
+    pending jobs (queue time share divided by the squared pending job count share);
     ``"fair-gpu-no-recommender"`` is ``"fair-gpu"`` where the recommendation service does not pick the size: it
     resizes to the size with the best fairness index and only asks the service for the estimated duration.
     """

@@ -1509,11 +1509,11 @@ def test_fair_gpu_no_recommender_without_a_service_rescales_linearly() -> None:
     assert policy.recommendation_source[0] == "none"
 
 
-def test_fair_gpu_jobcount_weight_is_wait_share_over_count_share() -> None:
+def test_fair_gpu_jobcount_weight_is_wait_share_over_squared_count_share() -> None:
     from kavier.sdk.cluster.core.admission import AdmissionPolicyFairGPUJobCount
 
     policy = AdmissionPolicyFairGPUJobCount(base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=1 << 20)
     # 3 S jobs and 1 L job pending, all waiting 100 s: the percentile waits are [100, 0, 100] (M is empty)
     policy.check_starvation(100.0, [(2, 0.0, 0)] * 3 + [(24, 0.0, 0)])
     wait_share = [110 / 230, 10 / 230, 110 / 230]  # (wait_c + eps) / (total_wait + K * eps)
-    assert policy.weights == pytest.approx([wait_share[0] / (3 / 4), wait_share[1], wait_share[2] / (1 / 4)])
+    assert policy.weights == pytest.approx([wait_share[0] / (3 / 4) ** 2, wait_share[1], wait_share[2] / (1 / 4) ** 2])

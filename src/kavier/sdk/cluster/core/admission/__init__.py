@@ -18,8 +18,8 @@ per-job pending queue fairness (Jain's index computed over pending jobs) and nor
 Duration scales inversely with GPU count (or follows recommender throughput estimates).
 
 *Fair-GPU Job-Count Policy* (:class:`AdmissionPolicyFairGPUJobCount`, ``fair-gpu-jobcount``). Fair-GPU, but the
-category weight is its queue time share divided by its share of the pending jobs, so categories with many jobs in
-the queue are penalized.
+category weight is its queue time share divided by its squared share of the pending jobs, so categories with many
+jobs in the queue are penalized.
 
 *Fair-GPU No-Recommender Policy* (:class:`AdmissionPolicyFairGPUNoRecommender`, ``fair-gpu-no-recommender``).
 Fair-GPU, but the recommendation service does not pick the size: a job is resized to the size with the best fairness

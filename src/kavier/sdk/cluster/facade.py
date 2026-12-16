@@ -486,7 +486,7 @@ def schedule(
     ``admission="mix-fair-gpu-hold"`` is fair-gpu where a job it would shrink is instead held back, with its
     original size, until policy_action_enabled turns False again.
     ``admission="fair-gpu-jobcount"`` is fair-gpu whose category weights are the queue time share divided by the
-    share of pending jobs the category holds, penalizing categories with many jobs in the queue.
+    squared share of pending jobs the category holds, penalizing categories with many jobs in the queue.
     ``admission_categories`` is an ordered ``{name: min_gpus}``
     mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is
     ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue time of a category's pending
