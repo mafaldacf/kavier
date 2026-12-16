@@ -153,7 +153,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         each running job. ``feasible`` is accepted for the callers' sake but ignored: the cluster size and
         the job's VC quota do not cap the choice. A changed job is recorded in :attr:`resizes`. A job with
         an entry in :attr:`min_gpus` is never shrunk below it; one without may shrink down to 1 GPU.
-        A job with empty training metadata is never resized (see :meth:`_has_empty_training_metadata`).
+        A job with 0 GPUs, of 0 seconds or with empty training metadata is never resized (see :meth:`_skips_service`).
         """
         if is_backfill:
             self.check_starvation(now, pending)
@@ -161,7 +161,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             self.check_hol_blocking(now, pending)
         if not self.policy_action_enabled:
             return gpus, duration_s
-        if self._has_empty_training_metadata(idx):  # the throughput of this job is unknown: let it pass unchanged
+        if self._skips_service(idx, gpus):  # no reason to resize it, or unknown throughput: let it pass unchanged
             return gpus, duration_s
         fairest = self._fairest_gpus_within_limits(idx, gpus, pending)
         if fairest.gpus == gpus:
@@ -207,6 +207,21 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         )
         return best, new_duration_s
 
+    def _skips_service(self, idx: int, gpus: int) -> bool:
+        """True if the recommendation service is never asked about job ``idx``.
+
+        Either a new size changes nothing for the job (see :meth:`_is_zero_sized`), or its training metadata is empty,
+        so its throughput is unknown.
+        """
+        return self._is_zero_sized(idx, gpus) or self._has_empty_training_metadata(idx)
+
+    def _is_zero_sized(self, idx: int, gpus: int) -> bool:
+        """True if job ``idx`` has 0 GPUs (CPU only) or takes 0 seconds (e.g. it failed at start).
+
+        Such a job uses no GPU time, so resizing it or holding it back does not help the waiting jobs.
+        """
+        return gpus == 0 or self.job_specs.get(idx, {}).get("duration_s") == 0
+
     def _has_empty_training_metadata(self, idx: int) -> bool:
         """True if the trace has the training columns but all of them are empty for job ``idx``.
 
@@ -238,10 +253,10 @@ class AdmissionPolicyFairGPU(BaseAdmission):
     ) -> tuple[Any | None, str, str]:
         """Query the recommendation service and return ``(rec, source, fallback_reason)``.
 
-        Returns ``("none", "")`` when no service is configured or the job has empty training metadata,
+        Returns ``("none", "")`` when no service is configured or the job skips it (see :meth:`_skips_service`),
         ``("service", "")`` on success, or ``("fallback", reason)`` when the service returns no recommendation.
         """
-        if self.service_recommend_fn is None or self._has_empty_training_metadata(idx):
+        if self.service_recommend_fn is None or self._skips_service(idx, orig_gpus):
             return None, "none", ""
 
         from kavier.sdk.cluster.core.recommender import RecommendationRequest
@@ -338,7 +353,8 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         scored = [(g, (1.0 - alpha) * jain_scores[g]) for g in candidates]
         scored.sort(key=lambda s: (-round(s[1], 12), abs(s[0] - gpus), s[0]))
 
-        chosen = self._service_best_candidate(idx, jain_scores, len(capacities), alpha, gpus) if use_service else None
+        ask_service = use_service and not self._skips_service(idx, gpus)
+        chosen = self._service_best_candidate(idx, jain_scores, len(capacities), alpha, gpus) if ask_service else None
         if chosen is not None and chosen in jain_scores:
             scored.sort(key=lambda s: s[0] != chosen)  # stable: the service's pick first
         target = scored[0][0]

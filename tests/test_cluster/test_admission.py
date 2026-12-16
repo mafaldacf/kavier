@@ -1579,7 +1579,66 @@ def test_zero_gpu_jobs_with_empty_training_metadata_do_not_fail(admission: str, 
         admission_recommend=_unreachable_service(),
     )
     rec = {r.job_id: r for r in result.jobs}
-    assert rec["cpu"].gpus == 0 and not rec["cpu"].resized
+    assert rec["cpu"].gpus == 0 and not rec["cpu"].resized and not rec["cpu"].halted
+
+
+@pytest.mark.parametrize("admission", ["fair-gpu", "fair-gpu-jobcount", "hold"])
+@pytest.mark.parametrize("policy", POLICIES)
+def test_zero_gpu_jobs_with_training_metadata_skip_the_service(admission: str, policy: str) -> None:
+    # The service rejects requests with 0 GPUs. Only the 0-GPU job has training metadata here.
+    cpu = {**_valid_job_spec("cpu", orig_gpus=0, duration_s=50.0), "submit_s": 100.0}
+    jobs = [*({**job, "metadata": dict(_EMPTY_TRAINING)} for job in _HOLD_JOBS), cpu]
+    result = schedule(
+        jobs,
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission=admission,
+        admission_base_threshold_s=10.0,
+        admission_recommend=_unreachable_service(),
+    )
+    rec = {r.job_id: r for r in result.jobs}
+    assert rec["cpu"].gpus == 0 and not rec["cpu"].resized and not rec["cpu"].halted
+    assert rec["cpu"].end_s - rec["cpu"].start_s == 50.0
+
+
+@pytest.mark.parametrize(
+    "admission", ["fair-gpu", "fair-gpu-jobcount", "fair-gpu-no-recommender", "mix-fair-gpu-hold", "hold"]
+)
+@pytest.mark.parametrize("policy", POLICIES)
+def test_zero_second_jobs_with_training_metadata_skip_the_service(admission: str, policy: str) -> None:
+    # Only the 0-second job has training metadata here. It asks for 4 GPUs like 'late_s', which fair-gpu would grow.
+    failed = {**_valid_job_spec("failed", orig_gpus=4, duration_s=0.0), "submit_s": 100.0}
+    jobs = [*({**job, "metadata": dict(_EMPTY_TRAINING)} for job in _HOLD_JOBS), failed]
+    result = schedule(
+        jobs,
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission=admission,
+        admission_base_threshold_s=10.0,
+        admission_recommend=_unreachable_service(),
+    )
+    rec = {r.job_id: r for r in result.jobs}
+    assert rec["failed"].gpus == 4 and not rec["failed"].resized and not rec["failed"].halted
+    assert rec["failed"].end_s == rec["failed"].start_s
+
+
+@pytest.mark.parametrize("gpus,duration_s", [(0, 50.0), (4, 0.0)])
+@pytest.mark.parametrize("policy", POLICIES)
+def test_hold_lets_zero_gpu_and_zero_second_jobs_pass(policy: str, gpus: int, duration_s: float) -> None:
+    # The fairest size of both jobs differs from the requested one. No growth limit: 2x of 0 GPUs would still be 0.
+    job = {"submit_s": 100.0, "gpus": gpus, "duration_s": duration_s, "nodes": 1, "job_id": "zero"}
+    result = schedule(
+        [*_HOLD_JOBS, job],
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission="hold",
+        admission_base_threshold_s=10.0,
+        admission_max_growth_factor=-1,
+    )
+    assert {r.job_id for r in result.jobs if r.halted} == {"late_s", "late_xs"}  # the other jobs are still held
 
 
 def test_only_the_jobs_with_empty_training_metadata_skip_the_service() -> None:
