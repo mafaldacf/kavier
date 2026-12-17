@@ -101,9 +101,9 @@ By default, jobs run exactly as submitted. Add `--admission-policy <name>` to re
 |---|---|
 | `fair-gpu` | Gets the GPU count that is fairest to the waiting jobs |
 | `fair-gpu-jobcount` | Like `fair-gpu`, but categories with many waiting jobs count less |
+| `fair-gpu-jobcount-square` | Like `fair-gpu-jobcount`, but categories with many waiting jobs count even less |
 | `fair-gpu-no-recommender` | Like `fair-gpu`, but the recommendation service only estimates the duration |
 | `hold` | Waits outside the queue if `fair-gpu` would resize it. Never resized |
-| `mix-fair-gpu-hold` | Like `fair-gpu`, but held instead of shrunk |
 
 Jobs are grouped into categories by GPU count. A policy acts only while one category waits too long (`--admission-base-threshold-s`). To change the categories, pass a file with `--config run.yaml`:
 

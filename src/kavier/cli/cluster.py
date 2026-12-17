@@ -31,6 +31,14 @@ from kavier.sdk.cluster.vocab import Admission, Oversized, PlacementStrategy, Po
 
 _EXAMPLE_CMD = "kavier cluster --jobs jobs.csv --policy consolidated-fcfs --num-nodes 4 --node-gpus 8"
 
+# Policies that resize jobs (not hold them): they report the recommender and write one resized-job details file
+_RESIZING_ADMISSIONS = (
+    Admission.POLICY_FAIR_GPU,
+    Admission.FAIR_GPU_JOBCOUNT,
+    Admission.FAIR_GPU_JOBCOUNT_SQUARE,
+    Admission.FAIR_GPU_NO_RECOMMENDER,
+)
+
 _PER_JOB_FIELDS = (
     "job_id",
     "vc",
@@ -146,9 +154,9 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "and throughput gain; hold (alias job-halt) sizes jobs like fair-gpu but never resizes them: a job whose "
         "size would change (grow or shrink) is held back, with its original size, until the starvation ends "
         "(starvation = the queue time percentile (--admission-percentile) of a category passes "
-        "--admission-base-threshold-s); mix-fair-gpu-hold is fair-gpu, but a job it would shrink is "
-        "held back until the starvation ends instead; fair-gpu-jobcount is fair-gpu whose category weights "
-        "also penalize categories with many pending jobs; fair-gpu-no-recommender is fair-gpu where the "
+        "--admission-base-threshold-s); fair-gpu-jobcount is fair-gpu whose category weights "
+        "also penalize categories with many pending jobs (divided by their share of the pending jobs); "
+        "fair-gpu-jobcount-square divides by the squared share instead; fair-gpu-no-recommender is fair-gpu where the "
         "recommendation service does not pick the size: it resizes to the size with the best fairness index and "
         "only asks the service for the estimated duration (default: none)",
     )
@@ -165,7 +173,7 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--admission-recommender-url",
         default=None,
         help="Base URL of the recommendation service (e.g. http://127.0.0.1:8765) for --admission-policy fair-gpu, "
-        "fair-gpu-jobcount, fair-gpu-no-recommender, hold or mix-fair-gpu-hold",
+        "fair-gpu-jobcount, fair-gpu-jobcount-square, fair-gpu-no-recommender or hold",
     )
     parser.add_argument(
         "--admission-recommender-timeout-s",
@@ -397,7 +405,7 @@ def _summary(
         summary_dict["admission"] = result.admission
         summary_dict["n_resized"] = cluster.n_resized
         summary_dict["n_halted"] = cluster.n_halted
-        if result.admission in (Admission.POLICY_FAIR_GPU, Admission.FAIR_GPU_JOBCOUNT, Admission.FAIR_GPU_NO_RECOMMENDER):
+        if result.admission in _RESIZING_ADMISSIONS:
             summary_dict["recommender"] = recommender_kind
             if recommender_kind == "service" and client is not None:
                 summary_dict["recommender_url"] = client.url
@@ -764,8 +772,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             Admission.FAIR_GPU,
             "fair-gpu",
             Admission.FAIR_GPU_JOBCOUNT,
+            Admission.FAIR_GPU_JOBCOUNT_SQUARE,
             Admission.FAIR_GPU_NO_RECOMMENDER,
-            Admission.MIX_FAIR_GPU_HOLD,
             Admission.POLICY_HOLD,
             Admission.HOLD,
             Admission.POLICY_JOB_HALT,
@@ -777,7 +785,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.admission_recommender_url and args.admission_policy not in _fair_gpu_policies:
             parser.error(
                 "--admission-recommender-url needs --admission-policy fair-gpu (or fair-gpu-jobcount, "
-                "fair-gpu-no-recommender, hold, mix-fair-gpu-hold)"
+                "fair-gpu-jobcount-square, fair-gpu-no-recommender, hold)"
             )
         if not args.admission_recommender_url and (
             args.admission_selection_rule is not None
@@ -851,22 +859,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         out_path = Path(args.out).expanduser()
         _write_per_job(result, out_path, job_metadata, jobs)
         print(f"Per-job schedule → {out_path}", file=sys.stderr)
-        if result.admission == Admission.MIX_FAIR_GPU_HOLD:  # resizes (up) and holds (instead of resizing down)
-            resized_path = out_path.with_name(f"{out_path.stem}-summary-mix-fair-gpu-hold-resized-details.json")
-            resized_path.write_text(_dumps_compact(_resized_details(result, job_metadata, selections)) + "\n", encoding="utf-8")
-            print(f"Resized-job details → {resized_path}", file=sys.stderr)
-            halted_path = out_path.with_name(f"{out_path.stem}-summary-mix-fair-gpu-hold-halted-details.json")
-            halted_path.write_text(json.dumps(_halted_details(result, job_metadata), indent=2) + "\n", encoding="utf-8")
-            print(f"Halted-job details → {halted_path}", file=sys.stderr)
-        elif result.admission in (Admission.POLICY_FAIR_GPU, Admission.FAIR_GPU_JOBCOUNT, Admission.FAIR_GPU_NO_RECOMMENDER):
-            details_name = (
-                f"{out_path.stem}-summary-fair-gpu-jobcount-details.json"
-                if result.admission == Admission.FAIR_GPU_JOBCOUNT
-                else f"{out_path.stem}-summary-fair-gpu-no-recommender-details.json"
-                if result.admission == Admission.FAIR_GPU_NO_RECOMMENDER
-                else f"{out_path.stem}-summary-fair-gpu-details.json"
-            )
-            details_path = out_path.with_name(details_name)
+        if result.admission in _RESIZING_ADMISSIONS:
+            # e.g. <out>-summary-fair-gpu-jobcount-square-details.json
+            details_path = out_path.with_name(f"{out_path.stem}-summary-{Admission(result.admission).value}-details.json")
             details_path.write_text(_dumps_compact(_resized_details(result, job_metadata, selections)) + "\n", encoding="utf-8")
             print(f"Resized-job details → {details_path}", file=sys.stderr)
         elif result.admission in (Admission.POLICY_HOLD, Admission.HOLD, Admission.POLICY_JOB_HALT, Admission.POLICY_HALT, "hold", "job-halt", "halt"):

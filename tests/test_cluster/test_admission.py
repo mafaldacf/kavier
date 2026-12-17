@@ -434,8 +434,8 @@ def test_policy_hold_holds_the_jobs_fair_gpu_would_resize_and_never_resizes(poli
 
 @pytest.mark.parametrize("policy", POLICIES)
 def test_policy_hold_holds_both_a_grow_and_a_shrink(policy: str) -> None:
-    # `test_mix_fair_gpu_hold_holds_the_jobs_fair_gpu_would_shrink` trace: fair-gpu shrinks 'late12' (12 -> 4) and
-    # grows 'late3' (3 -> 4). Hold holds both with their original size (mix-fair-gpu-hold only holds the shrink).
+    # Same starvation as `_starvation_jobs`: fair-gpu shrinks 'late12' (12 -> 4) and grows 'late3' (3 -> 4).
+    # Hold holds both with their original size.
     jobs = [
         {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
         {"submit_s": 1.0, "gpus": 2, "duration_s": 10.0, "nodes": 1, "job_id": "xs"},
@@ -459,44 +459,6 @@ def test_policy_hold_dormant_below_threshold_changes_nothing() -> None:
     kw = {"policy": "consolidated-fcfs", "num_nodes": 2, "node_gpus": 8}
     base = schedule(_starvation_jobs(), **kw)
     on = schedule(_starvation_jobs(), admission="hold", admission_base_threshold_s=1e9, **kw)
-    assert _key(base) == _key(on)
-
-
-@pytest.mark.parametrize("policy", POLICIES)
-def test_mix_fair_gpu_hold_holds_the_jobs_fair_gpu_would_shrink(policy: str) -> None:
-    # Same starvation as `_starvation_jobs`: fair-gpu shrinks 'late12' (12 -> 4 GPUs) and grows 'late3' (3 -> 4).
-    # Mix Fair-GPU Hold grows 'late3' the same way, but holds 'late12' with its original 12 GPUs until the hog
-    # (t=1000) ends the starvation, instead of shrinking it.
-    jobs = [
-        {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
-        {"submit_s": 1.0, "gpus": 2, "duration_s": 10.0, "nodes": 1, "job_id": "xs"},
-        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "m"},
-        {"submit_s": 100.0, "gpus": 12, "duration_s": 100.0, "nodes": 2, "job_id": "late12"},
-        {"submit_s": 100.0, "gpus": 3, "duration_s": 100.0, "nodes": 1, "job_id": "late3"},
-    ]
-    kw = {
-        "policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0,
-        "admission_dominant_share": 0.5, "admission_max_growth_factor": 2, "admission_trigger_overtaken": 0,
-    }
-    fair = {r.job_id: r for r in schedule(jobs, admission="fair-gpu", **kw).jobs}
-    assert (fair["late12"].gpus, fair["late3"].gpus) == (4, 4)  # the scenario shrinks one job
-
-    result = schedule(jobs, admission="mix-fair-gpu-hold", **kw)
-    rec = {r.job_id: r for r in result.jobs}
-    assert result.admission == "mix-fair-gpu-hold"
-    assert rec["late12"].halted and not rec["late12"].resized
-    assert (rec["late12"].gpus, rec["late12"].runtime_s) == (12, 100.0)  # original config
-    assert rec["late12"].halted_at_s == 100.0 and rec["late12"].released_at_s >= 1000.0
-    assert rec["late12"].admission_time_s > 0
-    assert rec["late3"].resized and not rec["late3"].halted and rec["late3"].gpus == 4  # grown as in fair-gpu
-    assert (result.cluster.n_resized, result.cluster.n_halted) == (1, 1)
-    assert not any(r.gpus < r.orig_gpus for r in result.jobs)  # never shrunk
-
-
-def test_mix_fair_gpu_hold_dormant_below_threshold_changes_nothing() -> None:
-    kw = {"policy": "consolidated-fcfs", "num_nodes": 2, "node_gpus": 8}
-    base = schedule(_starvation_jobs(), **kw)
-    on = schedule(_starvation_jobs(), admission="mix-fair-gpu-hold", admission_base_threshold_s=1e9, **kw)
     assert _key(base) == _key(on)
 
 
@@ -620,15 +582,6 @@ def test_for_queue_hold_copies_share_halted_records_and_keep_their_own_halted_qu
     copy = parent.for_queue("vc_a")
     assert copy.halted_indices is parent.halted_indices and copy.halted_at_s is parent.halted_at_s
     assert copy.halted_by is parent.halted_by and copy.released_at_s is parent.released_at_s
-    assert copy.halted_queue is not parent.halted_queue
-
-
-def test_for_queue_mix_copies_share_both_the_resize_and_the_halt_records() -> None:
-    from kavier.sdk.cluster.core.admission import AdmissionPolicyMixFairGPUHold
-
-    parent = AdmissionPolicyMixFairGPUHold(cluster_capacity_gpus=16, job_specs=_TRACE_SPECS)
-    copy = parent.for_queue("vc_a")
-    assert copy.resizes is parent.resizes and copy.halted_indices is parent.halted_indices
     assert copy.halted_queue is not parent.halted_queue
 
 
@@ -782,7 +735,6 @@ def test_cli_rejects_bad_categories_and_policy(tmp_path: Path) -> None:
 
 def _admit_job0(policy: AdmissionPolicyFairGPU) -> tuple[int, float]:
     return policy.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12, 20], _anything)
-
 
 
 # ---------------------------------------------------------------- queue_gputime rounding residue
@@ -995,22 +947,6 @@ def test_hold_asks_the_recommender_and_holds_a_job_whose_size_would_change(answe
     assert len(calls) == 1 and calls[0].orig_gpus == 20
     assert policy.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12], _anything) == (20, 100.0)
     assert policy.resizes == {}
-
-
-@pytest.mark.parametrize(("answer", "held"), [(4, True), (32, False)])
-def test_mix_fair_gpu_hold_holds_only_the_recommenders_shrink(answer: int, held: bool) -> None:
-    from kavier.sdk.cluster.core.admission import AdmissionPolicyMixFairGPUHold
-
-    calls: list = []
-    policy = _hold_policy_with_service(answer, calls)
-    mix = AdmissionPolicyMixFairGPUHold(
-        base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=64,
-        service_recommend_fn=policy.service_recommend_fn, job_specs=_TRACE_SPECS,
-    )
-    mix.job_specs, mix.policy_action_enabled, mix.weights = policy.job_specs, True, policy.weights
-    mix._queue_at_check = policy._queue_at_check
-    assert mix.should_halt(0, 20) is held
-
 
 
 def test_memoization_same_request_calls_once() -> None:
@@ -1598,16 +1534,31 @@ def test_candidates_are_powers_of_two_up_to_the_largest_request_in_the_trace() -
         assert policy._candidate_gpus(6) == [1, 2, 4, 6, 8, 16]  # the job's own size is always a candidate
 
 
-def test_fair_gpu_jobcount_weight_is_wait_share_over_squared_count_share() -> None:
-    from kavier.sdk.cluster.core.admission import AdmissionPolicyFairGPUJobCount
+@pytest.mark.parametrize("square", [False, True])
+def test_fair_gpu_jobcount_weight_is_wait_share_over_count_share(square: bool) -> None:
+    from kavier.sdk.cluster.core.admission import AdmissionPolicyFairGPUJobCount, AdmissionPolicyFairGPUJobCountSquare
 
-    policy = AdmissionPolicyFairGPUJobCount(
-        base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=1 << 20, job_specs=_TRACE_SPECS
-    )
+    cls = AdmissionPolicyFairGPUJobCountSquare if square else AdmissionPolicyFairGPUJobCount
+    policy = cls(base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=1 << 20, job_specs=_TRACE_SPECS)
     # 3 S jobs and 1 L job pending, all waiting 100 s: the percentile waits are [100, 0, 100] (M is empty)
     policy.check_starvation(100.0, [(2, 0.0, 0)] * 3 + [(24, 0.0, 0)])
     wait_share = [110 / 230, 10 / 230, 110 / 230]  # (wait_c + eps) / (total_wait + K * eps)
-    assert policy.weights == pytest.approx([wait_share[0] / (3 / 4) ** 2, wait_share[1], wait_share[2] / (1 / 4) ** 2])
+    power = 2 if square else 1
+    # M has no pending jobs, so it keeps its wait share
+    assert policy.weights == pytest.approx(
+        [wait_share[0] / (3 / 4) ** power, wait_share[1], wait_share[2] / (1 / 4) ** power]
+    )
+
+
+def test_cli_fair_gpu_jobcount_square_writes_its_own_details_file(tmp_path: Path) -> None:
+    jobs, out = _jobs_file(tmp_path), tmp_path / "square.csv"
+    proc = _run_cli(
+        ["--jobs", str(jobs), *_COMMON, "--admission-policy", "fair-gpu-jobcount-square",
+         "--admission-base-threshold-s", "10", "--out", str(out)]
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout[proc.stdout.index("{") :])["admission"] == "fair-gpu-jobcount-square"
+    assert (tmp_path / "square-summary-fair-gpu-jobcount-square-details.json").exists()
 
 
 # ---------------------------------------------------------------- jobs with empty training metadata
@@ -1628,7 +1579,7 @@ def _unreachable_service():
     return RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fail").recommend
 
 
-@pytest.mark.parametrize("admission", ["fair-gpu", "fair-gpu-jobcount"])
+@pytest.mark.parametrize("admission", ["fair-gpu", "fair-gpu-jobcount", "fair-gpu-jobcount-square"])
 @pytest.mark.parametrize("policy", POLICIES)
 @pytest.mark.parametrize("with_service", [True, False])
 def test_fair_gpu_lets_jobs_with_empty_training_metadata_pass(admission: str, policy: str, with_service: bool) -> None:
@@ -1655,7 +1606,7 @@ def test_hold_holds_jobs_with_empty_training_metadata_without_asking_the_service
     assert not any(r.resized for r in result.jobs)
 
 
-@pytest.mark.parametrize("admission", ["fair-gpu", "fair-gpu-jobcount", "hold"])
+@pytest.mark.parametrize("admission", ["fair-gpu", "fair-gpu-jobcount", "fair-gpu-jobcount-square", "hold"])
 @pytest.mark.parametrize("policy", POLICIES)
 def test_zero_gpu_jobs_with_empty_training_metadata_do_not_fail(admission: str, policy: str) -> None:
     cpu = {"submit_s": 100.0, "gpus": 0, "duration_s": 50.0, "nodes": 1, "job_id": "cpu"}
@@ -1673,7 +1624,7 @@ def test_zero_gpu_jobs_with_empty_training_metadata_do_not_fail(admission: str, 
     assert rec["cpu"].gpus == 0 and not rec["cpu"].resized and not rec["cpu"].halted
 
 
-@pytest.mark.parametrize("admission", ["fair-gpu", "fair-gpu-jobcount", "hold"])
+@pytest.mark.parametrize("admission", ["fair-gpu", "fair-gpu-jobcount", "fair-gpu-jobcount-square", "hold"])
 @pytest.mark.parametrize("policy", POLICIES)
 def test_zero_gpu_jobs_with_training_metadata_skip_the_service(admission: str, policy: str) -> None:
     # The service rejects requests with 0 GPUs. Only the 0-GPU job has training metadata here.
@@ -1694,7 +1645,10 @@ def test_zero_gpu_jobs_with_training_metadata_skip_the_service(admission: str, p
 
 
 @pytest.mark.parametrize(
-    "admission", ["fair-gpu", "fair-gpu-jobcount", "fair-gpu-no-recommender", "mix-fair-gpu-hold", "hold"]
+    "admission",
+    [
+        "fair-gpu", "fair-gpu-jobcount", "fair-gpu-jobcount-square", "fair-gpu-no-recommender", "hold",
+    ],
 )
 @pytest.mark.parametrize("policy", POLICIES)
 def test_zero_second_jobs_with_training_metadata_skip_the_service(admission: str, policy: str) -> None:

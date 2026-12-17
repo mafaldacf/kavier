@@ -82,8 +82,6 @@ class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
     (``should_halt`` / ``halt`` / ``release_halted``) and the result records treat it as both.
     """
 
-    disallow_resize_down = True  # ``admit`` never resizes: the jobs it would resize are held by ``should_halt``
-
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._queue_at_check: Sequence[Any] = ()  # pending queue of the last starvation / HOL-blocking check
@@ -97,18 +95,14 @@ class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
         self._queue_at_check = list(pending)
 
     def should_halt(self, idx: int, gpus: int) -> bool:
-        """True if the policy action is on and the size fair-gpu would give job ``idx`` is one this policy holds it for.
+        """True if the policy action is on and fair-gpu would give job ``idx`` a size other than the one it asked for.
 
         Judged against the queue of the last :meth:`check_starvation` / :meth:`check_hol_blocking` (the jobs waiting before this arrival).
         """
         if not self.policy_action_enabled or self._is_zero_sized(idx, gpus):
             return False
         duration_s = float(self.job_specs.get(idx, {}).get("duration_s", 0.0))
-        return self._is_held(gpus, self._resize_target(idx, gpus, duration_s, self._queue_at_check))
-
-    def _is_held(self, gpus: int, target: int) -> bool:
-        """True if a job that asked for ``gpus`` GPUs and would be run with ``target`` is held back (here: any change)."""
-        return target != gpus
+        return self._resize_target(idx, gpus, duration_s, self._queue_at_check) != gpus
 
     def _resize_target(self, idx: int, gpus: int, duration_s: float, pending: Sequence[Any]) -> int:
         """GPU count fair-gpu would run job ``idx`` with, as in :meth:`AdmissionPolicyFairGPU.admit` (without recording it)."""

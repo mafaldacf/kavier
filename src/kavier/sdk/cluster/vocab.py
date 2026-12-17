@@ -46,10 +46,10 @@ class Admission(StrEnum):
     re-sizes a job's GPU count to maximise fairness and throughput across pending jobs once the
     pending queue time of any category passes a threshold; ``"hold"`` (formerly ``"job-halt"``) sizes jobs like
     ``"fair-gpu"`` but never resizes them: a job whose size would change (grow or shrink) is held back, with its
-    original size, until the starvation ends; ``"mix-fair-gpu-hold"`` is ``"fair-gpu"`` where a job
-    that would be shrunk is held back (with its original size) until the starvation ends instead;
+    original size, until the starvation ends;
     ``"fair-gpu-jobcount"`` is ``"fair-gpu"`` whose category weights also penalise the categories with many
-    pending jobs (queue time share divided by the squared pending job count share);
+    pending jobs (queue time share divided by the pending job count share); ``"fair-gpu-jobcount-square"`` divides by
+    the squared share instead;
     ``"fair-gpu-no-recommender"`` is ``"fair-gpu"`` where the recommendation service does not pick the size: it
     resizes to the size with the best fairness index and only asks the service for the estimated duration.
     """
@@ -58,10 +58,10 @@ class Admission(StrEnum):
     POLICY_FAIR_GPU = "fair-gpu"
     FAIR_GPU = "fair-gpu"
     FAIR_GPU_JOBCOUNT = "fair-gpu-jobcount"
+    FAIR_GPU_JOBCOUNT_SQUARE = "fair-gpu-jobcount-square"
     FAIR_GPU_NO_RECOMMENDER = "fair-gpu-no-recommender"
     POLICY_HOLD = "hold"
     HOLD = "hold"
-    MIX_FAIR_GPU_HOLD = "mix-fair-gpu-hold"
     POLICY_JOB_HALT = "job-halt"
     POLICY_HALT = "job-halt"
 

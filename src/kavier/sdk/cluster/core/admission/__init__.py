@@ -18,8 +18,9 @@ per-job pending queue fairness (Jain's index computed over pending jobs) and nor
 Duration scales inversely with GPU count (or follows recommender throughput estimates).
 
 *Fair-GPU Job-Count Policy* (:class:`AdmissionPolicyFairGPUJobCount`, ``fair-gpu-jobcount``). Fair-GPU, but the
-category weight is its queue time share divided by its squared share of the pending jobs, so categories with many
-jobs in the queue are penalized.
+category weight is its queue time share divided by its share of the pending jobs, so categories with many jobs in
+the queue are penalized. :class:`AdmissionPolicyFairGPUJobCountSquare` (``fair-gpu-jobcount-square``) divides by the
+squared share instead, which penalizes them more strongly.
 
 *Fair-GPU No-Recommender Policy* (:class:`AdmissionPolicyFairGPUNoRecommender`, ``fair-gpu-no-recommender``).
 Fair-GPU, but the recommendation service does not pick the size: a job is resized to the size with the best fairness
@@ -29,10 +30,6 @@ index, and the service is only asked for the estimated duration at that size.
 recommendation service, if any), but never resizes it: while ``policy_action_enabled`` is on, a newly submitted job
 whose size would change (grow or shrink) is held back from entering the queue, with its original size, until
 ``policy_action_enabled`` becomes false again.
-
-*Mix Fair-GPU Hold Policy* (:class:`AdmissionPolicyMixFairGPUHold`, ``mix-fair-gpu-hold``). Fair-GPU, but a job
-that fair-gpu would shrink is held back (like ``hold``, with its original size) until ``policy_action_enabled``
-becomes false again instead of being resized down. Jobs fair-gpu grows or keeps enter the queue as in fair-gpu.
 """
 
 from kavier.sdk.cluster.core.admission.base import (
@@ -62,7 +59,9 @@ from kavier.sdk.cluster.core.admission.fair_gpu import (
 )
 from kavier.sdk.cluster.core.admission.fair_gpu_jobcount import (
     AdmissionPolicyFairGPUJobCount,
+    AdmissionPolicyFairGPUJobCountSquare,
     FairGPUJobCountAdmission,
+    FairGPUJobCountSquareAdmission,
 )
 from kavier.sdk.cluster.core.admission.fair_gpu_no_recommender import (
     AdmissionPolicyFairGPUNoRecommender,
@@ -77,10 +76,6 @@ from kavier.sdk.cluster.core.admission.hold import (
     JobHaltAdmission,
 )
 from kavier.sdk.cluster.core.admission.observe import AdmissionPolicyObserve
-from kavier.sdk.cluster.core.admission.mix_fair_gpu_hold import (
-    AdmissionPolicyMixFairGPUHold,
-    MixFairGPUHoldAdmission,
-)
 
 __all__ = [
     # constants
@@ -107,9 +102,9 @@ __all__ = [
     # policies
     "AdmissionPolicyFairGPU",
     "AdmissionPolicyFairGPUJobCount",
+    "AdmissionPolicyFairGPUJobCountSquare",
     "AdmissionPolicyFairGPUNoRecommender",
     "AdmissionPolicyHold",
-    "AdmissionPolicyMixFairGPUHold",
     "AdmissionPolicyObserve",
     # fair-gpu alias
     "FairGPUAdmission",
@@ -119,10 +114,9 @@ __all__ = [
     "HaltAdmission",
     "HoldAdmission",
     "JobHaltAdmission",
-    # fair-gpu-jobcount alias
+    # fair-gpu-jobcount aliases
     "FairGPUJobCountAdmission",
+    "FairGPUJobCountSquareAdmission",
     # fair-gpu-no-recommender alias
     "FairGPUNoRecommenderAdmission",
-    # mix-fair-gpu-hold alias
-    "MixFairGPUHoldAdmission",
 ]

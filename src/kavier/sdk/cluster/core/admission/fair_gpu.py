@@ -30,9 +30,6 @@ TRAINING_COLUMNS = ("metadata.model_name", "metadata.method", "metadata.tokens_p
 class AdmissionPolicyFairGPU(BaseAdmission):
     """Fair-GPU admission policy (fair-gpu): re-sizes each newly-submitted job to balance fairness and throughput."""
 
-    # True: ``admit`` never applies a resize-down (the job keeps its original config); for subclasses that handle those jobs elsewhere
-    disallow_resize_down = False
-
     # Per-job records read after the run: shared by the per-VC copies (see ``BaseAdmission.for_queue``)
     shared_across_queues = (
         "recommendation_used", "resize_skipped", "recommended_nodes", "recommendation_source",
@@ -176,8 +173,6 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             new_duration_s = compute_scaled_duration_s(duration_s, gpus, best)
 
         if not skipped and best == gpus:  # the recommendation is the submitted size: nothing changes
-            return gpus, duration_s
-        if self.disallow_resize_down and not skipped and best < gpus:  # mix-fair-gpu-hold: a shrink is held instead
             return gpus, duration_s
         if skipped:
             self._record_skip(idx, gpus, fairest, pending, now, is_backfill, fallback_reason, source)

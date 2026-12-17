@@ -1,4 +1,4 @@
-"""Fair-GPU Job-Count admission policy: fair-gpu whose category weights also penalise crowded categories."""
+"""Fair-GPU Job-Count admission policies: fair-gpu whose category weights also penalise crowded categories."""
 
 from __future__ import annotations
 
@@ -12,10 +12,10 @@ class AdmissionPolicyFairGPUJobCount(AdmissionPolicyFairGPU):
     """Fair-GPU Job-Count (fair-gpu-jobcount): fair-gpu, with the category weights also based on the job count.
 
     fair-gpu weighs a category by its share of the (epsilon-smoothed) percentile queue time of the pending jobs.
-    Here that queue time share is divided by the square of the category's share of the pending jobs, so a category
-    with many jobs in the queue is strongly penalised::
+    Here that queue time share is divided by the category's share of the pending jobs, so a category with many jobs
+    in the queue is penalised::
 
-        weight_c      = wait_share_c / count_share_c ** 2
+        weight_c      = wait_share_c / count_share_c
         wait_share_c  = (percentile_wait_c + epsilon) / (total_percentile_wait + K * epsilon)   (K = categories)
         count_share_c = pending_jobs_c / total_pending_jobs
 
@@ -23,8 +23,10 @@ class AdmissionPolicyFairGPUJobCount(AdmissionPolicyFairGPU):
     else (starvation trigger, candidate sizes, resizing) is fair-gpu's.
     """
 
+    count_share_power = 1  # power of the count share in the weight (fair-gpu-jobcount-square uses 2)
+
     def _update_weights(self, now: float, pending: Sequence[Any]) -> list[float]:
-        """Refresh the weights (wait share over squared job count share); returns the percentile wait per category."""
+        """Refresh the weights (wait share over job count share); returns the percentile wait per category."""
         p90_waits = super()._update_weights(now, pending)  # self.weights = queue time share per category
         counts = [0] * len(self.categories)
         for item in pending:
@@ -33,10 +35,22 @@ class AdmissionPolicyFairGPUJobCount(AdmissionPolicyFairGPU):
         weights = []
         for wait_share, count in zip(self.weights, counts):
             count_share = count / total if total else 0.0
-            weights.append(wait_share / count_share ** 2 if count_share else wait_share)
+            weights.append(wait_share / count_share**self.count_share_power if count_share else wait_share)
         self.weights = weights
         return p90_waits
 
 
+class AdmissionPolicyFairGPUJobCountSquare(AdmissionPolicyFairGPUJobCount):
+    """Fair-GPU Job-Count Square (fair-gpu-jobcount-square): fair-gpu-jobcount with the count share squared.
+
+    A category with many jobs in the queue is penalised more strongly than in fair-gpu-jobcount::
+
+        weight_c = wait_share_c / count_share_c ** 2
+    """
+
+    count_share_power = 2
+
+
 # Aliases
 FairGPUJobCountAdmission = AdmissionPolicyFairGPUJobCount
+FairGPUJobCountSquareAdmission = AdmissionPolicyFairGPUJobCountSquare

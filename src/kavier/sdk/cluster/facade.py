@@ -475,10 +475,9 @@ def schedule(
     :mod:`kavier.sdk.cluster.core.admission`). ``admission="hold"`` (alias ``"job-halt"``) sizes each job like fair-gpu
     (asking ``admission_recommend`` if given) but never resizes it: a job whose size would change (grow or shrink) is
     held back, with its original size, until policy_action_enabled turns False again.
-    ``admission="mix-fair-gpu-hold"`` is fair-gpu where a job it would shrink is instead held back, with its
-    original size, until policy_action_enabled turns False again.
     ``admission="fair-gpu-jobcount"`` is fair-gpu whose category weights are the queue time share divided by the
-    squared share of pending jobs the category holds, penalizing categories with many jobs in the queue.
+    share of pending jobs the category holds, penalizing categories with many jobs in the queue.
+    ``admission="fair-gpu-jobcount-square"`` divides by the squared share instead, penalizing them more strongly.
     ``admission_categories`` is an ordered ``{name: min_gpus}``
     mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is
     ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue time of a category's pending
@@ -594,8 +593,8 @@ def schedule(
         "fair-gpu",
     )
     _jobcount_admissions = (Admission.FAIR_GPU_JOBCOUNT, "fair-gpu-jobcount")
+    _jobcount_square_admissions = (Admission.FAIR_GPU_JOBCOUNT_SQUARE, "fair-gpu-jobcount-square")
     _no_recommender_admissions = (Admission.FAIR_GPU_NO_RECOMMENDER, "fair-gpu-no-recommender")
-    _mix_admissions = (Admission.MIX_FAIR_GPU_HOLD, "mix-fair-gpu-hold")
     _hold_admissions = (
         Admission.POLICY_HOLD,
         Admission.HOLD,
@@ -606,21 +605,25 @@ def schedule(
         "halt",
     )
     _all_sizing_admissions = (
-        *_fair_gpu_admissions, *_jobcount_admissions, *_no_recommender_admissions, *_mix_admissions, *_hold_admissions
+        *_fair_gpu_admissions,
+        *_jobcount_admissions,
+        *_jobcount_square_admissions,
+        *_no_recommender_admissions,
+        *_hold_admissions,
     )
     if admission_recommend is not None and admission not in _all_sizing_admissions:
         raise ValueError(
-            f"admission_recommend needs admission='fair-gpu' (or 'fair-gpu-jobcount', 'fair-gpu-no-recommender', "
-            f"'hold', 'mix-fair-gpu-hold'), got {admission!r}"
+            f"admission_recommend needs admission='fair-gpu' (or 'fair-gpu-jobcount', 'fair-gpu-jobcount-square', "
+            f"'fair-gpu-no-recommender', 'hold'), got {admission!r}"
         )
     admission_policy: _admission.BaseAdmission | None = None
     if admission in _all_sizing_admissions:
         if admission in _jobcount_admissions:
             fair_gpu_class = _admission.AdmissionPolicyFairGPUJobCount
+        elif admission in _jobcount_square_admissions:
+            fair_gpu_class = _admission.AdmissionPolicyFairGPUJobCountSquare
         elif admission in _no_recommender_admissions:
             fair_gpu_class = _admission.AdmissionPolicyFairGPUNoRecommender
-        elif admission in _mix_admissions:
-            fair_gpu_class = _admission.AdmissionPolicyMixFairGPUHold
         elif admission in _hold_admissions:
             fair_gpu_class = _admission.AdmissionPolicyHold
         else:
