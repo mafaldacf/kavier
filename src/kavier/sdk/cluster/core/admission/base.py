@@ -14,7 +14,6 @@ DEFAULT_PERCENTILE = 90.0  # percentile (0-100] of the pending queue time used b
 DEFAULT_BASE_THRESHOLD_S = 10.0  # starvation threshold per GPU of the category's upper bound (s)
 DEFAULT_DOMINANT_SHARE = 0.75  # dominant share of total queue time (at least 75%)
 DEFAULT_OVERTAKEN = 0  # starvation threshold for number of newer jobs started ahead (backfill only)
-DEFAULT_ALPHA = 0.3  # balance: 0.0 = pure Jain fairness, 1.0 = max throughput gain
 
 # name -> minimum GPUs of the category (it ends before the next one's minimum; the last one is unbounded).
 # The first must be 1; order = ascending.

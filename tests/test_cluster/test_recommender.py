@@ -482,7 +482,6 @@ def test_recommend_request_carries_rule_efficiency_floor_and_scheduling_policy_o
         training={"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 1},
         candidates=((1, 0.5), (2, 0.7)),
         max_nodes=1,
-        alpha_throughput=0.3,
         orig_gpus=1,
     )
     sent: list[dict[str, Any]] = []
@@ -505,6 +504,34 @@ def test_recommend_request_carries_rule_efficiency_floor_and_scheduling_policy_o
     assert full["scheduling_policy"] == "fcfs"
 
 
+def test_best_candidate_reads_the_original_throughput_and_reports_no_valid_size(monkeypatch) -> None:
+    from kavier.sdk.cluster.core.recommender import CandidatesRequest
+
+    request = CandidatesRequest(
+        job_id="a.yaml",
+        training={"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 1},
+        candidates=((1, 0.5), (2, 0.7)),
+        max_nodes=1,
+        orig_gpus=2,
+    )
+    client = RecommendationClient("http://127.0.0.1:8765")
+    answer = {"recommended": True, "gpus": 1, "nodes": 1, "throughput": 10.0, "jain_index": 0.5, "throughput_gain": 0.0}
+
+    def answers(body: dict[str, Any]) -> None:
+        monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: body)
+
+    answers({**answer, "orig_throughput": 18.0})
+    assert client.best_candidate(request).orig_throughput == 18.0
+    answers({**answer, "orig_throughput": None})
+    assert client.best_candidate(request).orig_throughput is None
+    answers(answer)  # an older service without the field
+    assert client.best_candidate(request).orig_throughput is None
+    answers({"recommended": False})
+    assert client.best_candidate(request) is None
+    assert client.last_fallback_reason == "no-valid-size"
+    assert client.no_recommendation_count == 1
+
+
 def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) -> None:
     from kavier.sdk.cluster.core.recommender import CandidatesRequest
 
@@ -513,7 +540,6 @@ def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) ->
         training={"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 1},
         candidates=((1, 0.5), (2, 0.7)),
         max_nodes=1,
-        alpha_throughput=0.3,
         orig_gpus=1,
     )
     sent: list[dict[str, Any]] = []

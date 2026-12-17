@@ -32,7 +32,6 @@ class CandidatesRequest:
     training: Mapping[str, Any]
     candidates: tuple[tuple[int, float], ...]  # (gpus, jain_index) of every size the policy weighs, distinct gpus
     max_nodes: int
-    alpha_throughput: float
     orig_gpus: int | None = None  # the job's original GPUs: the service drops the candidates with a worse Jain index than it
 
 
@@ -60,6 +59,7 @@ class BestCandidate:
     throughput_gain: float
     selection_rule: str | None = None  # the service's rule; None when it did not say
     steps: tuple[SelectionStep, ...] = ()  # candidates left after each filter, in order; () when the service sent none
+    orig_throughput: float | None = None  # throughput of the job's original size from the same query (None: unknown)
 
 
 @dataclass(frozen=True)

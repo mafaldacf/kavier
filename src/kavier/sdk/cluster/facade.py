@@ -154,7 +154,7 @@ class JobRecord:
     # >> Admission policy (see ``schedule(admission=...)``); ``gpus`` / ``runtime_s`` are the NEW config
     # --------------------------------------
     resized: bool = False  # True when the admission policy changed this job's GPUs (and duration)
-    resize_skipped: bool = False  # True when the policy wanted to resize but skipped (service had no recommendation)
+    resize_skipped: bool = False  # True when the service had no size or no duration for the job: it is kept unchanged
     halted: bool = False  # True when the admission policy halted this job
     orig_gpus: int = 0  # GPUs before admission (== ``gpus`` when not resized)
     orig_duration_s: float = 0.0  # duration before admission (== ``runtime_s`` when not resized)
@@ -166,7 +166,9 @@ class JobRecord:
     capped_reason: str = ""  # resized jobs: first limit between ``gpus`` and ``target_gpu`` ("none" when reached)
     recommendation_used: bool = False  # resized jobs: True when the size came from the recommendation service
     recommendation_source: str = "none"  # "none" | "file" | "service" | "fallback"
-    recommendation_fallback_reason: str = ""  # "timeout" | "unavailable" | "service-error" | "invalid-answer" | "no-recommendation"
+    # "timeout" | "unavailable" | "service-error" | "invalid-answer"
+    # | "no-recommendation" (no duration from /duration) | "no-valid-size" (no size from /recommend)
+    recommendation_fallback_reason: str = ""
     recommendation_linear_estimate: float | None = None  # the service's linear estimate (est_duration_linear_s)
     jain_index_before: float = 0.0  # resized jobs: weighted Jain index with the job at its original GPU count
     jain_index: float = 0.0  # resized jobs: weighted Jain index with the job at its new GPU count
@@ -437,7 +439,6 @@ def schedule(
     admission_percentile: float | None = None,
     admission_trigger_overtaken: int | None = None,
     admission_trigger_hol_blocked_jobs: int | None = None,
-    admission_alpha: float = _admission.DEFAULT_ALPHA,
     admission_allow_shrink: bool = True,
     enable_queue_snapshots: bool = False,
 ) -> ClusterSimResult:
@@ -649,7 +650,6 @@ def schedule(
             percentile=admission_percentile,
             trigger_overtaken=admission_trigger_overtaken,
             trigger_hol_blocked_jobs=admission_trigger_hol_blocked_jobs,
-            alpha=admission_alpha,
             allow_shrink=admission_allow_shrink,
         )
     else:  # no policy: a passive one that leaves every job unchanged and only records the Jain index

@@ -232,12 +232,6 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         f"the cluster (default: {DEFAULT_MAX_GROWTH_FACTOR})",
     )
     parser.add_argument(
-        "--admission-alpha",
-        type=float,
-        default=0.3,
-        help="fair-gpu: balance between queue fairness (0.0) and normalized throughput gain (1.0) (default: 0.3)",
-    )
-    parser.add_argument(
         "--admission-allow-shrink",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -845,7 +839,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             admission_dominant_share=args.admission_dominant_share,
             admission_percentile=args.admission_percentile,
             admission_max_growth_factor=args.admission_max_growth_factor,
-            admission_alpha=args.admission_alpha,
             admission_allow_shrink=args.admission_allow_shrink,
             admission_trigger_overtaken=args.admission_trigger_overtaken,
             admission_trigger_hol_blocked_jobs=args.admission_trigger_hol_blocked_jobs,

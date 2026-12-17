@@ -7,7 +7,6 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from kavier.sdk.cluster.core.admission.base import (
-    DEFAULT_ALPHA,
     DEFAULT_MAX_GROWTH_FACTOR,
     BaseAdmission,
     Categories,
@@ -20,9 +19,6 @@ from kavier.sdk.cluster.core.admission.base import (
     weighted_jain_per_job,
 )
 from kavier.sdk.cluster.core.admission.base import DEFAULT_BASE_THRESHOLD_S
-
-# TEMP experiment: when True, the policy never shrinks a job; a resize-down keeps the original config.
-TEMP_DISALLOW_RESIZE_DOWN = False
 
 # Total GPU counts the throughput model predicts. Above the largest one the service extrapolates: those sizes keep
 # doubling (64, 128, ...) and are only kept when they are whole nodes (multiples of the node size, DEFAULT_NODE_GPUS
@@ -45,7 +41,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         "recommendation_used", "resize_skipped", "recommended_nodes", "recommendation_source",
         "recommendation_fallback_reason", "recommendation_linear_estimates", "resizes", "jain_index_before",
         "jain_index", "jain_weights", "queue_job_gpus", "target_gpus", "best_gpus", "best_nodes",
-        "capped_reasons", "candidate_throughput", "new_throughput",
+        "capped_reasons", "candidate_throughput", "candidate_orig_throughput", "new_throughput",
     )
 
     def __init__(
@@ -64,7 +60,6 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         percentile: float | None = None,
         trigger_overtaken: int | None = None,
         trigger_hol_blocked_jobs: int | None = None,
-        alpha: float | None = None,
         allow_shrink: bool = True,
     ) -> None:
         super().__init__(
@@ -76,9 +71,6 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             trigger_hol_blocked_jobs=trigger_hol_blocked_jobs,
         )
         self.allow_shrink = allow_shrink  # False: a job never gets fewer GPUs than it asked for
-        self.alpha = DEFAULT_ALPHA if alpha is None else alpha
-        if not 0.0 <= self.alpha <= 1.0:
-            raise ValueError(f"alpha must be in [0.0, 1.0], got {self.alpha}")
         # None = the module default (the matching ``DEFAULT_*`` constant)
         self.max_growth_factor = DEFAULT_MAX_GROWTH_FACTOR if max_growth_factor is None else max_growth_factor
         if self.max_growth_factor != -1 and self.max_growth_factor < 1:
@@ -117,6 +109,11 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         self.observed_gpu_range: tuple[int, int] | None = (min(requested_gpus), max(requested_gpus)) if requested_gpus else None
         # job idx -> (GPU count the service chose, its throughput): sent as ``new_throughput`` to ``/duration``
         self.candidate_throughput: dict[int, tuple[int, float | None]] = {}
+        # job idx -> throughput of the job's original size, from the same /recommend answer: sent as ``orig_throughput``
+        # to ``/duration`` (None = unknown)
+        self.candidate_orig_throughput: dict[int, float | None] = {}
+        # job idx -> why /recommend gave no size for the job, in its latest sizing only (e.g. "no-valid-size")
+        self._no_size_reason: dict[int, str] = {}
         # job idx -> throughput (samples/s) the service gave for the job's new GPU count (resized jobs, when known)
         self.new_throughput: dict[int, float] = {}
 
@@ -164,9 +161,11 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         if self._skips_service(idx, gpus):  # no reason to resize it, or unknown throughput: let it pass unchanged
             return gpus, duration_s
         fairest = self._fairest_gpus_within_limits(idx, gpus, pending)
-        if fairest.gpus == gpus:
+        no_size_reason = self._no_size_reason.get(idx)
+        if no_size_reason is not None:  # /recommend gave no size: the job keeps what it asked for (recorded as skipped)
+            self._record_skip(idx, gpus, fairest, pending, now, is_backfill, no_size_reason)
             return gpus, duration_s
-        if TEMP_DISALLOW_RESIZE_DOWN and fairest.gpus < gpus:  # TEMP experiment: keep the original config
+        if fairest.gpus == gpus:
             return gpus, duration_s
         best, best_score = fairest.gpus, fairest.jain_index  # may be replaced below by a recommendation
 
@@ -181,19 +180,14 @@ class AdmissionPolicyFairGPU(BaseAdmission):
 
         if not skipped and best == gpus:  # the recommendation is the submitted size: nothing changes
             return gpus, duration_s
-        if (TEMP_DISALLOW_RESIZE_DOWN or self.disallow_resize_down) and not skipped and best < gpus:  # TEMP experiment: keep the original config
+        if self.disallow_resize_down and not skipped and best < gpus:  # mix-fair-gpu-hold: a shrink is held instead
+            return gpus, duration_s
+        if skipped:
+            self._record_skip(idx, gpus, fairest, pending, now, is_backfill, fallback_reason, source)
             return gpus, duration_s
         self.target_gpus[idx] = fairest.target
         self.best_gpus[idx] = fairest.gpus
         self.best_nodes[idx] = fairest.nodes
-        if skipped:
-            self.resize_skipped.add(idx)
-            self.recommendation_source[idx] = source
-            self.recommendation_fallback_reason[idx] = fallback_reason
-            self.jain_index_before[idx] = self._jain_with(pending, gpus)
-            self.jain_weights[idx] = {name: w for name, w in zip(self.categories.names, self.weights) if w > 0}
-            self.queue_job_gpus[idx] = self._queue_snapshot(now, pending, is_backfill)
-            return gpus, duration_s
         self._record_resize(
             idx,
             Resize(gpus, duration_s, best, new_duration_s),
@@ -285,6 +279,9 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         capacities = self.node_capacities or ([self.cluster_capacity_gpus] if self.cluster_capacity_gpus else [best])
         target_gpus = best
         target_nodes = self.nodes_after_admit(idx, orig_nodes, best, capacities)
+        # Send both or neither: the new duration scales with their ratio, so both must come from the same answer
+        new_throughput = self._service_throughput(idx, best)
+        orig_throughput = self._service_orig_throughput(idx) if new_throughput is not None else None
 
         request = RecommendationRequest(
             job_id=job_id,
@@ -296,7 +293,8 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             train_runtime_s=train_runtime_s,
             duration_s=duration_s,
             training_time_s=training_time_s,
-            new_throughput=self._service_throughput(idx, best),
+            new_throughput=new_throughput,
+            orig_throughput=orig_throughput,
         )
 
         memo_key = (
@@ -309,6 +307,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             request.target_gpus,
             request.target_nodes,
             request.new_throughput,
+            request.orig_throughput,
             tuple(sorted((k, v) for k, v in request.training.items() if v is not None)),
         )
 
@@ -338,23 +337,22 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         gpus: int,
         candidates: Sequence[int],
         pending: Sequence[Any],
-        alpha: float = DEFAULT_ALPHA,
         use_service: bool = False,
     ) -> tuple[int, list[FairnessCandidates]]:
-        """The candidate GPU size that maximises (1 - alpha) * Jain + alpha * throughput_gain, best first.
+        """The GPU size the policy picks among ``candidates``, and every candidate (the pick first).
 
-        With ``use_service`` the recommendation service picks it (``POST /recommend``: it knows the throughputs).
-        Without the service (or when it has no answer) the throughput gain is 0, so the fairest size wins.
+        With ``use_service`` the recommendation service picks it (``POST /recommend``: it knows the throughputs and
+        applies its own tolerance). Without the service (or when it has no answer) the fairest size wins.
         """
         spec_nodes = int(self.job_specs.get(idx, {}).get("nodes", 1))
         capacities = self.node_capacities or ([self.cluster_capacity_gpus] if self.cluster_capacity_gpus else [gpus])
 
         jain_scores = {g: self._jain_with(pending, g) for g in candidates}
-        scored = [(g, (1.0 - alpha) * jain_scores[g]) for g in candidates]
+        scored = [(g, jain_scores[g]) for g in candidates]
         scored.sort(key=lambda s: (-round(s[1], 12), abs(s[0] - gpus), s[0]))
 
         ask_service = use_service and not self._skips_service(idx, gpus)
-        chosen = self._service_best_candidate(idx, jain_scores, len(capacities), alpha, gpus) if ask_service else None
+        chosen = self._service_best_candidate(idx, jain_scores, len(capacities), gpus) if ask_service else None
         if chosen is not None and chosen in jain_scores:
             scored.sort(key=lambda s: s[0] != chosen)  # stable: the service's pick first
         target = scored[0][0]
@@ -370,11 +368,13 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         return client if hasattr(client, "best_candidate") else None
 
     def _service_best_candidate(
-        self, idx: int, jain_scores: Mapping[int, float], max_nodes: int, alpha: float, orig_gpus: int | None = None
+        self, idx: int, jain_scores: Mapping[int, float], max_nodes: int, orig_gpus: int | None = None
     ) -> int | None:
-        """GPU count the service picks among ``jain_scores`` (``POST /recommend``); None without an answer.
+        """GPU count the service picks among ``jain_scores`` (``POST /recommend``); None when it is not asked.
 
         ``orig_gpus`` is the job's requested size: the service drops the candidates with a worse Jain index than it.
+        When the service is asked but gives no size (no valid one, or no answer), the job keeps ``orig_gpus``, never a
+        size the service did not check (e.g. one below the job's minimum GPUs). The reason goes to ``_no_size_reason``.
         """
         from kavier.sdk.cluster.core.recommender import CandidatesRequest
 
@@ -389,19 +389,27 @@ class AdmissionPolicyFairGPU(BaseAdmission):
                 training=training,
                 candidates=tuple(jain_scores.items()),
                 max_nodes=max_nodes,
-                alpha_throughput=alpha,
                 orig_gpus=orig_gpus,
             )
         )
         if best is None:
-            return None
+            if orig_gpus is None:
+                return None
+            self._no_size_reason[idx] = getattr(client, "last_fallback_reason", None) or "no-valid-size"
+            return orig_gpus
         self.candidate_throughput[idx] = (best.gpus, best.throughput)
+        self.candidate_orig_throughput[idx] = best.orig_throughput
         return best.gpus
 
     def _service_throughput(self, idx: int, gpus: int) -> float | None:
         """Throughput the service gave for ``gpus`` GPUs of job ``idx`` when it chose that size."""
         gpus_and_throughput = self.candidate_throughput.get(idx)
         return gpus_and_throughput[1] if gpus_and_throughput and gpus_and_throughput[0] == gpus else None
+
+    def _service_orig_throughput(self, idx: int) -> float | None:
+        """Throughput the service gave for the original size of job ``idx`` in its latest answer (None: unknown)."""
+        value = self.candidate_orig_throughput.get(idx)
+        return value if value is not None and value > 0 else None
 
     def _candidate_gpus(self, gpus: int, low: int, high: int) -> list[int]:
         """The sizes within ``[low, high]`` the policy weighs for a ``gpus``-GPU job.
@@ -434,22 +442,23 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             raise ValueError("cluster_capacity_gpus must be set")
         if gpus > self.cluster_capacity_gpus:
             raise ValueError(f"job GPUs ({gpus}) exceed cluster capacity ({self.cluster_capacity_gpus})")
+        self._no_size_reason.pop(idx, None)  # set again below if the service gives no size this time
 
         floor = self._floor(idx, gpus)
         ceiling = self._ceiling(gpus)
 
         if self.max_growth_factor == -1:
             target, targets = self.argmax_fairness_and_throughput(
-                idx, gpus, self._candidate_gpus(gpus, floor, ceiling), pending, alpha=self.alpha, use_service=True
+                idx, gpus, self._candidate_gpus(gpus, floor, ceiling), pending, use_service=True
             )
             best, best_nodes, best_score = targets[0].gpus, targets[0].nodes, targets[0].jain_index
             return FairestGpus(best, best_score, best_nodes, target, targets)
 
         target, _ = self.argmax_fairness_and_throughput(
-            idx, gpus, self._candidate_gpus(gpus, 1, self.cluster_capacity_gpus), pending, alpha=self.alpha
+            idx, gpus, self._candidate_gpus(gpus, 1, self.cluster_capacity_gpus), pending
         )
         _, targets = self.argmax_fairness_and_throughput(
-            idx, gpus, self._candidate_gpus(gpus, floor, ceiling), pending, alpha=self.alpha, use_service=True
+            idx, gpus, self._candidate_gpus(gpus, floor, ceiling), pending, use_service=True
         )
         best, best_nodes, best_score = targets[0].gpus, targets[0].nodes, targets[0].jain_index
         return FairestGpus(best, best_score, best_nodes, target, targets)
@@ -463,6 +472,28 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         if new_duration_s is None:
             new_duration_s = compute_scaled_duration_s(duration_s, gpus, new_gpus)
         return new_gpus, new_duration_s, self._jain_with(pending, new_gpus)
+
+    def _record_skip(
+        self,
+        idx: int,
+        gpus: int,
+        fairest: FairestGpus,
+        pending: Sequence[Any],
+        now: float,
+        is_backfill: bool,
+        reason: str,
+        source: str = "fallback",
+    ) -> None:
+        """Remember that job ``idx`` kept its ``gpus`` because the service had no answer (for the details JSON)."""
+        self.target_gpus[idx] = fairest.target
+        self.best_gpus[idx] = fairest.gpus
+        self.best_nodes[idx] = fairest.nodes
+        self.resize_skipped.add(idx)
+        self.recommendation_source[idx] = source
+        self.recommendation_fallback_reason[idx] = reason
+        self.jain_index_before[idx] = self._jain_with(pending, gpus)
+        self.jain_weights[idx] = {name: w for name, w in zip(self.categories.names, self.weights) if w > 0}
+        self.queue_job_gpus[idx] = self._queue_snapshot(now, pending, is_backfill)
 
     def _record_resize(
         self,
@@ -478,6 +509,9 @@ class AdmissionPolicyFairGPU(BaseAdmission):
     ) -> None:
         """Remember how and why job ``idx`` was resized (for the job records and the details JSON)."""
         self.resizes[idx] = resize
+        # A later sizing of the job (e.g. after it was held) may succeed where an earlier one was skipped
+        self.resize_skipped.discard(idx)
+        self.recommendation_fallback_reason.pop(idx, None)
         self.jain_index_before[idx] = self._jain_with(pending, resize.orig_gpus)
         self.jain_index[idx] = self._jain_with(pending, resize.new_gpus)
         self.jain_weights[idx] = {name: w for name, w in zip(self.categories.names, self.weights) if w > 0}

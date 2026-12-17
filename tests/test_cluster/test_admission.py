@@ -19,7 +19,6 @@ from kavier.sdk.cluster.core import admission as admission_module
 from kavier.sdk.cluster.core.admission import base as _admission_base
 from kavier.sdk.cluster.core.admission import fair_gpu as _admission_fair_gpu
 from kavier.sdk.cluster.core.admission import (
-    DEFAULT_ALPHA,
     DEFAULT_CATEGORIES,
     DEFAULT_OVERTAKEN,
     AdmissionPolicyFairGPU,
@@ -919,6 +918,87 @@ def test_service_recommendation_none_skips_resize() -> None:
     assert policy.recommendation_source[0] == "fallback"
     assert policy.recommendation_fallback_reason[0] == "no-recommendation"
 
+
+class _SizingClient:
+    """A recommendation client without HTTP: /recommend answers ``best`` (None: no valid size), /duration a duration."""
+
+    def __init__(self, best: object | None) -> None:
+        self.best = best
+        self.last_fallback_reason: str | None = None
+        self.duration_requests: list = []
+
+    def best_candidate(self, request: object) -> object | None:
+        self.last_fallback_reason = None if self.best is not None else "no-valid-size"
+        return self.best
+
+    def recommend(self, request):  # noqa: ANN001, ANN201
+        from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+
+        self.duration_requests.append(request)
+        return ServiceRecommendation(gpus=request.target_gpus, nodes=1, duration_s=321.0)
+
+
+def _policy_with_sizing_client(client: _SizingClient) -> AdmissionPolicyFairGPU:
+    policy = _on([1 / 3, 1 / 3, 1 / 3])
+    policy.cluster_capacity_gpus = 64
+    policy.service_recommend_fn = client.recommend
+    policy.job_specs = {0: _valid_job_spec("j0", 20, 1, 100.0)}
+    return policy
+
+
+@pytest.mark.parametrize(
+    ("throughput", "orig_throughput", "sent"),
+    [
+        (12.5, 40.0, 40.0),  # both known: both go to /duration
+        (12.5, None, None),  # the original's is unknown: /duration looks it up
+        (None, 40.0, None),  # the new size's is unknown: /duration looks up both, so they come from the same values
+    ],
+)
+def test_duration_request_carries_the_original_throughput_from_the_same_recommend_answer(
+    throughput: float | None, orig_throughput: float | None, sent: float | None
+) -> None:
+    from kavier.sdk.cluster.core.recommender import BestCandidate
+
+    client = _SizingClient(BestCandidate(4, 1, throughput, 0.9, 0.0, orig_throughput=orig_throughput))
+    policy = _policy_with_sizing_client(client)
+    assert _admit_job0(policy) == (4, 321.0)
+    (request,) = client.duration_requests
+    assert (request.target_gpus, request.new_throughput, request.orig_throughput) == (4, throughput, sent)
+
+
+def test_no_valid_size_from_recommend_keeps_the_job_and_records_the_skip() -> None:
+    from kavier.sdk.cluster.core.recommender import BestCandidate
+
+    # The service checks the sizes (e.g. against the job's minimum GPUs) and finds none valid: the job keeps its 20 GPUs
+    # instead of the fairest size, and /duration is never asked.
+    client = _SizingClient(None)
+    policy = _policy_with_sizing_client(client)
+    assert _admit_job0(policy) == (20, 100.0)
+    assert client.duration_requests == []
+    assert policy.resizes == {}
+    assert policy.resize_skipped == {0}
+    assert policy.recommendation_source[0] == "fallback"
+    assert policy.recommendation_fallback_reason[0] == "no-valid-size"
+    assert [queued[1] for queued in policy.queue_job_gpus[0]] == [8]  # the queue is recorded for the details JSON
+    # The next sizing of the job starts clean: with an answer it is resized as usual
+    client.best = BestCandidate(4, 1, 12.5, 0.9, 0.0)
+    assert _admit_job0(policy) == (4, 321.0)
+    assert policy.resize_skipped == set() and 0 not in policy.recommendation_fallback_reason
+
+
+def test_hold_does_not_hold_a_job_the_service_has_no_size_for() -> None:
+    client = _SizingClient(None)
+    policy = AdmissionPolicyHold(
+        base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=64, service_recommend_fn=client.recommend
+    )
+    policy.job_specs = {0: _valid_job_spec("j0", 20, 1, 100.0)}
+    policy.policy_action_enabled = True
+    policy.weights = [1 / 3, 1 / 3, 1 / 3]
+    policy._queue_at_check = [(8, 0.0)]
+    assert policy.should_halt(0, 20) is False
+    assert client.duration_requests == []
+
+
 def _hold_policy_with_service(answer_gpus: int | None, calls: list) -> AdmissionPolicyHold:
     from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
 
@@ -1155,7 +1235,6 @@ def test_cli_with_recommender_service(
         assert d["admission_policy"]["duration"]["new_duration_s"] == 350.0
         # What the simulator sent to the service: training_time_seconds next to train_runtime and duration_s
         assert len(candidates) >= 1  # the service chose the size among the candidates
-        assert candidates[0]["alpha_throughput"] == 0.3
         assert all(set(c) == {"gpus", "jain_index"} for c in candidates[0]["candidates"])
         assert len(received) == 1
         assert received[0]["new_throughput"] == 12.5  # the throughput of the chosen size goes on to /duration
@@ -1299,7 +1378,16 @@ def test_cli_selection_rule_needs_the_recommender_url(tmp_path: Path) -> None:
     assert "need --admission-recommender-url" in proc.stderr
 
 
-def test_cli_with_recommender_service_fallback(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("recommend_answer", "on_error", "reason"),
+    [
+        (None, "fallback", "service-error"),  # POST /recommend fails (HTTP 500)
+        ({"recommended": False}, "fail", "no-valid-size"),  # POST /recommend has no valid size for the job
+    ],
+)
+def test_cli_with_recommender_service_fallback(
+    tmp_path: Path, recommend_answer: dict | None, on_error: str, reason: str
+) -> None:
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -1314,7 +1402,13 @@ def test_cli_with_recommender_service_fallback(tmp_path: Path) -> None:
             else:
                 self.send_response(404); self.end_headers()
         def do_POST(self):
-            if self.path in ("/recommend", "/duration"):
+            if self.path == "/recommend" and recommend_answer is not None:
+                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"job_id": req["job_id"], **recommend_answer}).encode("utf-8"))
+            elif self.path in ("/recommend", "/duration"):
                 self.send_response(500)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -1339,24 +1433,30 @@ def test_cli_with_recommender_service_fallback(tmp_path: Path) -> None:
         proc = _run_cli([
             "--jobs", str(jobs), *_COMMON, "--admission-policy", "fair-gpu", "--admission-base-threshold-s", "10",
             "--admission-recommender-url", f"http://127.0.0.1:{port}",
-            "--admission-recommender-on-error", "fallback",
+            "--admission-recommender-on-error", on_error,
             "--out", str(out),
         ])
         assert proc.returncode == 0, proc.stderr
         summary = json.loads(proc.stdout[proc.stdout.index("{") :])
         assert summary["admission"] == "fair-gpu"
         assert summary["recommender"] == "service"
-        assert summary["recommender_requests"] == 2  # POST /recommend and POST /duration both fail
+        # Only POST /recommend: with no size from it, the job keeps its size and /duration is never asked
+        assert summary["recommender_requests"] == 1
         assert summary["recommender_answered"] == 0
-        assert summary["recommender_fallbacks"]["service-error"] == 2
+        assert summary["recommender_fallbacks"]["service-error"] == (1 if recommend_answer is None else 0)
+        assert summary["recommender_no_recommendation"] == (0 if recommend_answer is None else 1)
+
+        assert summary["n_resized"] == 0
+        assert _rows(out)["late"]["gpus"] == "4"  # the job runs with the size it asked for
 
         details = json.loads((tmp_path / "out-summary-fair-gpu-details.json").read_text())
         assert len(details) == 1
         d = details[0]
+        assert d["job_id"] == "late" and d["resources"]["gpus"] == 4
         assert "recommendation_used" not in d["admission_policy"]
         assert d["admission_policy"]["recommendation_source"] == "fallback"
-        assert d["admission_policy"]["recommendation_fallback_reason"] == "service-error"
-        # Service had no recommendation: job is skipped (kept unchanged), no new_* fields
+        assert d["admission_policy"]["recommendation_fallback_reason"] == reason
+        # Service had no size: job is skipped (kept unchanged), no new_* fields
         assert d["admission_policy"]["skipped"] is True
         assert "new_gpus" not in d["admission_policy"]
         assert "new_duration_s" not in d["admission_policy"]

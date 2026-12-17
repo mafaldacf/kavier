@@ -36,7 +36,6 @@ becomes false again instead of being resized down. Jobs fair-gpu grows or keeps 
 """
 
 from kavier.sdk.cluster.core.admission.base import (
-    DEFAULT_ALPHA,
     DEFAULT_BASE_THRESHOLD_S,
     DEFAULT_CATEGORIES,
     DEFAULT_DOMINANT_SHARE,
@@ -85,7 +84,6 @@ from kavier.sdk.cluster.core.admission.mix_fair_gpu_hold import (
 
 __all__ = [
     # constants
-    "DEFAULT_ALPHA",
     "DEFAULT_BASE_THRESHOLD_S",
     "DEFAULT_CATEGORIES",
     "DEFAULT_DOMINANT_SHARE",

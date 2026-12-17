@@ -234,7 +234,6 @@ class RecommendationClient:
             "training": training_payload,
             "candidates": [{"gpus": g, "jain_index": j} for g, j in request.candidates],
             "max_nodes": request.max_nodes,
-            "alpha_throughput": request.alpha_throughput,
         }
         if request.orig_gpus is not None:
             payload["orig_gpus"] = request.orig_gpus
@@ -316,8 +315,9 @@ class RecommendationClient:
         if not isinstance(recommended, bool):
             return self._handle_recoverable_error("invalid-answer", "'recommended' field must be a boolean", job_id)
         if not recommended:
+            # No candidate size is valid for the job (e.g. all are below its minimum GPUs)
             self.no_recommendation_count += 1
-            self.last_fallback_reason = "no-recommendation"
+            self.last_fallback_reason = "no-valid-size"
             return None
 
         def number(key: str, nullable: bool = False) -> float | None:
@@ -335,6 +335,7 @@ class RecommendationClient:
             if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes < 1:
                 raise ValueError(f"invalid 'nodes': {nodes!r}")
             throughput = number("throughput", nullable=True)
+            orig_throughput = number("orig_throughput", nullable=True)  # absent from older services: None
             jain_index = number("jain_index")
             throughput_gain = number("throughput_gain")
             selection_rule = data.get("selection_rule")
@@ -345,7 +346,8 @@ class RecommendationClient:
             return self._handle_recoverable_error("invalid-answer", str(exc), job_id)
         self.answered_count += 1
         return BestCandidate(
-            gpus, nodes, throughput, jain_index, throughput_gain, selection_rule, steps  # type: ignore[arg-type]
+            gpus, nodes, throughput, jain_index, throughput_gain, selection_rule, steps,  # type: ignore[arg-type]
+            orig_throughput=orig_throughput,
         )
 
     @staticmethod
