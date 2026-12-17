@@ -7,6 +7,7 @@ import math
 from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any, NamedTuple
 
 DEFAULT_MAX_GROWTH_FACTOR = -1  # max growth factor (-1 = only cluster capacity)
@@ -154,26 +155,49 @@ def weighted_jain_per_job(
 
     share_j = pending_gpus_j / weight_{c(j)}
     Jain = (sum(shares))^2 / (N * sum(shares^2))
-    """
-    all_gpus: list[int] = []
-    for item in pending_jobs:
-        if isinstance(item, (tuple, list)):
-            all_gpus.append(item[0])
-        else:
-            all_gpus.append(item)
-    all_gpus.append(candidate_gpus)
 
-    shares: list[float] = []
-    for g in all_gpus:
-        w = weights[categories.index(g)] if weights else 1.0
-        shares.append(g / w if w > 0 else g / 1e-12)
-    n = len(shares)
-    if n == 0:
-        return 1.0
-    sum_shares = sum(shares)
-    sum_squares = sum(s * s for s in shares)
+    To score many candidate sizes against the same queue, call :func:`queue_shares` once and
+    :func:`jain_with_candidate` per size instead: the result is the same float.
+    """
+    return jain_with_candidate(queue_shares(pending_jobs, weights, categories), candidate_gpus, weights, categories)
+
+
+class QueueShares(NamedTuple):
+    """The shares of the pending jobs and their squares, in queue order."""
+
+    shares: list[float]
+    squares: list[float]
+
+
+def _job_share(gpus: int, weights: Sequence[float], categories: Categories) -> float:
+    """``gpus`` over the weight of its category (1.0 without weights, and a near-0 weight for weight 0)."""
+    w = weights[categories.index(gpus)] if weights else 1.0
+    return gpus / w if w > 0 else gpus / 1e-12
+
+
+def queue_shares(pending_jobs: Sequence[Any], weights: Sequence[float], categories: Categories) -> QueueShares:
+    """The queue's part of :func:`weighted_jain_per_job`, which is the same for every candidate size.
+
+    A pending item is ``(gpus, ...)`` or a plain GPU count.
+    """
+    shares = [
+        _job_share(item[0] if isinstance(item, (tuple, list)) else item, weights, categories) for item in pending_jobs
+    ]
+    return QueueShares(shares, [s * s for s in shares])
+
+
+def jain_with_candidate(
+    queue: QueueShares, candidate_gpus: int, weights: Sequence[float], categories: Categories
+) -> float:
+    """:func:`weighted_jain_per_job` from the queue's part (:func:`queue_shares`) and one candidate size."""
+    share = _job_share(candidate_gpus, weights, categories)
+    # Built-in sum() over the same values in the same order as one list of all shares. Since Python 3.12 sum() is
+    # compensated, so "sum of the queue + share" could round differently.
+    sum_shares = sum(chain(queue.shares, (share,)))
+    sum_squares = sum(chain(queue.squares, (share * share,)))
     if sum_squares == 0:
         return 1.0
+    n = len(queue.shares) + 1
     return min(1.0, (sum_shares ** 2) / (n * sum_squares))  # rounding can give 1.0000000000000002
 
 

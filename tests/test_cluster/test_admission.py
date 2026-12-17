@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import json
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -126,6 +127,35 @@ def test_weighted_jain_per_job() -> None:
     assert weighted_jain_per_job([], 4, [0.1, 0.1, 0.8], SML) == pytest.approx(1.0)
     # Shares 80 and 30 -> (110)^2 / (2 * (6400 + 900)) = 12100 / 14600 ≈ 0.828767
     assert weighted_jain_per_job([(8, 0.0)], 24, [0.1, 0.1, 0.8], SML) == pytest.approx(12100 / 14600)
+
+
+def _jain_per_job_in_one_list(pending_jobs, candidate_gpus, weights, categories) -> float:
+    """The formula from before the queue's part was split out: all shares in one list, summed with sum()."""
+    gpus = [item[0] if isinstance(item, (tuple, list)) else item for item in pending_jobs] + [candidate_gpus]
+    shares = []
+    for g in gpus:
+        w = weights[categories.index(g)] if weights else 1.0
+        shares.append(g / w if w > 0 else g / 1e-12)
+    sum_squares = sum(s * s for s in shares)
+    if sum_squares == 0:
+        return 1.0
+    return min(1.0, sum(shares) ** 2 / (len(shares) * sum_squares))
+
+
+def test_jain_from_the_queue_part_is_the_same_float_as_one_list_of_all_shares() -> None:
+    # Exact equality, not approx: the policy's choices and the details JSON must not change. sum() is compensated
+    # since Python 3.12, so "sum of the queue + the size's share" would round differently in about 15% of cases.
+    rng = random.Random(0)
+    for _ in range(300):
+        weights = rng.choice([[], [0.0, 0.3, 0.7], [rng.random() for _ in range(3)]])  # empty, a 0 weight, random
+        pending = [  # tuples and plain ints, CPU-only jobs (0 GPUs) included
+            rng.choice([rng.randint(0, 40), (rng.randint(0, 40), 0.0)]) for _ in range(rng.randint(0, 200))
+        ]
+        queue = _admission_base.queue_shares(pending, weights, SML)
+        for gpus in (0, 1, 2, 3, 8, 16, 32, 64):
+            expected = _jain_per_job_in_one_list(pending, gpus, weights, SML)
+            assert weighted_jain_per_job(pending, gpus, weights, SML) == expected
+            assert _admission_base.jain_with_candidate(queue, gpus, weights, SML) == expected
 
 
 # ---------------------------------------------------------------- weights

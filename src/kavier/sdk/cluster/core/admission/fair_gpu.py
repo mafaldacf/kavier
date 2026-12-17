@@ -15,6 +15,8 @@ from kavier.sdk.cluster.core.admission.base import (
     Resize,
     _fits_evenly,
     compute_scaled_duration_s,
+    jain_with_candidate,
+    queue_shares,
     resized_nodes,
     weighted_jain_per_job,
 )
@@ -342,7 +344,8 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         spec_nodes = int(self.job_specs.get(idx, {}).get("nodes", 1))
         capacities = self.node_capacities or ([self.cluster_capacity_gpus] if self.cluster_capacity_gpus else [gpus])
 
-        jain_scores = {g: self._jain_with(pending, g) for g in candidates}
+        queue = queue_shares(pending, self.weights, self.categories)  # the same for every size: computed once
+        jain_scores = {g: jain_with_candidate(queue, g, self.weights, self.categories) for g in candidates}
         scored = [(g, jain_scores[g]) for g in candidates]
         scored.sort(key=lambda s: (-round(s[1], 12), abs(s[0] - gpus), s[0]))
 
