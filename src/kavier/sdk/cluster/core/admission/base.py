@@ -94,7 +94,7 @@ class FairnessCandidates:
 class FairestGpus(NamedTuple):
     """The GPU counts the policy weighed for a job, ordered by the weighted Jain index they would give."""
 
-    gpus: int  # the count the policy picks under its limits (growth cap, ``min_gpus``)
+    gpus: int  # the count the policy picks under its limits (growth cap, no shrink)
     jain_index: float  # Jain index of ``gpus``
     nodes: int  # nodes the policy gives the job at ``gpus``
     target: int  # the best count if nothing limited the job (only the cluster capacity)
@@ -104,7 +104,7 @@ class FairestGpus(NamedTuple):
 class Recommendation(NamedTuple):
     """A recommended size for a job, made for the GPU count ``target_gpu`` the policy picked under its limits."""
 
-    target_gpu: int  # the policy's constrained choice (growth cap, min_gpus) the recommendation was made for
+    target_gpu: int  # the policy's constrained choice (growth cap, no shrink) the recommendation was made for
     gpus: int  # recommended total GPUs
     duration_s: float | None  # recommended duration (None: rescale linearly)
     nodes: int | None = None  # recommended node count (None: the policy's own rule, see ``resized_nodes``)

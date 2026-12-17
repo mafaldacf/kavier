@@ -20,11 +20,6 @@ from kavier.sdk.cluster.core.admission.base import (
 )
 from kavier.sdk.cluster.core.admission.base import DEFAULT_BASE_THRESHOLD_S
 
-# Total GPU counts the throughput model predicts. Above the largest one the service extrapolates: those sizes keep
-# doubling (64, 128, ...) and are only kept when they are whole nodes (multiples of the node size, DEFAULT_NODE_GPUS
-# without node capacities).
-MODEL_GPU_COUNTS = (1, 2, 4, 8, 16, 32)
-DEFAULT_NODE_GPUS = 8
 
 # Trace columns the recommendation service needs to estimate the throughput of a job
 TRAINING_COLUMNS = ("metadata.model_name", "metadata.method", "metadata.tokens_per_sample", "metadata.batch_size")
@@ -48,7 +43,6 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         self,
         base_threshold_s: float = DEFAULT_BASE_THRESHOLD_S,
         categories: Categories | None = None,
-        min_gpus: Mapping[int, int] | None = None,
         cluster_capacity_gpus: int | None = None,
         service_recommend_fn: Callable[[Any], Any] | None = None,
         job_specs: Mapping[int, Mapping[str, Any]] | None = None,
@@ -75,7 +69,6 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         self.max_growth_factor = DEFAULT_MAX_GROWTH_FACTOR if max_growth_factor is None else max_growth_factor
         if self.max_growth_factor != -1 and self.max_growth_factor < 1:
             raise ValueError(f"max_growth_factor must be -1 (no limit) or >= 1, got {self.max_growth_factor}")
-        self.min_gpus: Mapping[int, int] = min_gpus or {}  # job idx -> fewest GPUs that avoid OOM (known jobs only)
         # Online dynamic recommendation callback (Request -> Recommendation | None)
         self.service_recommend_fn: Callable[[Any], Any] | None = service_recommend_fn or recommend_fn or recommend
         self.job_specs: Mapping[int, Mapping[str, Any]] = job_specs or {}
@@ -104,9 +97,11 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         self.best_nodes: dict[int, int] = {}  # job idx -> nodes the policy gives the job at ``best_gpus`` (resized jobs)
         self.capped_reasons: dict[int, str] = {}  # job idx -> what kept the job from its target (resized jobs)
         self._request_memo: dict[Any, tuple[Any | None, str, str]] = {}
-        # fewest / most GPUs requested across all jobs: bounds the candidate sizes sent to the service (None = unknown)
+        # most GPUs any job in the trace asks for, the largest candidate size
         requested_gpus = [int(s["gpus"]) for s in self.job_specs.values() if s.get("gpus") is not None]
-        self.observed_gpu_range: tuple[int, int] | None = (min(requested_gpus), max(requested_gpus)) if requested_gpus else None
+        if not requested_gpus:
+            raise ValueError("job_specs must give the GPUs of at least one job (the largest is the top candidate size)")
+        self.max_requested_gpus: int = max(requested_gpus)
         # job idx -> (GPU count the service chose, its throughput): sent as ``new_throughput`` to ``/duration``
         self.candidate_throughput: dict[int, tuple[int, float | None]] = {}
         # job idx -> throughput of the job's original size, from the same /recommend answer: sent as ``orig_throughput``
@@ -148,8 +143,8 @@ class AdmissionPolicyFairGPU(BaseAdmission):
 
         ``pending`` is ``(gpus, submit_s[, overtaken])`` of the jobs already queued, ``running`` the GPU count of
         each running job. ``feasible`` is accepted for the callers' sake but ignored: the cluster size and
-        the job's VC quota do not cap the choice. A changed job is recorded in :attr:`resizes`. A job with
-        an entry in :attr:`min_gpus` is never shrunk below it; one without may shrink down to 1 GPU.
+        the job's VC quota do not cap the choice. A changed job is recorded in :attr:`resizes`. A job may
+        shrink down to 1 GPU, unless ``allow_shrink`` is off.
         A job with 0 GPUs, of 0 seconds or with empty training metadata is never resized (see :meth:`_skips_service`).
         """
         if is_backfill:
@@ -411,30 +406,14 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         value = self.candidate_orig_throughput.get(idx)
         return value if value is not None and value > 0 else None
 
-    def _candidate_gpus(self, gpus: int, low: int, high: int) -> list[int]:
-        """The sizes within ``[low, high]`` the policy weighs for a ``gpus``-GPU job.
+    def _candidate_gpus(self, gpus: int) -> list[int]:
+        """The sizes the policy weighs for a ``gpus``-GPU job, with or without a recommender service.
 
-        Without a recommendation service that can choose among candidates, every size (there is no throughput model to
-        restrict them). With it: the model's GPU counts (powers of two), the powers of two above the largest of them that
-        are whole nodes (64, 128, ...), and the requested size itself (so the job can always keep what it asked for).
-        Sizes in between (e.g. 14 or 40 GPUs) are left out: the model would give them the throughput of the next smaller
-        size (or a straight-line extrapolation above it), so the job would hold more GPUs for little or no real gain.
-        The sizes sent to the service also stay between the fewest and the most GPUs requested by any job.
+        Powers of two from 1 up to the most GPUs any job in the trace asks for. ``gpus`` itself is always added, so
+        the job can keep its request even when it is not a power of two.
         """
-        if self._service_client() is None:
-            return list(range(low, high + 1))
-        if self.observed_gpu_range is not None:
-            low, high = max(low, self.observed_gpu_range[0]), min(high, self.observed_gpu_range[1])
-        node_gpus = max(self.node_capacities, default=DEFAULT_NODE_GPUS)
-        above_model = []
-        g = MODEL_GPU_COUNTS[-1] * 2
-        while g <= high:
-            if g % node_gpus == 0:
-                above_model.append(g)
-            g *= 2
-        sizes = {g for g in (*MODEL_GPU_COUNTS, *above_model) if low <= g <= high}
-        sizes.add(gpus)
-        return sorted(sizes)
+        sizes = {2**k for k in range(self.max_requested_gpus.bit_length())}  # 1, 2, 4, ... up to the largest request
+        return sorted(sizes | {gpus})
 
     def _fairest_gpus_within_limits(self, idx: int, gpus: int, pending: Sequence[Any]) -> FairestGpus:
         """The GPU count the policy picks for job ``idx`` within its limits, with the options behind that choice."""
@@ -444,24 +423,18 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             raise ValueError(f"job GPUs ({gpus}) exceed cluster capacity ({self.cluster_capacity_gpus})")
         self._no_size_reason.pop(idx, None)  # set again below if the service gives no size this time
 
-        floor = self._floor(idx, gpus)
-        ceiling = self._ceiling(gpus)
-
+        candidates = self._candidate_gpus(gpus)
+        floor, ceiling = self._floor(idx, gpus), self._ceiling(gpus)
+        allowed = [g for g in candidates if floor <= g <= ceiling]  # the job's limits (no shrink, growth cap)
         if self.max_growth_factor == -1:
-            target, targets = self.argmax_fairness_and_throughput(
-                idx, gpus, self._candidate_gpus(gpus, floor, ceiling), pending, use_service=True
-            )
-            best, best_nodes, best_score = targets[0].gpus, targets[0].nodes, targets[0].jain_index
-            return FairestGpus(best, best_score, best_nodes, target, targets)
-
-        target, _ = self.argmax_fairness_and_throughput(
-            idx, gpus, self._candidate_gpus(gpus, 1, self.cluster_capacity_gpus), pending
-        )
-        _, targets = self.argmax_fairness_and_throughput(
-            idx, gpus, self._candidate_gpus(gpus, floor, ceiling), pending, use_service=True
-        )
-        best, best_nodes, best_score = targets[0].gpus, targets[0].nodes, targets[0].jain_index
-        return FairestGpus(best, best_score, best_nodes, target, targets)
+            target, targets = self.argmax_fairness_and_throughput(idx, gpus, allowed, pending, use_service=True)
+        else:
+            # `target` is the size fairness alone would give without the job's limits. It is only used to record
+            # what capped the job (`_capped_reason`).
+            target, _ = self.argmax_fairness_and_throughput(idx, gpus, candidates, pending)
+            _, targets = self.argmax_fairness_and_throughput(idx, gpus, allowed, pending, use_service=True)
+        best = targets[0]
+        return FairestGpus(best.gpus, best.jain_index, best.nodes, target, targets)
 
     def get_recommended_resource_config(
         self, recommendation: Any, gpus: int, duration_s: float, pending: Sequence[Any]
@@ -596,18 +569,13 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         return max(gpus, min(ceiling, self.cluster_capacity_gpus))
 
     def _floor(self, idx: int, gpus: int) -> int:
-        """Fewest GPUs job ``idx`` may shrink to: its ``min_gpus`` (else 1), never above its request.
-
-        Without ``allow_shrink`` it is the request itself: the job is only ever kept or grown.
-        """
-        if not self.allow_shrink:
-            return gpus
-        return min(gpus, max(1, self.min_gpus.get(idx, 1)))
+        """Fewest GPUs job ``idx`` may shrink to: 1, or the request itself without ``allow_shrink``."""
+        return 1 if self.allow_shrink else gpus
 
     def _capped_reason(self, idx: int, gpus: int, target: int) -> str:
         """Why job ``idx`` did not get ``target`` GPUs: the first limit it breaks, else ``"none"``."""
         if target < self._floor(idx, gpus):
-            return "min_gpus"
+            return "no_shrink"
         if self.max_growth_factor != -1 and target > self.max_growth_factor * gpus:
             return "growth_limit"
         return "none"

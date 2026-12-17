@@ -324,8 +324,6 @@ def _load_jobs(path: Path) -> list[dict[str, Any]]:
                 job["priority"] = int(row["priority"])
             if row.get("vc") not in (None, ""):  # optional per-job VC label, matched against --vc-quotas
                 job["vc"] = row["vc"]
-            if row.get("min_gpus") not in (None, ""):  # optional fewest GPUs that avoid OOM (admission policy)
-                job["min_gpus"] = int(float(row["min_gpus"]))
             if metadata_cols:
                 job["metadata"] = {col: row[col] for col in metadata_cols}
             jobs.append(job)
@@ -533,7 +531,7 @@ def _resized_details(
                 admission_policy_dict["recommendation_used"] = True
             admission_policy_dict.update({
                 "resize": "up" if job.gpus > job.orig_gpus else "down",  # up: more GPUs, down: fewer
-                "capped_reason": job.capped_reason,  # min_gpus | growth_limit | recommended | none
+                "capped_reason": job.capped_reason,  # no_shrink | growth_limit | recommended | none
                 "resources": new_resources,
                 "duration": {
                     "new_train_runtime": new_train_runtime,

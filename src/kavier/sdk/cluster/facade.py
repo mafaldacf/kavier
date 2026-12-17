@@ -309,7 +309,7 @@ def _normalise(jobs: Any) -> list[dict[str, Any]]:
 
     Canonical keys: ``submit_s``, ``gpus``, ``duration_s`` (required); ``nodes`` (default 1),
     ``power_w_per_gpu`` (default None), ``job_id`` (default the row index),
-    ``nodes_given`` (whether the input set ``nodes``), ``min_gpus`` (optional, default None).
+    ``nodes_given`` (whether the input set ``nodes``).
     """
     if hasattr(jobs, "to_dict") and hasattr(jobs, "columns"):  # duck-typed pandas DataFrame
         rows: list[Mapping[str, Any]] = jobs.to_dict(orient="records")
@@ -329,7 +329,6 @@ def _normalise(jobs: Any) -> list[dict[str, Any]]:
             job_id = row.get("job_id", index)
             deps_raw = row.get("dependencies")
             vc = str(row.get("vc") or "")  # optional VC label; "" = no VC (never matches a quota entry)
-            min_gpus_raw = row.get("min_gpus")  # optional: fewest GPUs that avoid OOM (admission policy)
         elif isinstance(row, (Sequence, tuple)) and not isinstance(row, (str, bytes)):
             submit_s, gpus, duration_s = row[0], row[1], row[2]
             nodes = row[3] if len(row) > 3 else 1
@@ -338,7 +337,6 @@ def _normalise(jobs: Any) -> list[dict[str, Any]]:
             job_id = index
             deps_raw = None
             vc = ""  # tuple rows carry no VC
-            min_gpus_raw = None
         else:
             raise TypeError(f"job {index} must be a mapping or a (submit_s, gpus, duration_s[, nodes]) tuple")
         if deps_raw and isinstance(deps_raw, str):
@@ -357,12 +355,6 @@ def _normalise(jobs: Any) -> list[dict[str, Any]]:
         power_f = None if power is None else float(power)
         if power_f is not None and math.isnan(power_f):
             power_f = None
-        if min_gpus_raw is None or (isinstance(min_gpus_raw, float) and math.isnan(min_gpus_raw)) or min_gpus_raw == "":
-            min_gpus = None  # blank = unknown: no OOM floor
-        else:
-            min_gpus = int(float(min_gpus_raw))
-            if min_gpus < 1:
-                raise ValueError(f"job {index}: min_gpus must be >= 1, got {min_gpus_raw!r}")
         if isinstance(row, Mapping):
             priority_raw = row.get("priority")
             metadata = row.get("metadata")
@@ -385,7 +377,6 @@ def _normalise(jobs: Any) -> list[dict[str, Any]]:
                 "dependencies": dependencies,
                 "priority_raw": priority_raw,
                 "vc": vc,
-                "min_gpus": min_gpus,
                 "metadata": metadata or {},
             }
         )
@@ -493,7 +484,6 @@ def schedule(
     ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue time of a category's pending
     jobs exceeds ``admission_base_threshold_s`` (default 10 s; checked at every job arrival),
     then stays on with epsilon-smoothed category weights. For ``fair-gpu``, a job may grow to at most double its GPUs, or shrink
-    down to its optional ``min_gpus`` input column (fewest GPUs that avoid OOM); a job without one may shrink
     down to 1 GPU (no OOM check). Its duration scales inversely (``new = old * old_gpus / new_gpus``, so
     +100% GPUs halves it). ``JobRecord.gpus`` / ``runtime_s`` are the values actually run; ``resized`` /
     ``halted`` / ``orig_gpus`` / ``orig_duration_s`` / ``orig_category`` / ``category`` record the change.
@@ -640,7 +630,6 @@ def schedule(
             categories=_admission.Categories.from_mapping(admission_categories)
             if admission_categories is not None
             else None,
-            min_gpus={j["index"]: j["min_gpus"] for j in norm if j["min_gpus"] is not None},
             recommend=admission_recommend,
             job_specs={j["index"]: j for j in norm},
             node_capacities=capacities if heterogeneous else ([node_gpus] * num_nodes),

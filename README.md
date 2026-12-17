@@ -88,7 +88,6 @@ The input CSV columns:
 | `job_id` | | Unique identifier, defaults to row index |
 | `nodes` | | Number of nodes for gang placement (honoured by `consolidated-*` policies only) |
 | `power_w_per_gpu` | | Per-GPU power draw in watts; used for energy estimates |
-| `min_gpus` | | Fewest GPUs the job can run on without OOM. Only used by `--admission-policy fair-gpu`: the policy never shrinks the job below it. Blank/absent = unknown, no OOM check (the job may shrink down to 1 GPU). |
 | `dependencies` | | JSON-encoded array of `job_id` strings this job waits for, e.g. `["job-1","job-2"]`. Each dependency must have a strictly earlier `submit_s`. The job becomes eligible to run only after all dependencies finish — `wait_s` is measured from that point. |
 | `metadata.*` | | Any number of columns whose names start with `metadata.` (e.g. `metadata.owner`). Values are carried through unchanged to the output CSV. |
 
