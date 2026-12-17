@@ -33,6 +33,20 @@ def test_cluster_cli_prints_cluster_summary(tmp_path: Path) -> None:
     assert payload["n_jobs"] == 2
     assert payload["makespan_s"] == pytest.approx(20.0)
     assert payload["avg_wait_s"] == pytest.approx(5.0)
+    assert payload["cpu_only_jobs_count"] == 0
+    assert payload["cpu_only_jobs_pct"] == 0.0
+
+
+def test_cluster_cli_summary_counts_cpu_only_jobs(tmp_path: Path) -> None:
+    # 1 of the 4 jobs asks for 0 GPUs, so it is 25% of the jobs.
+    jobs = tmp_path / "jobs.csv"
+    jobs.write_text("submit_s,gpus,duration_s\n0,4,10\n0,0,5\n0,2,10\n0,4,10\n")
+    proc = _run(["--jobs", str(jobs), "--num-nodes", "1", "--node-gpus", "4"])
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout[proc.stdout.index("{") :])
+    assert payload["n_jobs"] == 4
+    assert payload["cpu_only_jobs_count"] == 1
+    assert payload["cpu_only_jobs_pct"] == pytest.approx(25.0)
 
 
 def test_cluster_cli_writes_per_job_csv(tmp_path: Path) -> None:

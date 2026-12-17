@@ -380,9 +380,13 @@ def _summary(
 ) -> dict[str, Any]:
     """Per-cluster summary for stdout (JSON-serialisable)."""
     cluster = result.cluster
+    # Jobs that ask for 0 GPUs (CPU only). Count the GPUs before admission so every policy gives the same count.
+    cpu_only_jobs = sum(1 for job in result.jobs if job.orig_gpus == 0)
     summary_dict: dict[str, Any] = {
         "policy": result.policy,
         "n_jobs": cluster.n_jobs,
+        "cpu_only_jobs_count": cpu_only_jobs,
+        "cpu_only_jobs_pct": round(100 * cpu_only_jobs / cluster.n_jobs, 2) if cluster.n_jobs else 0.0,
         "capacity_gpus": cluster.capacity_gpus,
         "makespan_s": cluster.makespan_s,
         "makespan_h": cluster.makespan_h,
