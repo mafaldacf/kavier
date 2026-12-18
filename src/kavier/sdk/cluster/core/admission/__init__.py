@@ -22,9 +22,9 @@ category weight is its queue time share divided by its share of the pending jobs
 the queue are penalized. :class:`AdmissionPolicyFairGPUJobCountSquare` (``fair-gpu-jobcount-square``) divides by the
 squared share instead, which penalizes them more strongly.
 
-*Fair-GPU No-Recommender Policy* (:class:`AdmissionPolicyFairGPUNoRecommender`, ``fair-gpu-no-recommender``).
-Fair-GPU, but the recommendation service does not pick the size: a job is resized to the size with the best fairness
-index, and the service is only asked for the estimated duration at that size.
+*Fair-GPU OOM-Only Policy* (:class:`AdmissionPolicyFairGPUOOMOnly`, ``fair-gpu-oom-only``). Fair-GPU, but the
+recommendation service does not pick the size. It only gives the fewest GPUs the job needs to avoid OOM (the min-GPU
+recommender), and the job is resized to the fairest size at or above it. The duration is rescaled linearly.
 
 *Hold Policy* (:class:`AdmissionPolicyHold`, ``hold``, alias ``job-halt``). Sizes each job like fair-gpu (asking the
 recommendation service, if any), but never resizes it: while ``policy_action_enabled`` is on, a newly submitted job
@@ -63,9 +63,9 @@ from kavier.sdk.cluster.core.admission.fair_gpu_jobcount import (
     FairGPUJobCountAdmission,
     FairGPUJobCountSquareAdmission,
 )
-from kavier.sdk.cluster.core.admission.fair_gpu_no_recommender import (
-    AdmissionPolicyFairGPUNoRecommender,
-    FairGPUNoRecommenderAdmission,
+from kavier.sdk.cluster.core.admission.fair_gpu_oom_only import (
+    AdmissionPolicyFairGPUOOMOnly,
+    FairGPUOOMOnlyAdmission,
 )
 from kavier.sdk.cluster.core.admission.hold import (
     AdmissionPolicyHalt,
@@ -103,7 +103,7 @@ __all__ = [
     "AdmissionPolicyFairGPU",
     "AdmissionPolicyFairGPUJobCount",
     "AdmissionPolicyFairGPUJobCountSquare",
-    "AdmissionPolicyFairGPUNoRecommender",
+    "AdmissionPolicyFairGPUOOMOnly",
     "AdmissionPolicyHold",
     "AdmissionPolicyObserve",
     # fair-gpu alias
@@ -117,6 +117,6 @@ __all__ = [
     # fair-gpu-jobcount aliases
     "FairGPUJobCountAdmission",
     "FairGPUJobCountSquareAdmission",
-    # fair-gpu-no-recommender alias
-    "FairGPUNoRecommenderAdmission",
+    # fair-gpu-oom-only alias
+    "FairGPUOOMOnlyAdmission",
 ]

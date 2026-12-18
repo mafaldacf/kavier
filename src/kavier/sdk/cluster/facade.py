@@ -167,7 +167,8 @@ class JobRecord:
     recommendation_used: bool = False  # resized jobs: True when the size came from the recommendation service
     recommendation_source: str = "none"  # "none" | "file" | "service" | "fallback"
     # "timeout" | "unavailable" | "service-error" | "invalid-answer"
-    # | "no-recommendation" (no duration from /duration) | "no-valid-size" (no size from /recommend)
+    # | "no-recommendation" (no duration from /duration)
+    # | "no-valid-size" (no size from /recommend, or none at or above the minimum GPUs in fair-gpu-oom-only)
     recommendation_fallback_reason: str = ""
     recommendation_linear_estimate: float | None = None  # the service's linear estimate (est_duration_linear_s)
     jain_index_before: float = 0.0  # resized jobs: weighted Jain index with the job at its original GPU count
@@ -175,6 +176,7 @@ class JobRecord:
     jain_weights: dict[str, float] = field(default_factory=dict)  # resized jobs: {category: weight} at that moment
     queue_job_gpus: list[tuple[str, int, float, int]] = field(default_factory=list)  # (job_id, GPUs, wait until admission, jobs overtaken) of the queued jobs (queue order, without this job; only with enable_queue_snapshots)
     new_throughput: float | None = None  # resized jobs: throughput (samples/s) of the new GPU count, when the service gave it
+    min_gpus: int | None = None  # jobs fair-gpu-oom-only sized: fewest GPUs to avoid OOM (None: unknown)
     halted_at_s: float = 0.0  # halted jobs: when the admission policy held the job back
     released_at_s: float = 0.0  # halted jobs: when the job was released to the queue (0 if never released)
     halted_by: str = ""  # halted jobs: the dominant starved category at the moment of the halt
@@ -478,6 +480,9 @@ def schedule(
     ``admission="fair-gpu-jobcount"`` is fair-gpu whose category weights are the queue time share divided by the
     share of pending jobs the category holds, penalizing categories with many jobs in the queue.
     ``admission="fair-gpu-jobcount-square"`` divides by the squared share instead, penalizing them more strongly.
+    ``admission="fair-gpu-oom-only"`` is fair-gpu where the service (``admission_recommend``, required) only gives the
+    fewest GPUs a job needs to avoid OOM: the job gets the fairest size at or above it, and its duration is rescaled
+    linearly.
     ``admission_categories`` is an ordered ``{name: min_gpus}``
     mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is
     ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue time of a category's pending
@@ -594,7 +599,7 @@ def schedule(
     )
     _jobcount_admissions = (Admission.FAIR_GPU_JOBCOUNT, "fair-gpu-jobcount")
     _jobcount_square_admissions = (Admission.FAIR_GPU_JOBCOUNT_SQUARE, "fair-gpu-jobcount-square")
-    _no_recommender_admissions = (Admission.FAIR_GPU_NO_RECOMMENDER, "fair-gpu-no-recommender")
+    _oom_only_admissions = (Admission.FAIR_GPU_OOM_ONLY, "fair-gpu-oom-only")
     _hold_admissions = (
         Admission.POLICY_HOLD,
         Admission.HOLD,
@@ -608,22 +613,25 @@ def schedule(
         *_fair_gpu_admissions,
         *_jobcount_admissions,
         *_jobcount_square_admissions,
-        *_no_recommender_admissions,
+        *_oom_only_admissions,
         *_hold_admissions,
     )
     if admission_recommend is not None and admission not in _all_sizing_admissions:
         raise ValueError(
             f"admission_recommend needs admission='fair-gpu' (or 'fair-gpu-jobcount', 'fair-gpu-jobcount-square', "
-            f"'fair-gpu-no-recommender', 'hold'), got {admission!r}"
+            f"'fair-gpu-oom-only', 'hold'), got {admission!r}"
         )
+    if admission_recommend is None and admission in _oom_only_admissions:
+        # without the service the policy cannot check OOM, so it would size jobs by fairness alone
+        raise ValueError("admission='fair-gpu-oom-only' needs admission_recommend (the recommendation service)")
     admission_policy: _admission.BaseAdmission | None = None
     if admission in _all_sizing_admissions:
         if admission in _jobcount_admissions:
             fair_gpu_class = _admission.AdmissionPolicyFairGPUJobCount
         elif admission in _jobcount_square_admissions:
             fair_gpu_class = _admission.AdmissionPolicyFairGPUJobCountSquare
-        elif admission in _no_recommender_admissions:
-            fair_gpu_class = _admission.AdmissionPolicyFairGPUNoRecommender
+        elif admission in _oom_only_admissions:
+            fair_gpu_class = _admission.AdmissionPolicyFairGPUOOMOnly
         elif admission in _hold_admissions:
             fair_gpu_class = _admission.AdmissionPolicyHold
         else:
@@ -813,6 +821,10 @@ def schedule(
                 jain_weights=dict(admission_policy.jain_weights.get(job["index"], {})) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else {},
                 queue_job_gpus=list(admission_policy.queue_job_gpus.get(job["index"], [])) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else [],
                 new_throughput=admission_policy.new_throughput.get(job["index"]) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else None,
+                min_gpus=(
+                    admission_policy.min_gpus.get(job["index"])
+                    if isinstance(admission_policy, _admission.AdmissionPolicyFairGPUOOMOnly) else None
+                ),
                 halted_at_s=admission_policy.halted_at_s.get(job["index"], 0.0) if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else 0.0,
                 released_at_s=admission_policy.released_at_s.get(job["index"], 0.0) if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else 0.0,
                 halted_by=admission_policy.halted_by.get(job["index"], "") if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else "",

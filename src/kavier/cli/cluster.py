@@ -36,7 +36,7 @@ _RESIZING_ADMISSIONS = (
     Admission.POLICY_FAIR_GPU,
     Admission.FAIR_GPU_JOBCOUNT,
     Admission.FAIR_GPU_JOBCOUNT_SQUARE,
-    Admission.FAIR_GPU_NO_RECOMMENDER,
+    Admission.FAIR_GPU_OOM_ONLY,
 )
 
 _PER_JOB_FIELDS = (
@@ -156,9 +156,10 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "(starvation = the queue time percentile (--admission-percentile) of a category passes "
         "--admission-base-threshold-s); fair-gpu-jobcount is fair-gpu whose category weights "
         "also penalize categories with many pending jobs (divided by their share of the pending jobs); "
-        "fair-gpu-jobcount-square divides by the squared share instead; fair-gpu-no-recommender is fair-gpu where the "
-        "recommendation service does not pick the size: it resizes to the size with the best fairness index and "
-        "only asks the service for the estimated duration (default: none)",
+        "fair-gpu-jobcount-square divides by the squared share instead; fair-gpu-oom-only is fair-gpu where the "
+        "recommendation service does not pick the size: it only gives the fewest GPUs the job needs to avoid OOM, "
+        "and the job gets the fairest size at or above it, with a linearly rescaled duration (needs "
+        "--admission-recommender-url) (default: none)",
     )
     parser.add_argument(
         "--admission-categories",
@@ -173,7 +174,7 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--admission-recommender-url",
         default=None,
         help="Base URL of the recommendation service (e.g. http://127.0.0.1:8765) for --admission-policy fair-gpu, "
-        "fair-gpu-jobcount, fair-gpu-jobcount-square, fair-gpu-no-recommender or hold",
+        "fair-gpu-jobcount, fair-gpu-jobcount-square, fair-gpu-oom-only or hold",
     )
     parser.add_argument(
         "--admission-recommender-timeout-s",
@@ -517,6 +518,8 @@ def _resized_details(
         if job.recommendation_fallback_reason:
             admission_policy_dict["recommendation_fallback_reason"] = job.recommendation_fallback_reason
 
+        if result.admission == Admission.FAIR_GPU_OOM_ONLY:
+            admission_policy_dict["min_gpus"] = job.min_gpus  # fewest GPUs to avoid OOM (null: no answer)
         if job.resize_skipped:
             admission_policy_dict["skipped"] = True
         else:
@@ -542,7 +545,7 @@ def _resized_details(
                 admission_policy_dict["recommendation_used"] = True
             admission_policy_dict.update({
                 "resize": "up" if job.gpus > job.orig_gpus else "down",  # up: more GPUs, down: fewer
-                "capped_reason": job.capped_reason,  # no_shrink | growth_limit | recommended | none
+                "capped_reason": job.capped_reason,  # no_shrink | growth_limit | below_min_gpus | recommended | none
                 "resources": new_resources,
                 "duration": {
                     "new_train_runtime": new_train_runtime,
@@ -777,7 +780,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "fair-gpu",
             Admission.FAIR_GPU_JOBCOUNT,
             Admission.FAIR_GPU_JOBCOUNT_SQUARE,
-            Admission.FAIR_GPU_NO_RECOMMENDER,
+            Admission.FAIR_GPU_OOM_ONLY,
             Admission.POLICY_HOLD,
             Admission.HOLD,
             Admission.POLICY_JOB_HALT,
@@ -789,8 +792,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.admission_recommender_url and args.admission_policy not in _fair_gpu_policies:
             parser.error(
                 "--admission-recommender-url needs --admission-policy fair-gpu (or fair-gpu-jobcount, "
-                "fair-gpu-jobcount-square, fair-gpu-no-recommender, hold)"
+                "fair-gpu-jobcount-square, fair-gpu-oom-only, hold)"
             )
+        if args.admission_policy == Admission.FAIR_GPU_OOM_ONLY and not args.admission_recommender_url:
+            # without the service the policy cannot check OOM, so it would size jobs by fairness alone
+            parser.error("--admission-policy fair-gpu-oom-only needs --admission-recommender-url")
         if not args.admission_recommender_url and (
             args.admission_selection_rule is not None
             or args.admission_min_efficiency_ratio is not None

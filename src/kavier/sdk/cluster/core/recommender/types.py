@@ -36,6 +36,21 @@ class CandidatesRequest:
 
 
 @dataclass(frozen=True)
+class MinGpusRequest:
+    """A request for the fewest GPUs a job needs to avoid OOM (``POST /min-gpus``)."""
+
+    job_id: str
+    training: Mapping[str, Any]  # model_name, method, tokens_per_sample and batch_size
+
+
+@dataclass(frozen=True)
+class MinGpus:
+    """The service's answer to a ``MinGpusRequest``."""
+
+    gpus: int | None  # None when the min-GPU recommender has no answer for the job
+
+
+@dataclass(frozen=True)
 class SelectionStep:
     """The candidates left after one filter of the service's selection rule."""
 

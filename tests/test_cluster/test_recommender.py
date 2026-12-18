@@ -555,3 +555,61 @@ def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) ->
     flags = ["--max-shrink-slowdown", "1.5", "--unknown-to-kavier", "x"]
     assert run(RecommendationClient("http://127.0.0.1:8765", flags=flags))["flags"] == flags
 
+
+
+# ---------------------------------------------------------------- POST /min-gpus (fair-gpu-oom-only)
+
+
+def _min_gpus_request(**training: Any):  # noqa: ANN202
+    from kavier.sdk.cluster.core.recommender import MinGpusRequest
+
+    fields = {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 8, "per_device_batch_size": 1}
+    return MinGpusRequest(job_id="a.yaml", training={**fields, **training})
+
+
+def test_min_gpus_sends_the_job_and_reads_the_minimum_or_no_answer(monkeypatch) -> None:
+    from kavier.sdk.cluster.core.recommender import MinGpus
+
+    client = RecommendationClient("http://127.0.0.1:8765")
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def answers(body: Any) -> None:
+        monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: sent.append((path, payload)) or body)
+
+    answers({"job_id": "a.yaml", "recommended": True, "min_gpus": 4})
+    assert client.min_gpus(_min_gpus_request()) == MinGpus(4)
+    assert sent[-1] == ("/min-gpus", {
+        "job_id": "a.yaml", "training": {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 8},
+    })
+    answers({"job_id": "a.yaml", "recommended": False, "min_gpus": None})
+    assert client.min_gpus(_min_gpus_request()) == MinGpus(None)
+    assert (client.answered_count, client.no_recommendation_count) == (1, 1)
+
+
+@pytest.mark.parametrize("body", [[], {"recommended": "yes"}, {"recommended": True, "min_gpus": 0},
+                                  {"recommended": True, "min_gpus": True}, {"recommended": True}])
+def test_min_gpus_invalid_answer(monkeypatch, body: Any) -> None:
+    for on_error in ("fail", "fallback"):
+        client = RecommendationClient("http://127.0.0.1:8765", on_error=on_error)  # type: ignore[arg-type]
+        monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: body)
+        if on_error == "fail":
+            with pytest.raises(RuntimeError, match="invalid-answer"):
+                client.min_gpus(_min_gpus_request())
+        else:
+            assert client.min_gpus(_min_gpus_request()) is None
+            assert client.fallbacks["invalid-answer"] == 1 and client.last_fallback_reason == "invalid-answer"
+
+
+def test_min_gpus_missing_training_field_aborts_before_any_request(monkeypatch) -> None:
+    client = RecommendationClient("http://127.0.0.1:8765")
+    monkeypatch.setattr(client, "_post_json", lambda *args: pytest.fail("no request expected"))
+    with pytest.raises(ValueError, match="training.batch_size"):
+        client.min_gpus(_min_gpus_request(batch_size=None))
+
+
+def test_min_gpus_unreachable_service() -> None:
+    with pytest.raises(RuntimeError, match="unavailable"):
+        RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fail").min_gpus(_min_gpus_request())
+    client = RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fallback")
+    assert client.min_gpus(_min_gpus_request()) is None
+    assert client.last_fallback_reason == "unavailable"

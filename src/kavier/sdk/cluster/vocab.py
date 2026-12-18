@@ -50,8 +50,9 @@ class Admission(StrEnum):
     ``"fair-gpu-jobcount"`` is ``"fair-gpu"`` whose category weights also penalise the categories with many
     pending jobs (queue time share divided by the pending job count share); ``"fair-gpu-jobcount-square"`` divides by
     the squared share instead;
-    ``"fair-gpu-no-recommender"`` is ``"fair-gpu"`` where the recommendation service does not pick the size: it
-    resizes to the size with the best fairness index and only asks the service for the estimated duration.
+    ``"fair-gpu-oom-only"`` is ``"fair-gpu"`` where the recommendation service does not pick the size: it only gives
+    the fewest GPUs the job needs to avoid OOM, and the job is resized to the fairest size at or above it (the
+    duration is rescaled linearly). It needs the service.
     """
 
     NONE = "none"
@@ -59,7 +60,7 @@ class Admission(StrEnum):
     FAIR_GPU = "fair-gpu"
     FAIR_GPU_JOBCOUNT = "fair-gpu-jobcount"
     FAIR_GPU_JOBCOUNT_SQUARE = "fair-gpu-jobcount-square"
-    FAIR_GPU_NO_RECOMMENDER = "fair-gpu-no-recommender"
+    FAIR_GPU_OOM_ONLY = "fair-gpu-oom-only"
     POLICY_HOLD = "hold"
     HOLD = "hold"
     POLICY_JOB_HALT = "job-halt"

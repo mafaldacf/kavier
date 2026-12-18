@@ -11,6 +11,8 @@ from kavier.sdk.cluster.core.recommender.client import (
 from kavier.sdk.cluster.core.recommender.types import (
     BestCandidate,
     CandidatesRequest,
+    MinGpus,
+    MinGpusRequest,
     Recommendation,
     RecommendationRequest,
 )
@@ -19,6 +21,8 @@ __all__ = [
     "MAX_BODY_BYTES",
     "BestCandidate",
     "CandidatesRequest",
+    "MinGpus",
+    "MinGpusRequest",
     "Recommendation",
     "RecommendationClient",
     "RecommendationRequest",

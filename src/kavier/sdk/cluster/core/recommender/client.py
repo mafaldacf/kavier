@@ -14,6 +14,8 @@ from typing import Any, Literal
 from kavier.sdk.cluster.core.recommender.types import (
     BestCandidate,
     CandidatesRequest,
+    MinGpus,
+    MinGpusRequest,
     Recommendation,
     RecommendationRequest,
     SelectionStep,
@@ -215,9 +217,9 @@ class RecommendationClient:
             return None
         return self._parse_and_validate_response(data, request.job_id)
 
-    def best_candidate(self, request: CandidatesRequest) -> BestCandidate | None:
-        """Ask the service for the best of the candidate sizes (``POST /recommend``); None when it has none."""
-        training = request.training
+    @staticmethod
+    def _training_payload(job_id: str, training: Mapping[str, Any]) -> dict[str, Any]:
+        """The ``training`` section of ``/recommend`` and ``/min-gpus``. Raises ValueError when a field is missing."""
         training_payload = {
             "model_name": training.get("model_name"),
             "method": training.get("method"),
@@ -225,13 +227,16 @@ class RecommendationClient:
             "batch_size": training.get("batch_size"),
         }
         missing = [k for k, v in training_payload.items() if v is None or v == ""]
-        if not request.job_id or missing:
-            raise ValueError(
-                f"admission recommender: job {request.job_id!r} is missing required attribute 'training.{missing[0] if missing else 'job_id'}'"
-            )
+        if not job_id or missing:
+            attribute = f"training.{missing[0]}" if missing else "job_id"
+            raise ValueError(f"admission recommender: job {job_id!r} is missing required attribute '{attribute}'")
+        return training_payload
+
+    def best_candidate(self, request: CandidatesRequest) -> BestCandidate | None:
+        """Ask the service for the best of the candidate sizes (``POST /recommend``); None when it has none."""
         payload = {
             "job_id": request.job_id,
-            "training": training_payload,
+            "training": self._training_payload(request.job_id, request.training),
             "candidates": [{"gpus": g, "jain_index": j} for g, j in request.candidates],
             "max_nodes": request.max_nodes,
         }
@@ -252,6 +257,18 @@ class RecommendationClient:
         if best is not None:
             self.selections[str(request.job_id)] = best  # the latest answer per job, for the details output
         return best
+
+    def min_gpus(self, request: MinGpusRequest) -> MinGpus | None:
+        """Ask the service for the fewest GPUs the job needs to avoid OOM (``POST /min-gpus``).
+
+        None only when the request failed (with ``on_error="fallback"``, the reason is in ``last_fallback_reason``).
+        ``MinGpus(gpus=None)`` means the min-GPU recommender has no answer for the job.
+        """
+        payload = {"job_id": request.job_id, "training": self._training_payload(request.job_id, request.training)}
+        data = self._post_json("/min-gpus", payload, request.job_id)
+        if data is _FAILED:
+            return None
+        return self._parse_min_gpus(data, request.job_id)
 
     def _post_json(self, path: str, payload: dict[str, Any], job_id: str) -> Any:
         """POST ``payload`` to ``path``; the decoded JSON, or ``_FAILED`` after a recoverable error."""
@@ -349,6 +366,23 @@ class RecommendationClient:
             gpus, nodes, throughput, jain_index, throughput_gain, selection_rule, steps,  # type: ignore[arg-type]
             orig_throughput=orig_throughput,
         )
+
+    def _parse_min_gpus(self, data: Any, job_id: str) -> MinGpus | None:
+        """Validate the ``POST /min-gpus`` response."""
+        if not isinstance(data, dict):
+            message = f"expected JSON object, got {type(data).__name__}"
+            return self._handle_recoverable_error("invalid-answer", message, job_id)
+        recommended = data.get("recommended")
+        if not isinstance(recommended, bool):
+            return self._handle_recoverable_error("invalid-answer", "'recommended' field must be a boolean", job_id)
+        if not recommended:
+            self.no_recommendation_count += 1
+            return MinGpus(None)
+        gpus = data.get("min_gpus")
+        if isinstance(gpus, bool) or not isinstance(gpus, int) or gpus < 1:
+            return self._handle_recoverable_error("invalid-answer", f"invalid 'min_gpus': {gpus!r}", job_id)
+        self.answered_count += 1
+        return MinGpus(gpus)
 
     @staticmethod
     def _parse_steps(raw: Any) -> tuple[SelectionStep, ...]:

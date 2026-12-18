@@ -424,6 +424,9 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         candidates = self._candidate_gpus(gpus)
         floor, ceiling = self._floor(idx, gpus), self._ceiling(gpus)
         allowed = [g for g in candidates if floor <= g <= ceiling]  # the job's limits (no shrink, growth cap)
+        if not allowed:  # only when a subclass raises the floor above the ceiling (e.g. fair-gpu-oom-only)
+            self._no_size_reason[idx] = "no-valid-size"
+            return self._keep_requested_size(idx, gpus, pending)
         if self.max_growth_factor == -1:
             target, targets = self.argmax_fairness_and_throughput(idx, gpus, allowed, pending, use_service=True)
         else:
@@ -433,6 +436,24 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             _, targets = self.argmax_fairness_and_throughput(idx, gpus, allowed, pending, use_service=True)
         best = targets[0]
         return FairestGpus(best.gpus, best.jain_index, best.nodes, target, targets)
+
+    def _keep_requested_size(self, idx: int, gpus: int, pending: Sequence[Any]) -> FairestGpus:
+        """A pick that keeps job ``idx`` at the ``gpus`` it asked for.
+
+        Used when the policy has no size to give the job, e.g. no candidate is left within its limits. The caller sets
+        ``_no_size_reason[idx]``, so ``admit`` keeps the job unchanged and records it as skipped.
+        """
+        spec_nodes = int(self.job_specs.get(idx, {}).get("nodes", 1))
+        capacities = self.node_capacities or ([self.cluster_capacity_gpus] if self.cluster_capacity_gpus else [gpus])
+        nodes = self.nodes_after_admit(idx, spec_nodes, gpus, capacities)
+        jain_index = self._jain_with(pending, gpus)
+        return FairestGpus(
+            gpus=gpus,
+            jain_index=jain_index,
+            nodes=nodes,
+            target=gpus,  # no other size was weighed, so the requested size is also the target
+            targets_by_fairness=[FairnessCandidates(gpus, nodes, jain_index)],
+        )
 
     def get_recommended_resource_config(
         self, recommendation: Any, gpus: int, duration_s: float, pending: Sequence[Any]
