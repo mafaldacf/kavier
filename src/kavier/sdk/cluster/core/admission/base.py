@@ -290,6 +290,11 @@ class BaseAdmission:
         # time_s, job_idx, queue (queued jobs' (category, gpus), newest first) and the job's before/after values
         self.queue_snapshots: list[dict[str, Any]] | None = None
 
+    @property
+    def queue_snapshots_enabled(self) -> bool:
+        """True when the run records queue snapshots (``enable_queue_snapshots``), which can be large."""
+        return self.queue_snapshots is not None
+
     def record_fairness(
         self, now: float, idx: int, gpus: int, queued_gpus: Sequence[int], orig_gpus: int | None = None
     ) -> None:

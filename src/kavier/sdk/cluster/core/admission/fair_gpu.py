@@ -89,7 +89,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         # job idx -> {category name: weight} that index was computed with (only resized jobs)
         self.jain_weights: dict[int, dict[str, float]] = {}  # only the categories with weight > 0
         # job idx -> (job_id, GPUs, seconds waited until the admission, jobs overtaken | jobs HOL-blocked behind it under FCFS) of the
-        # queued jobs (queue order, without the job itself) at its admission (resized jobs)
+        # queued jobs (queue order, without the job itself) at its admission (resized jobs; only with queue snapshots)
         self.queue_job_gpus: dict[int, list[tuple[str, int, float, int]]] = {}
         self.target_gpus: dict[int, int] = {}  # job idx -> best GPU count with no limit at all (resized jobs)
         self.best_gpus: dict[int, int] = {}  # job idx -> GPU count the policy picked under its limits (resized jobs)
@@ -464,7 +464,8 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         self.recommendation_fallback_reason[idx] = reason
         self.jain_index_before[idx] = self._jain_with(pending, gpus)
         self.jain_weights[idx] = {name: w for name, w in zip(self.categories.names, self.weights) if w > 0}
-        self.queue_job_gpus[idx] = self._queue_snapshot(now, pending, is_backfill)
+        if self.queue_snapshots_enabled:
+            self.queue_job_gpus[idx] = self._queue_snapshot(now, pending, is_backfill)
 
     def _record_resize(
         self,
@@ -486,7 +487,8 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         self.jain_index_before[idx] = self._jain_with(pending, resize.orig_gpus)
         self.jain_index[idx] = self._jain_with(pending, resize.new_gpus)
         self.jain_weights[idx] = {name: w for name, w in zip(self.categories.names, self.weights) if w > 0}
-        self.queue_job_gpus[idx] = self._queue_snapshot(now, pending, is_backfill)
+        if self.queue_snapshots_enabled:
+            self.queue_job_gpus[idx] = self._queue_snapshot(now, pending, is_backfill)
         new_throughput = self._service_throughput(idx, resize.new_gpus)
         if new_throughput is not None:
             self.new_throughput[idx] = new_throughput

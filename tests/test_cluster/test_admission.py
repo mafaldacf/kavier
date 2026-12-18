@@ -533,7 +533,7 @@ def test_vc_queues_resize_is_recorded_and_only_the_starved_vc_is_resized(policy:
     jobs.append({"submit_s": 100.0, "gpus": 4, "duration_s": 100.0, "nodes": 1, "job_id": "other", "vc": "vc_b"})
     result = schedule(
         jobs, policy=policy, num_nodes=2, node_gpus=8, admission="fair-gpu", admission_base_threshold_s=10.0,
-        vc_quotas=_VC_QUOTAS, vc_queues=True,
+        vc_quotas=_VC_QUOTAS, vc_queues=True, enable_queue_snapshots=True,
     )
     rec = {r.job_id: r for r in result.jobs}
     assert [j for j, r in rec.items() if r.resized] == ["late"]
@@ -616,7 +616,7 @@ def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
     jobs, out = _jobs_file(tmp_path), tmp_path / "on.csv"
     proc = _run_cli(
         ["--jobs", str(jobs), *_COMMON, "--admission-policy", "fair-gpu", "--admission-base-threshold-s", "10",
-         "--out", str(out)]
+         "--out", str(out), "--enable-queue-snapshots"]
     )
     assert proc.returncode == 0, proc.stderr
     summary = json.loads(proc.stdout[proc.stdout.index("{") :])
@@ -661,6 +661,37 @@ def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
     assert (late["orig_category"], late["new_category"]) == ("S", "S")
     assert late["gpus"] == "8" and float(late["runtime_s"]) == pytest.approx(400 / 8, abs=0.5)
     assert rows["hog"]["resized"] == "False" and rows["hog"]["orig_gpus"] == rows["hog"]["new_gpus"] == "16"
+
+
+def test_cli_writes_queue_snapshots_only_with_the_flag(tmp_path: Path) -> None:
+    # The queue snapshots grow with the queue, so both the CSV and the per-job queue state are opt-in
+    jobs = _jobs_file(tmp_path)
+    base = ["--jobs", str(jobs), *_COMMON, "--admission-policy", "fair-gpu", "--admission-base-threshold-s", "10"]
+
+    off = _run_cli([*base, "--out", str(tmp_path / "off.csv")])
+    assert off.returncode == 0, off.stderr
+    assert not (tmp_path / "off-summary-queue-snapshots.csv").exists()
+    (detail,) = json.loads((tmp_path / "off-summary-fair-gpu-details.json").read_text())
+    assert "queue_state_before_admission" not in detail
+    assert list(detail)[-3:-1] == ["duration", "admission_policy"]
+
+    on = _run_cli([*base, "--out", str(tmp_path / "on.csv"), "--enable-queue-snapshots"])
+    assert on.returncode == 0, on.stderr
+    (detail,) = json.loads((tmp_path / "on-summary-fair-gpu-details.json").read_text())
+    assert list(detail)[3:5] == ["duration", "queue_state_before_admission"]
+    with (tmp_path / "on-summary-queue-snapshots.csv").open(newline="") as handle:
+        snapshots = list(csv.DictReader(handle))
+    assert len(snapshots) == 3  # one per job submission
+
+
+def test_queue_state_is_recorded_only_with_queue_snapshots() -> None:
+    kwargs = {"policy": "consolidated-backfill", "num_nodes": 2, "node_gpus": 8, "admission": "fair-gpu",
+              "admission_base_threshold_s": 10.0}
+    off = schedule(_starvation_jobs(), **kwargs)
+    on = schedule(_starvation_jobs(), **kwargs, enable_queue_snapshots=True)
+    assert off.cluster.n_resized == on.cluster.n_resized >= 1  # the flag only adds records, the run is the same
+    assert off.queue_snapshots == [] and all(r.queue_job_gpus == [] for r in off.jobs)
+    assert on.queue_snapshots and any(r.queue_job_gpus for r in on.jobs if r.resized)
 
 
 def test_cli_default_has_no_policy_and_no_resize_columns(tmp_path: Path) -> None:
@@ -892,6 +923,7 @@ def test_no_valid_size_from_recommend_keeps_the_job_and_records_the_skip() -> No
     # instead of the fairest size, and /duration is never asked.
     client = _SizingClient(None)
     policy = _policy_with_sizing_client(client)
+    policy.queue_snapshots = []  # what enable_queue_snapshots does
     assert _admit_job0(policy) == (20, 100.0)
     assert client.duration_requests == []
     assert policy.resizes == {}

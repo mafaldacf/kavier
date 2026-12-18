@@ -173,7 +173,7 @@ class JobRecord:
     jain_index_before: float = 0.0  # resized jobs: weighted Jain index with the job at its original GPU count
     jain_index: float = 0.0  # resized jobs: weighted Jain index with the job at its new GPU count
     jain_weights: dict[str, float] = field(default_factory=dict)  # resized jobs: {category: weight} at that moment
-    queue_job_gpus: list[tuple[str, int, float, int]] = field(default_factory=list)  # (job_id, GPUs, wait until admission, jobs overtaken) of the queued jobs (queue order, without this job)
+    queue_job_gpus: list[tuple[str, int, float, int]] = field(default_factory=list)  # (job_id, GPUs, wait until admission, jobs overtaken) of the queued jobs (queue order, without this job; only with enable_queue_snapshots)
     new_throughput: float | None = None  # resized jobs: throughput (samples/s) of the new GPU count, when the service gave it
     halted_at_s: float = 0.0  # halted jobs: when the admission policy held the job back
     released_at_s: float = 0.0  # halted jobs: when the job was released to the queue (0 if never released)

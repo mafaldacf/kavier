@@ -269,8 +269,9 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--enable-queue-snapshots",
         action="store_true",
         default=False,
-        help="Snapshot the queue at every job submission and write them to <out>-summary-queue-snapshots.csv "
-        "(needs --out)",
+        help="Snapshot the queue at every job submission and write them to <out>-summary-queue-snapshots.csv, "
+        "and add each resized job's queue state (queue_state_before_admission) to the details JSON (needs --out). "
+        "Off by default since both grow with the queue length",
     )
     parser.add_argument(
         "--queue-growth-window-m",
@@ -488,6 +489,7 @@ def _resized_details(
     result: ClusterSimResult,
     job_metadata: dict[Any, dict[str, str]] | None = None,
     selections: dict[str, Any] | None = None,
+    queue_state: bool = False,
 ) -> list[dict[str, Any]]:
     """One entry per job the admission policy resized or skipped: the change (or skip reason), and how long the job waited.
 
@@ -495,6 +497,7 @@ def _resized_details(
     Skipped jobs (``resize_skipped=True``) have ``admission_policy.skipped=True`` and no ``new_*`` fields.
     ``selections`` (job_id -> ``BestCandidate``, see ``RecommendationClient.selections``) adds
     ``admission_policy.selection`` to the jobs the recommendation service chose a size for.
+    ``queue_state`` adds ``queue_state_before_admission`` (recorded only with ``--enable-queue-snapshots``).
     """
     job_metadata = job_metadata or {}
     selections = selections or {}
@@ -566,14 +569,15 @@ def _resized_details(
                 "duration_s": job.orig_duration_s,
                 "training_time_seconds": training_time,
             },
-            "queue_state_before_admission": {
+        }
+        if queue_state:
+            entry["queue_state_before_admission"] = {
                 "length": len(job.queue_job_gpus),
                 # (job_id, GPUs, seconds waited until this job's admission, jobs overtaken | jobs HOL-blocked behind it
                 # under FCFS) of the queued jobs, in queue order, without this job
                 queue_key: job.queue_job_gpus,
-            },
-            "admission_policy": admission_policy_dict,
-        }
+            }
+        entry["admission_policy"] = admission_policy_dict
         if not job.resize_skipped and job.recommendation_linear_estimate is not None:
             entry["estimations_linear"] = {
                 "est_duration_linear_s": job.recommendation_linear_estimate,
@@ -862,7 +866,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         if result.admission in _RESIZING_ADMISSIONS:
             # e.g. <out>-summary-fair-gpu-jobcount-square-details.json
             details_path = out_path.with_name(f"{out_path.stem}-summary-{Admission(result.admission).value}-details.json")
-            details_path.write_text(_dumps_compact(_resized_details(result, job_metadata, selections)) + "\n", encoding="utf-8")
+            details = _resized_details(result, job_metadata, selections, queue_state=args.enable_queue_snapshots)
+            details_path.write_text(_dumps_compact(details) + "\n", encoding="utf-8")
             print(f"Resized-job details → {details_path}", file=sys.stderr)
         elif result.admission in (Admission.POLICY_HOLD, Admission.HOLD, Admission.POLICY_JOB_HALT, Admission.POLICY_HALT, "hold", "job-halt", "halt"):
             details_name = (
