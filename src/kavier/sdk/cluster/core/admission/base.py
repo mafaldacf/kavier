@@ -6,7 +6,7 @@ import copy
 import math
 from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain
 from typing import Any, NamedTuple
 
@@ -33,6 +33,9 @@ class Categories:
 
     names: tuple[str, ...]
     bounds: tuple[int, ...]  # inclusive upper bound of every category but the last
+    # GPU count -> category index, filled by ``index``. GPU counts are small integers, so it stays tiny. It is left
+    # out of equality and hashing, so two equal categories stay equal whatever they have looked up.
+    _index_cache: dict[int, int] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @classmethod
     def from_mapping(cls, spec: Mapping[str, int]) -> Categories:
@@ -58,7 +61,12 @@ class Categories:
 
     def index(self, gpus: int) -> int:
         """Index of the category of a ``gpus``-GPU job."""
-        return bisect_left(self.bounds, gpus)
+        # Memoized, since the admission policies look up every queued job on every arrival (tens of millions of calls)
+        try:
+            return self._index_cache[gpus]
+        except KeyError:
+            idx = self._index_cache[gpus] = bisect_left(self.bounds, gpus)
+            return idx
 
     def name(self, gpus: int) -> str:
         """Name of the category of a ``gpus``-GPU job."""
@@ -180,9 +188,15 @@ def queue_shares(pending_jobs: Sequence[Any], weights: Sequence[float], categori
 
     A pending item is ``(gpus, ...)`` or a plain GPU count.
     """
-    shares = [
-        _job_share(item[0] if isinstance(item, (tuple, list)) else item, weights, categories) for item in pending_jobs
-    ]
+    # Jobs of the same size have the same share, so compute it once per size. ``_job_share`` keeps the float the same.
+    share_of: dict[int, float] = {}
+    shares = []
+    for item in pending_jobs:
+        gpus = item[0] if isinstance(item, (tuple, list)) else item
+        share = share_of.get(gpus)
+        if share is None:
+            share = share_of[gpus] = _job_share(gpus, weights, categories)
+        shares.append(share)
     return QueueShares(shares, [s * s for s in shares])
 
 
@@ -402,30 +416,27 @@ class BaseAdmission:
     def _p90_waits_per_category(self, now: float, pending: Sequence[Any]) -> list[float]:
         """``percentile`` of the queue time (``now - submit_s``) of the pending jobs of each category (0 if none wait)."""
         waits: list[list[float]] = [[] for _ in self.categories.names]
+        index = self.categories.index
         for item in pending:
-            gpus = item[0]
-            submit_s = item[1]
-            waits[self.categories.index(gpus)].append(now - submit_s)
+            waits[index(item[0])].append(now - item[1])
         return [percentile(category_waits, self.percentile) for category_waits in waits]
 
     def _overtaken_by_per_category(self, pending: Sequence[Any]) -> list[float]:
         """``percentile`` of overtaken count of the pending jobs of each category (0 if none wait or not tracked)."""
         skipped: list[list[float]] = [[] for _ in self.categories.names]
+        index = self.categories.index
         for item in pending:
             if len(item) > 2:
-                gpus = item[0]
-                skipped_val = float(item[2])
-                skipped[self.categories.index(gpus)].append(skipped_val)
+                skipped[index(item[0])].append(float(item[2]))
         return [percentile(cat_skipped, self.percentile) if cat_skipped else 0.0 for cat_skipped in skipped]
 
     def _hol_blocked_per_category(self, pending: Sequence[Any]) -> list[float]:
         """``percentile`` of jobs queued behind each pending job of each category (0 if none wait)."""
         blocked: list[list[float]] = [[] for _ in self.categories.names]
         n_pending = len(pending)
+        index = self.categories.index
         for i, item in enumerate(pending):
-            gpus = item[0]
-            blocked_count = float(n_pending - 1 - i)
-            blocked[self.categories.index(gpus)].append(blocked_count)
+            blocked[index(item[0])].append(float(n_pending - 1 - i))
         return [percentile(cat_blocked, self.percentile) if cat_blocked else 0.0 for cat_blocked in blocked]
 
     def threshold_s(self, category_idx: int) -> float:

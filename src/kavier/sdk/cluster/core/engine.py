@@ -17,7 +17,7 @@ from __future__ import annotations
 import heapq
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from kavier.sdk.cluster.core.admission import BaseAdmission
 from kavier.sdk.cluster.core.admission.base import resized_nodes
@@ -30,6 +30,13 @@ from kavier.sdk.cluster.vocab import Oversized
 #   True            -- Level 3 (strict): additionally require that the job would fit the free GPUs,
 #                    i.e. the quota is the SOLE blocker; time the cluster is full anyway is not counted.
 FAIRSHARE_SOLE_BLOCKER_ONLY = False
+
+# Debug switch for the per-VC queues the backfill kernels keep between ticks (see :func:`_admit_backfill_per_vc`).
+# When on, every tick compares them with a fresh split of the queue. It is off by default, since that costs a pass
+# over the whole queue. The tests turn it on.
+CHECK_KEPT_VC_QUEUES = False
+
+_Row = tuple[Any, ...]  # a queue row, (idx, submit_s, gpus, duration_s) or (idx, submit_s, gpus, nodes, duration_s)
 
 
 class Job(NamedTuple):
@@ -52,6 +59,21 @@ class Job(NamedTuple):
 def job_schedulable(job: Job, completed: set[int]) -> bool:
     """Return True when all of job's dependency indices are in the completed set."""
     return all(dep in completed for dep in job.dependencies)
+
+
+class _ScanFit:
+    """What one tick's scan of the queue knows about placement, used to skip attempts that cannot succeed.
+
+    During the scan jobs only start and none end, so the free GPUs only go down. A job that needs more GPUs than
+    are free in total cannot be placed. A consolidated shape ``(gpus, nodes)`` that failed once fails again, since
+    :func:`place_consolidated` finds a placement whenever one exists, and fewer free GPUs never make one exist.
+    """
+
+    __slots__ = ("free_total", "failed")
+
+    def __init__(self, free_total: int) -> None:
+        self.free_total = free_total  # free GPUs over all nodes; the kernel lowers it on every start
+        self.failed: set[tuple[int, int]] = set()  # (gpus, nodes) whose consolidated placement failed this tick
 
 
 class Placement(NamedTuple):
@@ -410,6 +432,9 @@ def run_backfill(
     if admission is not None and per_vc:
         admission.queue_policies = vc_policies
     queue_of = (lambda row: job_by_idx[row[0]].vc) if per_vc else None
+    # The queued rows of each VC in queue order, kept in step with ``pending`` so the per-VC admission does not split
+    # the whole queue on every tick. Re-sorting by priority reorders ``pending``, so then it is split every tick.
+    queued_by_vc: dict[str, list[_Row]] | None = {} if per_vc and admission is not None and not priorities else None
 
     time = arrivals[0][1]
     # --------------------------------------
@@ -431,7 +456,7 @@ def run_backfill(
             if per_vc:
                 _admit_backfill_per_vc(
                     admission, vc_policies, pending, first_new, running, time, job_by_idx, feasible_for,
-                    consolidated=False, overtaken=overtaken, is_backfill=not fifo,
+                    consolidated=False, overtaken=overtaken, is_backfill=not fifo, queued_by_vc=queued_by_vc,
                 )
             else:
                 first_new = _admit_backfill_halt(admission, pending, first_new, time, overtaken, not fifo)
@@ -447,9 +472,10 @@ def run_backfill(
         # Record head-of-queue: find the first schedulable job in sorted order; it is the head
         # this tick. Only record the time if it hasn't been set yet (we want the *first* tick it
         # reached the head, not the most recent).
-        _mark_heads(pending, job_by_idx, completed, head_times, time, per_vc, fifo)
+        _mark_heads(pending, job_by_idx, completed, head_times, time, per_vc, fifo, queued_by_vc)
 
         blocked_vcs: set[str] = set()  # fifo: VCs whose queue is blocked by an earlier job this tick
+        scan = _ScanFit(sum(free))
         for queue_pos, (index, _submit, gpus, duration) in enumerate(pending):
             if fifo and job_by_idx[index].vc in blocked_vcs:
                 continue
@@ -459,7 +485,7 @@ def run_backfill(
                 continue
             job_vc, quota = _job_vc_and_quota(job_by_idx[index], vc_quotas, total)
             # Skip (don't block the queue) a job whose VC quota or node capacity can't take it now
-            assigned = _try_place_within_quota(free, gpus, vc_quotas, vc_in_use, job_vc, quota)
+            assigned = _try_place_within_quota(free, gpus, vc_quotas, vc_in_use, job_vc, quota, scan)
             if assigned is None:
                 # Fair-share: charged only when this attempt was blocked by the VC quota. Uncapped VCs
                 # have no quota to be held back by.
@@ -470,6 +496,7 @@ def run_backfill(
                 continue
             for node_id, count in assigned:
                 free[node_id] -= count
+            scan.free_total -= gpus
             _vc_charge(vc_quotas, vc_in_use, job_vc, gpus)
             nodes = tuple(assigned)
             heapq.heappush(running, (time + duration, index, nodes))
@@ -483,12 +510,14 @@ def run_backfill(
         # A strict queue (fifo) never starts a job ahead of an older one of its VC, so there is nothing to count.
         if not fifo:
             _count_overtaken(overtaken, pending, admitted, queue_of)
+        if queued_by_vc is not None and admitted:
+            _drop_started(queued_by_vc, pending, admitted, job_by_idx)
         for queue_pos in reversed(admitted):
             pending.pop(queue_pos)
 
         # After removing admitted jobs, the first schedulable job remaining becomes the new head
         # at this same tick time (it had no one ahead of it once the admitted jobs departed).
-        _mark_heads(pending, job_by_idx, completed, head_times, time, per_vc, fifo)
+        _mark_heads(pending, job_by_idx, completed, head_times, time, per_vc, fifo, queued_by_vc)
 
         candidates: list[float] = []
         if next_arrival < n:
@@ -742,6 +771,7 @@ def _admit_backfill_per_vc(
     empty: Sequence[int] = (),
     overtaken: Mapping[int, int] | None = None,
     is_backfill: bool = True,
+    queued_by_vc: dict[str, list[_Row]] | None = None,
 ) -> None:
     """Admission with one queue per VC (``vc_queues``): every VC runs its own policy on its own jobs.
 
@@ -751,21 +781,40 @@ def _admit_backfill_per_vc(
     starvation check, weights and halted queue are its own. ``pending`` is rebuilt in place in the same
     layout as the single-queue path: the jobs already queued (unchanged order), then the released jobs of
     every VC (by submit time), then the admitted arrivals (in arrival order, re-sized).
+
+    Only the VCs with arrivals or held jobs are processed. For any other VC both steps change nothing. There
+    are no new rows to re-size and no held jobs to release. The halt step would still refresh the policy's
+    weights and switch, but every reader (``admit`` and the halt step) refreshes them first, so skipping is
+    safe. On most ticks no VC is left, and the queue is not even split.
+
+    ``queued_by_vc`` holds the kernel's per-VC queues (each VC's rows of ``pending[:first_new]``, in queue
+    order). They are read instead of splitting the queue, and the rows added to ``pending`` here are added to
+    them too. The kernel removes the rows of the jobs it starts. Without it the queue is split on each call.
     """
-    queued, arrivals = pending[:first_new], pending[first_new:]
-    # Split the rows by VC in one pass each (order kept). Filtering the whole queue once per VC made every tick
-    # cost VCs x queue length, the main cost of runs with long queues.
-    queued_by_vc: dict[str, list[tuple]] = {}
-    for row in queued:
-        queued_by_vc.setdefault(job_by_idx[row[0]].vc, []).append(row)
+    arrivals = pending[first_new:]
     arrivals_by_vc: dict[str, list[tuple]] = {}
     for row in arrivals:
         arrivals_by_vc.setdefault(job_by_idx[row[0]].vc, []).append(row)
-    running_by_vc: dict[str, list[tuple[float, int, tuple[tuple[int, int], ...]]]] = {}
+    if queued_by_vc is not None and CHECK_KEPT_VC_QUEUES:
+        _check_kept_vc_queues(queued_by_vc, pending[:first_new], job_by_idx)
+    holding = {vc for vc, policy in policies.items() if getattr(policy, "halted_queue", None)}
+    vcs = sorted(arrivals_by_vc.keys() | holding)
+    if not vcs:
+        return
+    kept = queued_by_vc is not None
+    if queued_by_vc is None:
+        # Split the rows by VC in one pass (order kept). Filtering the whole queue once per VC made every tick
+        # cost VCs x queue length, the main cost of runs with long queues.
+        queued_by_vc = {vc: [] for vc in vcs}
+        for row in pending[:first_new]:
+            rows = queued_by_vc.get(job_by_idx[row[0]].vc)
+            if rows is not None:
+                rows.append(row)
+    running_by_vc: dict[str, list[tuple[float, int, tuple[tuple[int, int], ...]]]] = {vc: [] for vc in vcs}
     for entry in running:
-        running_by_vc.setdefault(job_by_idx[entry[1]].vc, []).append(entry)
-    # VCs with a policy already may hold halted jobs even with nothing queued now: refresh them too
-    vcs = sorted(queued_by_vc.keys() | arrivals_by_vc.keys() | policies.keys())
+        entries = running_by_vc.get(job_by_idx[entry[1]].vc)
+        if entries is not None:
+            entries.append(entry)
     released_all: list[tuple] = []
     admitted_by_idx: dict[int, tuple] = {}
     for vc in vcs:
@@ -776,7 +825,7 @@ def _admit_backfill_per_vc(
         n_queued = len(vc_queued)
         sub = vc_queued + arrivals_by_vc.get(vc, [])  # a new list, since the steps below edit it in place
         sub_first_new = _admit_backfill_halt(policy, sub, n_queued, time, overtaken, is_backfill)
-        vc_running = running_by_vc.get(vc, [])
+        vc_running = running_by_vc[vc]
         _admit_backfill(
             policy, sub, sub_first_new, vc_running, time, job_by_idx, feasible_for,
             consolidated=consolidated, empty=empty, overtaken=overtaken, is_backfill=is_backfill,
@@ -784,7 +833,39 @@ def _admit_backfill_per_vc(
         released_all += sub[n_queued:sub_first_new]
         admitted_by_idx.update((row[0], row) for row in sub[sub_first_new:])
     released_all.sort(key=lambda row: row[1])  # stable: FIFO by submit time across VCs
-    pending[:] = queued + released_all + [admitted_by_idx[row[0]] for row in arrivals if row[0] in admitted_by_idx]
+    # Replace only the arrivals, so the cost does not grow with the queue
+    del pending[first_new:]
+    pending += released_all
+    pending += [admitted_by_idx[row[0]] for row in arrivals if row[0] in admitted_by_idx]
+    if kept:
+        for row in pending[first_new:]:
+            queued_by_vc.setdefault(job_by_idx[row[0]].vc, []).append(row)
+
+
+def _drop_started(
+    queued_by_vc: dict[str, list[_Row]], pending: Sequence[_Row], admitted: Sequence[int], job_by_idx: dict[int, Job]
+) -> None:
+    """Remove the jobs started this tick (their positions in ``pending`` are ``admitted``) from the kept per-VC queues.
+
+    Only the lists of the VCs with starts are filtered, so the cost is their length, not the whole queue's.
+    """
+    started: dict[str, set[int]] = {}
+    for queue_pos in admitted:
+        idx = pending[queue_pos][0]
+        started.setdefault(job_by_idx[idx].vc, set()).add(idx)
+    for vc, indices in started.items():
+        queued_by_vc[vc] = [row for row in queued_by_vc[vc] if row[0] not in indices]
+
+
+def _check_kept_vc_queues(
+    queued_by_vc: Mapping[str, list[_Row]], queued: Sequence[_Row], job_by_idx: dict[int, Job]
+) -> None:
+    """Debug check (``CHECK_KEPT_VC_QUEUES``). The kept per-VC queues must equal a fresh split of ``queued``."""
+    fresh: dict[str, list[_Row]] = {}
+    for row in queued:
+        fresh.setdefault(job_by_idx[row[0]].vc, []).append(row)
+    if {vc: rows for vc, rows in queued_by_vc.items() if rows} != fresh:
+        raise AssertionError("the kept per-VC queues differ from a fresh split of the queue")
 
 
 def _mark_heads(
@@ -795,6 +876,7 @@ def _mark_heads(
     time: float,
     per_vc: bool,
     fifo: bool,
+    queued_by_vc: Mapping[str, Sequence[_Row]] | None = None,
 ) -> None:
     """Record ``time`` as head_of_queue_s for each queue's head job that does not have one yet.
 
@@ -802,7 +884,20 @@ def _mark_heads(
     (``per_vc``) every VC has its own queue, so each VC's first schedulable pending job is a head. In
     a strict queue (``fifo``) only the VC's oldest pending job can be its head (and only if its
     dependencies are met). Rows are ``(idx, ...)`` tuples in queue order.
+
+    ``queued_by_vc`` is the kernel's per-VC split of ``pending`` (see :func:`_admit_backfill_per_vc`). With it,
+    each VC's head is read from its own list instead of scanning the whole queue.
     """
+    if per_vc and queued_by_vc is not None:
+        for rows in queued_by_vc.values():
+            for row in rows:
+                job = job_by_idx[row[0]]
+                if job_schedulable(job, completed):
+                    head_times.setdefault(job.idx, time)
+                    break
+                if fifo:
+                    break  # a strict queue's head is its oldest job, and it cannot start yet
+        return
     seen_vcs: set[str] = set()
     for row in pending:
         job = job_by_idx[row[0]]
@@ -903,10 +998,13 @@ def _try_place_within_quota(
     vc_in_use: dict[str, int],
     job_vc: str,
     quota: int,
+    scan: _ScanFit | None = None,
 ) -> list[tuple[int, int]] | None:
     """Flat-pool counterpart of :func:`_try_place_consolidated_within_quota` (tight-pack ``place``)."""
     if vc_quotas and vc_in_use.get(job_vc, 0) + gpus > quota:
         return None
+    if scan is not None and gpus > scan.free_total:
+        return None  # what ``place`` finds by summing ``free``
     return place(free, gpus)
 
 
@@ -920,15 +1018,24 @@ def _try_place_consolidated_within_quota(
     vc_in_use: dict[str, int],
     job_vc: str,
     quota: int,
+    scan: _ScanFit | None = None,
 ) -> list[tuple[int, int]] | None:
     """Check the VC quota first and only then try the node placement.
 
     Returns ``None`` without attempting placement when the job's VC cannot take ``gpus`` more GPUs;
     otherwise the :func:`place_consolidated` result (``None`` if the nodes cannot fit the job).
+    With ``scan`` (inside a backfill tick's scan) a placement that cannot succeed is not attempted.
     """
     if vc_quotas and vc_in_use.get(job_vc, 0) + gpus > quota:
+        return None  # a quota failure, so it does not go into ``scan.failed``
+    if scan is None:
+        return place_consolidated(free, gpus, nodes, node_gpus, spread=spread)
+    if gpus > scan.free_total or (gpus, nodes) in scan.failed:
         return None
-    return place_consolidated(free, gpus, nodes, node_gpus, spread=spread)
+    assigned = place_consolidated(free, gpus, nodes, node_gpus, spread=spread)
+    if assigned is None:
+        scan.failed.add((gpus, nodes))
+    return assigned
 
 
 def _prepare_consolidated(
@@ -1180,6 +1287,9 @@ def run_backfill_consolidated(
     if admission is not None and per_vc:
         admission.queue_policies = vc_policies
     queue_of = (lambda row: job_by_idx[row[0]].vc) if per_vc else None
+    # The queued rows of each VC in queue order, kept in step with ``pending`` so the per-VC admission does not split
+    # the whole queue on every tick. Re-sorting by priority reorders ``pending``, so then it is split every tick.
+    queued_by_vc: dict[str, list[_Row]] | None = {} if per_vc and admission is not None and not priorities else None
     time = arrivals[0][1]
     while len(done) < n:
         first_new = len(pending)
@@ -1200,6 +1310,7 @@ def run_backfill_consolidated(
                 _admit_backfill_per_vc(
                     admission, vc_policies, pending, first_new, running, time, job_by_idx, feasible_for,
                     consolidated=True, empty=empty, overtaken=overtaken, is_backfill=not fifo,
+                    queued_by_vc=queued_by_vc,
                 )
             else:
                 first_new = _admit_backfill_halt(admission, pending, first_new, time, overtaken, not fifo)
@@ -1216,9 +1327,10 @@ def run_backfill_consolidated(
         # Record head-of-queue: find the first schedulable job in sorted order; it is the head
         # this tick. Only record the time if it hasn't been set yet (we want the *first* tick it
         # reached the head, not the most recent).
-        _mark_heads(pending, job_by_idx, completed, head_times, time, per_vc, fifo)
+        _mark_heads(pending, job_by_idx, completed, head_times, time, per_vc, fifo, queued_by_vc)
 
         blocked_vcs: set[str] = set()  # fifo: VCs whose queue is blocked by an earlier job this tick
+        scan = _ScanFit(sum(free))
         for queue_pos, (index, _submit, gpus, nodes, duration) in enumerate(pending):
             # fifo: if the job's VC is already in blocked_vcs, skip it, because an older job of that
             # VC is still waiting.
@@ -1233,7 +1345,7 @@ def run_backfill_consolidated(
             job_vc, quota = _job_vc_and_quota(job_by_idx[index], vc_quotas, capacity_gpus)
             # Skip (don't block the queue) a job whose VC quota or node capacity can't take it now
             assigned = _try_place_consolidated_within_quota(
-                free, gpus, nodes, node_gpus, spread, vc_quotas, vc_in_use, job_vc, quota
+                free, gpus, nodes, node_gpus, spread, vc_quotas, vc_in_use, job_vc, quota, scan
             )
             if assigned is None:
                 # Fair-share: charged only when this attempt was blocked by the VC quota. Uncapped VCs
@@ -1249,6 +1361,7 @@ def run_backfill_consolidated(
             # starts).
             for node_id, count in assigned:
                 free[node_id] -= count
+            scan.free_total -= gpus
             _vc_charge(vc_quotas, vc_in_use, job_vc, gpus)
             nodes_assignment = tuple(assigned)
             heapq.heappush(running, (time + duration, index, nodes_assignment))
@@ -1263,12 +1376,14 @@ def run_backfill_consolidated(
         # A strict queue (fifo) never starts a job ahead of an older one of its VC, so there is nothing to count.
         if not fifo:
             _count_overtaken(overtaken, pending, admitted, queue_of)
+        if queued_by_vc is not None and admitted:
+            _drop_started(queued_by_vc, pending, admitted, job_by_idx)
         for queue_pos in reversed(admitted):
             pending.pop(queue_pos)
 
         # After removing admitted jobs, the first schedulable job remaining becomes the new head
         # at this same tick time (it had no one ahead of it once the admitted jobs departed).
-        _mark_heads(pending, job_by_idx, completed, head_times, time, per_vc, fifo)
+        _mark_heads(pending, job_by_idx, completed, head_times, time, per_vc, fifo, queued_by_vc)
 
         candidates: list[float] = []
         if next_arrival < n:

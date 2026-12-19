@@ -29,8 +29,9 @@ class AdmissionPolicyFairGPUJobCount(AdmissionPolicyFairGPU):
         """Refresh the weights (wait share over job count share); returns the percentile wait per category."""
         p90_waits = super()._update_weights(now, pending)  # self.weights = queue time share per category
         counts = [0] * len(self.categories)
+        index = self.categories.index
         for item in pending:
-            counts[self.categories.index(item[0])] += 1
+            counts[index(item[0])] += 1
         total = len(pending)
         weights = []
         for wait_share, count in zip(self.weights, counts):

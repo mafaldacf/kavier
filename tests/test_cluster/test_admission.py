@@ -11,12 +11,14 @@ import json
 import random
 import subprocess
 import sys
+from bisect import bisect_left
 from pathlib import Path
 
 import pytest
 
 from kavier.sdk.cluster import schedule
 from kavier.sdk.cluster.core import admission as admission_module
+from kavier.sdk.cluster.core import engine
 from kavier.sdk.cluster.core.admission import base as _admission_base
 from kavier.sdk.cluster.core.admission import fair_gpu as _admission_fair_gpu
 from kavier.sdk.cluster.core.admission import (
@@ -85,6 +87,25 @@ def test_custom_categories_and_index() -> None:
     cats = Categories.from_mapping({"S": 1, "M": 9, "L": 17})
     assert len(cats) == 3
     assert [cats.index(g) for g in (1, 8, 9, 16, 17, 99)] == [0, 0, 1, 1, 2, 2]
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        DEFAULT_CATEGORIES,
+        # the category sets of the admission task configs
+        {"S": 1, "M": 2, "L": 4, "XL": 8},
+        {"S": 1, "M": 2, "L": 8, "XL": 16},
+        {"S": 1, "M": 4, "L": 8, "XL": 16},
+        {"S": 1, "M": 5, "L": 9, "XL": 17},
+    ],
+)
+def test_memoized_category_index_matches_bisect(spec: dict[str, int]) -> None:
+    cats = Categories.from_mapping(spec)
+    for _ in range(2):  # the second pass reads the cache
+        assert [cats.index(g) for g in range(129)] == [bisect_left(cats.bounds, g) for g in range(129)]
+    assert cats == Categories.from_mapping(spec) and hash(cats) == hash(Categories.from_mapping(spec))
+    assert "_index_cache" not in repr(cats)
 
 
 @pytest.mark.parametrize(
@@ -610,6 +631,68 @@ def test_vc_queues_hold_is_recorded_and_only_the_starved_vc_holds(policy: str) -
     assert held.released_at_s > held.halted_at_s == 100.0
     assert rec["other_xs"].admission_time_s == 0
     assert result.cluster.n_halted == 2
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_vc_queues_hold_releases_on_a_tick_with_no_arrivals(policy: str) -> None:
+    """The per-VC step skips the VCs with no arrivals and no held jobs, but never a VC that holds jobs.
+
+    vc_a holds its late jobs at t=100. s1 and s2 start when the hog ends (t=1000), still starved, and end at t=1010.
+    No job arrives at t=1010, yet the switch turns off then and the held jobs are released and start on that tick.
+    vc_b has a job queued from t=1 with no arrivals after it, so its VC is skipped on the later ticks.
+    """
+    jobs = [{**job, "vc": "vc_a"} for job in _HOLD_JOBS]
+    jobs.append({"submit_s": 1.0, "gpus": 2, "duration_s": 5000.0, "nodes": 1, "job_id": "b_wait", "vc": "vc_b"})
+    result = schedule(
+        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="hold", admission_base_threshold_s=10.0,
+        vc_quotas=_VC_QUOTAS, vc_queues=True,
+    )
+    rec = {r.job_id: r for r in result.jobs}
+    assert sorted(j for j, r in rec.items() if r.halted) == ["late_s", "late_xs"]
+    for job_id in ("late_s", "late_xs"):
+        assert (rec[job_id].halted_at_s, rec[job_id].released_at_s, rec[job_id].start_s) == (100.0, 1010.0, 1010.0)
+    assert (rec["s1"].start_s, rec["s2"].start_s, rec["b_wait"].start_s) == (1000.0, 1000.0, 1000.0)
+    assert not rec["b_wait"].halted
+
+
+def _random_vc_jobs(seed: int, n: int = 150) -> list[dict]:
+    """A busy trace over 3 VCs, where many arrivals share a tick."""
+    rng = random.Random(seed)
+    jobs = []
+    for i in range(n):
+        job = {
+            "submit_s": float(rng.choice([rng.randint(0, 600), (i // 10) * 30])),
+            "gpus": rng.choice([1, 1, 2, 4, 6, 8, 12, 16]),
+            "duration_s": float(rng.randint(5, 400)),
+            "nodes": 1,
+            "job_id": f"j{i}",
+            "vc": rng.choice(["vc_a", "vc_b", "vc_c"]),
+        }
+        job["nodes"] = max(1, -(-job["gpus"] // 8))
+        jobs.append(job)
+    return jobs
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("admission", ["none", "hold", "fair-gpu", "fair-gpu-jobcount"])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_vc_queues_kept_between_ticks_match_a_fresh_split(policy: str, admission: str, seed: int) -> None:
+    # The autouse fixture turns on CHECK_KEPT_VC_QUEUES, so every tick compares the kept per-VC queues with a fresh
+    # split and raises on any difference. Tight quotas and a starvation threshold of 10 s make jobs wait, get held,
+    # get released and get resized.
+    result = schedule(
+        _random_vc_jobs(seed), policy=policy, num_nodes=3, node_gpus=8, admission=admission,
+        admission_base_threshold_s=10.0, vc_quotas={"vc_a": 12, "vc_b": 16, "vc_c": 24}, vc_queues=True,
+    )
+    assert len(result.jobs) == 150
+
+
+def test_kept_vc_queues_check_catches_a_difference() -> None:
+    jobs = {i: engine.Job(i, 0.0, 1, 10.0, 1, vc=vc) for i, vc in enumerate(["vc_a", "vc_b", "vc_a"])}
+    queued = [(i, 0.0, 1, 10.0) for i in jobs]
+    engine._check_kept_vc_queues({"vc_a": [queued[0], queued[2]], "vc_b": [queued[1]], "vc_c": []}, queued, jobs)
+    with pytest.raises(AssertionError, match="kept per-VC queues"):
+        engine._check_kept_vc_queues({"vc_a": [queued[2], queued[0]], "vc_b": [queued[1]]}, queued, jobs)
 
 
 def test_for_queue_copies_share_the_per_job_records_but_not_the_starvation_state() -> None:

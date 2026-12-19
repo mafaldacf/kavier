@@ -11,6 +11,10 @@ style), while ``spread=False`` (default) uses tightest-fit (least-free first, bi
 
 from __future__ import annotations
 
+import random
+
+import pytest
+
 from kavier.sdk.cluster.core.engine import place_consolidated
 
 
@@ -109,3 +113,22 @@ def test_spread_does_not_mutate_free() -> None:
     free = [8, 4, 8, 4]
     place_consolidated(free, 8, 1, 8, spread=True)
     assert free == [8, 4, 8, 4]
+
+
+@pytest.mark.parametrize("spread", [False, True])
+def test_a_failed_placement_still_fails_with_fewer_free_gpus(spread: bool) -> None:
+    # The backfill kernels skip a (gpus, nodes) shape that failed earlier in the same tick, since free GPUs only go
+    # down during a tick. That needs this: the greedy placement finds one whenever one exists, so it never succeeds
+    # with less room after failing with more. Mixed node sizes cover heterogeneous clusters.
+    rng = random.Random(0)
+    checked = 0
+    for _ in range(3000):
+        caps = [rng.choice([2, 4, 8]) for _ in range(rng.randint(1, 8))]
+        free = [rng.randint(0, cap) for cap in caps]
+        gpus, nodes = rng.randint(1, 24), rng.randint(1, 6)
+        if place_consolidated(free, gpus, nodes, max(caps), spread=spread) is not None:
+            continue
+        less = [max(0, f - rng.randint(0, 3)) for f in free]
+        assert place_consolidated(less, gpus, nodes, max(caps), spread=spread) is None
+        checked += 1
+    assert checked > 500
