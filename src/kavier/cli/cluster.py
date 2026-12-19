@@ -293,7 +293,8 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         default=None,
         help="Optional path to a VC quotas CSV (columns: vc, quota_gpus). When provided, each VC's "
         "in-flight GPU count is capped to its quota; jobs that would exceed the cap are held until "
-        "enough VC GPUs free up. A warning is emitted for VCs with no matching entry (their jobs are uncapped).",
+        "enough VC GPUs free up. A warning is emitted for VCs with GPU jobs but no matching entry "
+        "(their jobs are uncapped).",
     )
     parser.add_argument(
         "--vc-queues",

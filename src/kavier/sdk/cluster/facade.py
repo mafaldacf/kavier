@@ -570,7 +570,8 @@ def schedule(
         {k: int(v) for k, v in vc_quotas.items()} if vc_quotas else None
     )
     if vc_quotas_int:
-        unlisted = sorted({j["vc"] for j in norm} - vc_quotas_int.keys())
+        # skip VCs of CPU-only jobs: a quota caps GPUs, and admission never resizes a 0-GPU job
+        unlisted = sorted({j["vc"] for j in norm if j["gpus"] > 0} - vc_quotas_int.keys())
         if unlisted:
             warnings.warn(
                 f"VC(s) {unlisted} have no row in the VC quotas; their jobs are not limited by a quota",

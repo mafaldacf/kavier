@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import pytest
 
 from kavier.sdk.cluster import schedule
@@ -101,6 +103,25 @@ def test_unknown_vc_in_quota_dict_is_uncapped(policy):
     assert starts["1"] == pytest.approx(0.0), (
         f"policy={policy}: vc_b has no quota entry, should not be delayed, got {starts['1']}"
     )
+
+
+def test_warns_for_vc_with_gpu_jobs_but_no_quota():
+    """A VC with GPU jobs and no quota entry is uncapped, so the facade warns about it."""
+    jobs = _jobs([(0.0, 4, 10.0, "vc_a"), (0.0, 0, 10.0, "vc_b"), (0.0, 2, 10.0, "vc_b")])
+    with pytest.warns(UserWarning, match=r"\['vc_b'\] have no row in the VC quotas"):
+        schedule(jobs, policy="distributed-fcfs", num_nodes=1, node_gpus=8, vc_quotas={"vc_a": 4})
+
+
+def test_no_warning_for_vc_with_only_cpu_jobs():
+    """A VC whose jobs all ask for 0 GPUs needs no quota (a quota caps GPUs), so there is no warning.
+
+    Regression: the Helios Venus VC vcaC7 has only CPU jobs and no GPU data, so it has no quota row.
+    """
+    jobs = _jobs([(0.0, 4, 10.0, "vc_a"), (0.0, 0, 10.0, "vc_cpu"), (5.0, 0, 10.0, "vc_cpu")])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*no row in the VC quotas.*")
+        result = schedule(jobs, policy="distributed-fcfs", num_nodes=1, node_gpus=8, vc_quotas={"vc_a": 4})
+    assert result.dropped == []
 
 
 @pytest.mark.parametrize("policy", POLICIES)
