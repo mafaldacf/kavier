@@ -141,8 +141,9 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         """Return the ``(gpus, duration_s)`` the job ``idx`` arriving at ``now`` should run with.
 
         ``pending`` is ``(gpus, submit_s[, overtaken])`` of the jobs already queued, ``running`` the GPU count of
-        each running job. ``feasible`` is accepted for the callers' sake but ignored: the cluster size and
-        the job's VC quota do not cap the choice. A changed job is recorded in :attr:`resizes`. A job may
+        each running job. ``feasible`` tells whether a size can ever start (it fits the cluster and the job's VC
+        quota). A size that cannot is never picked, since the job would wait forever and, in a strict VC queue, block
+        every later job of its VC. A changed job is recorded in :attr:`resizes`. A job may
         shrink down to 1 GPU, unless ``allow_shrink`` is off.
         A job with 0 GPUs, of 0 seconds or with empty training metadata is never resized (see :meth:`_skips_service`).
         """
@@ -154,7 +155,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             return gpus, duration_s
         if self._skips_service(idx, gpus):  # no reason to resize it, or unknown throughput: let it pass unchanged
             return gpus, duration_s
-        fairest = self._fairest_gpus_within_limits(idx, gpus, pending)
+        fairest = self._fairest_gpus_within_limits(idx, gpus, pending, feasible)
         no_size_reason = self._no_size_reason.get(idx)
         if no_size_reason is not None:  # /recommend gave no size: the job keeps what it asked for (recorded as skipped)
             self._record_skip(idx, gpus, fairest, pending, now, is_backfill, no_size_reason)
@@ -164,6 +165,9 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         best, best_score = fairest.gpus, fairest.jain_index  # may be replaced below by a recommendation
 
         recommended, source, fallback_reason = self._query_recommender_service(idx, gpus, duration_s, best)
+        if recommended is not None and recommended.gpus != gpus and not feasible(recommended.gpus):
+            # The service answered a size that can never start: keep the job's size, as for no answer
+            recommended, source, fallback_reason = None, "fallback", "infeasible-size"
         # The service was consulted but returned no recommendation: skip the resize and record it.
         skipped = recommended is None and source == "fallback"
 
@@ -413,8 +417,14 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         sizes = {2**k for k in range(self.max_requested_gpus.bit_length())}  # 1, 2, 4, ... up to the largest request
         return sorted(sizes | {gpus})
 
-    def _fairest_gpus_within_limits(self, idx: int, gpus: int, pending: Sequence[Any]) -> FairestGpus:
-        """The GPU count the policy picks for job ``idx`` within its limits, with the options behind that choice."""
+    def _fairest_gpus_within_limits(
+        self, idx: int, gpus: int, pending: Sequence[Any], feasible: Callable[[int], bool] | None = None
+    ) -> FairestGpus:
+        """The GPU count the policy picks for job ``idx`` within its limits, with the options behind that choice.
+
+        With ``feasible``, the sizes that can never start (see :meth:`admit`) are not weighed. The job's own size is
+        always kept: the engine already made it fit.
+        """
         if self.cluster_capacity_gpus is None:
             raise ValueError("cluster_capacity_gpus must be set")
         if gpus > self.cluster_capacity_gpus:
@@ -422,6 +432,8 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         self._no_size_reason.pop(idx, None)  # set again below if the service gives no size this time
 
         candidates = self._candidate_gpus(gpus)
+        if feasible is not None:
+            candidates = [g for g in candidates if g == gpus or feasible(g)]
         floor, ceiling = self._floor(idx, gpus), self._ceiling(gpus)
         allowed = [g for g in candidates if floor <= g <= ceiling]  # the job's limits (no shrink, growth cap)
         if not allowed:  # only when a subclass raises the floor above the ceiling (e.g. fair-gpu-oom-only)

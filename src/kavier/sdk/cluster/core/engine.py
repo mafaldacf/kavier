@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
 from kavier.sdk.cluster.core.admission import BaseAdmission
+from kavier.sdk.cluster.core.admission.base import resized_nodes
 from kavier.sdk.cluster.vocab import Oversized
 
 # Tuning switch for ``Placement.fairshare_delay_s`` (see :class:`Placement`). Fair-share delay is the
@@ -529,11 +530,12 @@ def _distributed_feasible(capacity_gpus: int, job: Job, vc_quotas: dict[str, int
 def _consolidated_feasible(
     empty: Sequence[int], nodes: int, node_gpus: int, job: Job, vc_quotas: dict[str, int] | None
 ) -> Callable[[int], bool]:
-    """Predicate: can a ``g``-GPU version of ``job`` (replicas ``min(nodes, g)``) ever be placed
-    consolidated on the otherwise-empty cluster ``empty`` and fit its VC quota?"""
+    """Predicate: can a ``g``-GPU version of ``job`` ever be placed consolidated on the otherwise-empty
+    cluster ``empty`` and fit its VC quota? A resized job gets more nodes when its GPUs need them
+    (:func:`resized_nodes`), so ``g`` is split over that node count, not over the ``nodes`` it asked for."""
     return lambda g: (
         _within_quota(job, g, vc_quotas)
-        and place_consolidated(list(empty), g, max(1, min(nodes, g)), node_gpus) is not None
+        and place_consolidated(list(empty), g, resized_nodes(nodes, g, empty), node_gpus) is not None
     )
 
 

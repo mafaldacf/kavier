@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from kavier.sdk.cluster.core.admission.base import FairestGpus
@@ -48,7 +48,9 @@ class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
     ) -> tuple[Any | None, str, str]:
         return None, "none", ""  # no /duration, so admit rescales the duration linearly
 
-    def _fairest_gpus_within_limits(self, idx: int, gpus: int, pending: Sequence[Any]) -> FairestGpus:
+    def _fairest_gpus_within_limits(
+        self, idx: int, gpus: int, pending: Sequence[Any], feasible: Callable[[int], bool] | None = None
+    ) -> FairestGpus:
         """fair-gpu's pick for job ``idx``, among the sizes at or above its minimum GPUs.
 
         The minimum is stored in ``min_gpus[idx]``, where ``_floor`` reads it to drop the smaller sizes.
@@ -60,7 +62,7 @@ class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
             self.min_gpus[idx] = None
             self._no_size_reason[idx] = failure.reason
             return self._keep_requested_size(idx, gpus, pending)
-        return super()._fairest_gpus_within_limits(idx, gpus, pending)
+        return super()._fairest_gpus_within_limits(idx, gpus, pending, feasible)
 
     def _job_min_gpus(self, idx: int) -> int | None:
         """Fewest GPUs job ``idx`` needs to avoid OOM, or None when it is unknown.

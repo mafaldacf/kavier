@@ -874,7 +874,9 @@ def schedule(
         else:
             infeasible = job["gpus"] > capacity
         quota = vc_quotas_int.get(job["vc"]) if vc_quotas_int else None
-        requested = min(job["gpus"], capacity)  # what the engine actually tries to place after capping
+        resize = resizes.get(job["index"])
+        job_gpus = resize.new_gpus if resize else job["gpus"]  # a resized job is placed with its new size
+        requested = min(job_gpus, capacity)  # what the engine actually tries to place after capping
         if infeasible and oversized == Oversized.DROP:
             drop_reasons[job["job_id"]] = (
                 f"oversized: requests {job['gpus']} GPUs on {job['nodes']} node(s) "

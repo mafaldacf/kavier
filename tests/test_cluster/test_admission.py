@@ -23,6 +23,8 @@ from kavier.sdk.cluster.core.admission import (
     DEFAULT_CATEGORIES,
     DEFAULT_OVERTAKEN,
     AdmissionPolicyFairGPU,
+    AdmissionPolicyFairGPUJobCount,
+    AdmissionPolicyFairGPUOOMOnly,
     AdmissionPolicyHold,
     AdmissionPolicyJobHalt,
     AdmissionPolicyFairGPU,
@@ -507,6 +509,49 @@ def test_vc_quota_bounds_resized_jobs(policy: str) -> None:
     assert not result.dropped
 
 
+@pytest.mark.parametrize("admission", ["fair-gpu", "fair-gpu-jobcount"])
+@pytest.mark.parametrize("vc_queues", [False, True])
+@pytest.mark.parametrize("policy", POLICIES)
+def test_resized_job_stays_within_its_vc_quota(policy: str, vc_queues: bool, admission: str) -> None:
+    """Same trace as ``_HOLD_JOBS``, where fair-gpu grows 'late_s' from 4 to 8 GPUs, but the S jobs run in a VC
+    with a 6-GPU quota. A job above its VC quota can never start, so it was dropped. In a strict VC queue it also
+    blocked 'after', the next job of its VC, which was dropped too."""
+    jobs = [{**job, "vc": "big" if job["job_id"] == "hog" else "small"} for job in _HOLD_JOBS]
+    jobs.append({"submit_s": 200.0, "gpus": 1, "duration_s": 10.0, "nodes": 1, "job_id": "after", "vc": "small"})
+    result = schedule(
+        jobs, policy=policy, num_nodes=2, node_gpus=8, admission=admission, admission_base_threshold_s=10.0,
+        vc_quotas={"big": 16, "small": 6}, vc_queues=vc_queues,
+    )
+    assert not result.dropped
+    assert any(r.resized for r in result.jobs)  # the policy still acts, within the quota
+    assert all(r.gpus <= 6 for r in result.jobs if r.job_id != "hog")
+
+
+@pytest.mark.parametrize(
+    "policy_class", [AdmissionPolicyFairGPU, AdmissionPolicyFairGPUJobCount, AdmissionPolicyFairGPUOOMOnly]
+)
+def test_admit_never_picks_a_size_the_engine_cannot_place(policy_class: type[AdmissionPolicyFairGPU]) -> None:
+    # Same queue as test_sizes_job_to_balance_pending_queue_shares, where 8 GPUs is the fairest size. When the engine
+    # says 8 GPUs can never start (e.g. above the VC quota), the job keeps its 12 GPUs, the next fairest size.
+    policy = policy_class(categories=SML, cluster_capacity_gpus=1 << 20, job_specs=_TRACE_SPECS)
+    policy.policy_action_enabled = True
+    policy.weights = [0.1, 0.1, 0.8]
+    policy.check_starvation = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    policy.check_hol_blocking = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    assert policy.admit(1.0, 7, 12, 100.0, pending=[(8, 0.0)], running=[9], feasible=lambda g: g != 8) == (12, 100.0)
+    assert 7 not in policy.resizes
+
+
+def test_consolidated_feasible_uses_the_resized_node_count_and_the_vc_quota() -> None:
+    from kavier.sdk.cluster.core.engine import Job, _consolidated_feasible
+
+    job = Job(idx=0, submit_s=0.0, gpus=1, duration_s=10.0, nodes=1, vc="a")
+    fits = _consolidated_feasible([8, 8], 1, 8, job, None)
+    assert fits(16) and not fits(17)  # a 1-node job may grow over both nodes, but not past the cluster
+    within_quota = _consolidated_feasible([8, 8], 1, 8, job, {"a": 6})
+    assert within_quota(6) and not within_quota(8)
+
+
 def test_invalid_admission_rejected() -> None:
     with pytest.raises(ValueError, match="admission must be one of"):
         schedule([(0, 1, 1)], num_nodes=1, node_gpus=1, admission="nope")
@@ -846,6 +891,22 @@ def test_service_recommendation_applied() -> None:
     assert policy.recommendation_used == {0}
     assert policy.recommendation_source[0] == "service"
     assert policy.recommendation_linear_estimates[0] == 500.0
+
+
+def test_service_answer_that_can_never_start_keeps_the_job_size() -> None:
+    from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+
+    def mock_recommend(_req):
+        return ServiceRecommendation(gpus=4, nodes=1, duration_s=321.0, est_duration_linear_s=500.0)
+
+    policy = _on([1 / 3, 1 / 3, 1 / 3])
+    policy.cluster_capacity_gpus = 64
+    policy.service_recommend_fn = mock_recommend
+    policy.job_specs = {0: _valid_job_spec("j0", 20, 1, 100.0)}
+    # The service answers 4 GPUs, but 4 GPUs can never start (e.g. above the VC quota): the job keeps its 20 GPUs
+    assert policy.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12, 20], lambda g: g != 4) == (20, 100.0)
+    assert policy.recommendation_fallback_reason[0] == "infeasible-size"
+    assert 0 not in policy.resizes
 
 
 def test_service_recommendation_none_skips_resize() -> None:
