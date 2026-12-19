@@ -480,7 +480,9 @@ def run_backfill(
                 index, time, gpus, nodes, hoq, fairshare_behind.get(index, 0.0), fairshare_heads.get(index, 0.0)
             )
             admitted.append(queue_pos)
-        _count_overtaken(overtaken, pending, admitted, queue_of)
+        # A strict queue (fifo) never starts a job ahead of an older one of its VC, so there is nothing to count.
+        if not fifo:
+            _count_overtaken(overtaken, pending, admitted, queue_of)
         for queue_pos in reversed(admitted):
             pending.pop(queue_pos)
 
@@ -750,23 +752,31 @@ def _admit_backfill_per_vc(
     layout as the single-queue path: the jobs already queued (unchanged order), then the released jobs of
     every VC (by submit time), then the admitted arrivals (in arrival order, re-sized).
     """
-    def vc_of(row: tuple) -> str:
-        return job_by_idx[row[0]].vc
-
     queued, arrivals = pending[:first_new], pending[first_new:]
+    # Split the rows by VC in one pass each (order kept). Filtering the whole queue once per VC made every tick
+    # cost VCs x queue length, the main cost of runs with long queues.
+    queued_by_vc: dict[str, list[tuple]] = {}
+    for row in queued:
+        queued_by_vc.setdefault(job_by_idx[row[0]].vc, []).append(row)
+    arrivals_by_vc: dict[str, list[tuple]] = {}
+    for row in arrivals:
+        arrivals_by_vc.setdefault(job_by_idx[row[0]].vc, []).append(row)
+    running_by_vc: dict[str, list[tuple[float, int, tuple[tuple[int, int], ...]]]] = {}
+    for entry in running:
+        running_by_vc.setdefault(job_by_idx[entry[1]].vc, []).append(entry)
     # VCs with a policy already may hold halted jobs even with nothing queued now: refresh them too
-    vcs = sorted({vc_of(row) for row in pending} | set(policies))
+    vcs = sorted(queued_by_vc.keys() | arrivals_by_vc.keys() | policies.keys())
     released_all: list[tuple] = []
     admitted_by_idx: dict[int, tuple] = {}
     for vc in vcs:
         policy = policies.get(vc)
         if policy is None:
             policy = policies[vc] = admission.for_queue(vc)
-        sub = [row for row in queued if vc_of(row) == vc]
-        n_queued = len(sub)
-        sub += [row for row in arrivals if vc_of(row) == vc]
+        vc_queued = queued_by_vc.get(vc, [])
+        n_queued = len(vc_queued)
+        sub = vc_queued + arrivals_by_vc.get(vc, [])  # a new list, since the steps below edit it in place
         sub_first_new = _admit_backfill_halt(policy, sub, n_queued, time, overtaken, is_backfill)
-        vc_running = [entry for entry in running if job_by_idx[entry[1]].vc == vc]
+        vc_running = running_by_vc.get(vc, [])
         _admit_backfill(
             policy, sub, sub_first_new, vc_running, time, job_by_idx, feasible_for,
             consolidated=consolidated, empty=empty, overtaken=overtaken, is_backfill=is_backfill,
@@ -1250,7 +1260,9 @@ def run_backfill_consolidated(
                 fairshare_behind.get(index, 0.0), fairshare_heads.get(index, 0.0),
             )
             admitted.append(queue_pos)
-        _count_overtaken(overtaken, pending, admitted, queue_of)
+        # A strict queue (fifo) never starts a job ahead of an older one of its VC, so there is nothing to count.
+        if not fifo:
+            _count_overtaken(overtaken, pending, admitted, queue_of)
         for queue_pos in reversed(admitted):
             pending.pop(queue_pos)
 

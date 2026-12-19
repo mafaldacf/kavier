@@ -7,9 +7,10 @@ GPUs-in-use and queue-depth staircases the timeline figure draws (on one shared 
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from fractions import Fraction
+from itertools import accumulate
 
 # Tunables for the queue-contention measurements in :func:`contention_metrics` (queue_len, queue_gpus,
 # queue_gputime and the three *_growth_rate fields). They are read at call time, so they can be changed
@@ -20,6 +21,10 @@ QUEUE_COUNT_SIMULTANEOUS_SUBMISSIONS = True
 
 # When True, job i itself is counted in its own metrics.
 QUEUE_COUNT_SELF = True
+
+# When False, gpu_fit_ratio (M10) is not computed and is None, an empty cell in the per-job CSV. Off because
+# no analysis uses it anymore. Also read at call time.
+COMPUTE_GPU_FIT_RATIO = False
 
 
 def cumulative_steps(events: list[tuple[float, float]], t_end: float) -> tuple[list[float], list[float]]:
@@ -150,7 +155,7 @@ def contention_metrics(
     window_m: float,
     node_gpus: int | Sequence[int],
     vcs: Sequence[str] | None = None,
-) -> list[tuple[int, float, float, float, float, float, float, float, float]]:
+) -> list[tuple[int, float, float, float, float | None, float, float, float, float]]:
     """Queue- and resource-contention measurements for every job, in O(n log n).
 
     ``jobs`` are ``(submit_s, start_s, end_s, gpus, head_of_queue_s, nodes_assignment, req_nodes)`` tuples;
@@ -191,6 +196,11 @@ def contention_metrics(
     - ``gpu_fit_ratio``: ``count(nodes where gpu_slack_per_node >= 0) / job_nodes``
       where ``gpu_slack_per_node = node_idle_gpus - job_gpus_per_node``, evaluated at ``h``.
       A ratio of 1.0 means every node the job landed on had enough idle GPUs; 0.0 means none did.
+      None unless ``COMPUTE_GPU_FIT_RATIO`` is True.
+
+    - ``gpu_fit_ratio_spread``: idle GPUs at ``h`` on the ``req_nodes`` most-free nodes, divided by
+      ``gpus`` and capped at 1.0 (1.0 when the job did not wait at the head). Below 1.0 means even the
+      most-free nodes could not fit the job.
 
     Same-instant events are order-independent: a job starting at ``t`` is no longer pending, and a job
     ending at ``h`` has already released its GPUs.
@@ -253,7 +263,7 @@ def contention_metrics(
         queue["groups"] = groups
         queues[key] = queue
 
-    # Per-node event lists for M10: (time, delta_gpus) on each node, built from all job placements.
+    # Per-node event lists for M10 and M11: (time, delta_gpus) on each node, built from all job placements.
     # Keyed by node_id; used to compute idle GPUs on every cluster node at an arbitrary time.
     node_events: dict[int, list[tuple[float, int]]] = {}
     for _sub, start, end, _gpus, _head, nodes, _rn in jobs:
@@ -262,19 +272,19 @@ def contention_metrics(
                 node_events[node_id] = []
             node_events[node_id].append((start, count))
             node_events[node_id].append((end, -count))
-    # Pre-sort each node's event list once.
-    for evs in node_events.values():
+    # Each node's sorted event times and the GPUs in use after each event, so the usage at any instant is one
+    # binary search (walking the events from the start made this the slowest part of the metrics).
+    node_times: dict[int, list[float]] = {}
+    node_busy: dict[int, list[int]] = {}
+    for node_id, evs in node_events.items():
         evs.sort()
+        node_times[node_id] = [t for t, _ in evs]
+        node_busy[node_id] = list(accumulate((delta for _, delta in evs), initial=0))
     all_node_ids = sorted(node_events.keys())
 
     def _node_busy_at(node_id: int, h: float) -> int:
         """GPUs in use on ``node_id`` at time ``h`` (open interval: events at exactly h not counted)."""
-        busy = 0
-        for t, delta in node_events.get(node_id, []):
-            if t >= h:
-                break
-            busy += delta
-        return max(busy, 0)
+        return max(node_busy[node_id][bisect_left(node_times[node_id], h)], 0)
 
     def _pending_sum(queue: dict, submit_key: str, start_key: str, t: float) -> float:
         """Sum of weights for the queue's jobs submitted but not yet started by time ``t`` (open interval on start)."""
@@ -289,7 +299,7 @@ def contention_metrics(
         started   = start_prefix[bisect_right(start_times,  t_hi)] - start_prefix[bisect_right(start_times,  t_lo)]
         return submitted, started
 
-    out: list[tuple[int, float, float, float, float, float, float, float, float]] = []
+    out: list[tuple[int, float, float, float, float | None, float, float, float, float]] = []
     for (submit, start, end, gpus, head, nodes, req_nodes), gpu_time, queue_key in zip(jobs, gpu_times, queue_of):
         queue = queues[queue_key]  # this job's queue (its VC's)
         # Jobs to leave out of this job's queue measurements, as [count, gpus, gpu_time] weight vectors:
@@ -344,43 +354,27 @@ def contention_metrics(
         idle = (capacity - running)
         gpu_deficit = gpus - idle
 
-        # M10: gpu_fit_ratio -- cluster-wide snapshot at head_of_queue_s.
-        # Only meaningful when the job waited at the head for GPUs (start > head); defaults to 1.0 otherwise.
-        # Denominator and per-node demand use req_nodes / gpus from the input spec (placement-independent):
-        #   job_gpus_per_node = gpus / req_nodes
-        #   gpu_slack_per_node = node_idle_gpus - job_gpus_per_node
-        #     where node_idle_gpus = node_gpus - GPUs in use on that node at h
-        # Counts across ALL cluster nodes (not the job's final allocation, which is chosen at start_s
-        # and would introduce circularity with wait time).
-        # gpu_fit_ratio = count(nodes where gpu_slack_per_node >= 0) / req_nodes
-        # e.g. 0.6 means 60% of cluster nodes had enough idle GPUs for the job's per-node share.
-        gpu_fit_ratio = None
-        gpu_fit_ratio_spread = None
-        # only for large jobs
-        #if gpus >= 16:
+        # Both ratios are snapshots at head_of_queue_s, only meaningful when the job waited at the head for
+        # GPUs (start > head); they default to 1.0 otherwise. They use req_nodes / gpus from the input spec
+        # and ALL cluster nodes, not the job's final allocation (chosen at start_s, which would make them
+        # circular with the wait time).
+        gpu_fit_ratio = None  # stays None when COMPUTE_GPU_FIT_RATIO is False
         if nodes and start > head:
-            job_gpus_per_node = gpus / req_nodes
-            # M10: gpu_fit_ratio -- pack view: count ALL cluster nodes that individually have
-            # enough idle GPUs for the job's per-node share (placement-independent denominator).
-            fit_count = sum(
-                1 for node_id in all_node_ids
-                if (_cap(node_id) - _node_busy_at(node_id, head)) >= job_gpus_per_node
-            )
-            gpu_fit_ratio = min(1.0, fit_count / req_nodes)
-
-            # M11: gpu_fit_ratio_spread -- spread view: mirrors LeastAllocated placement.
-            # Picks the best req_nodes candidates (most idle GPUs first, as spread would) and
-            # counts how many of those top candidates actually clear the per-node threshold.
-            # A ratio < 1.0 means even the most-free nodes in the cluster cannot fully satisfy
-            # the job's per-node demand -- a tighter signal of contention under spread placement.
-            node_idle_at_head = sorted(
-                (_cap(node_id) - _node_busy_at(node_id, head) for node_id in all_node_ids),
-                reverse=True,
-            )
-            top_idle_sum = sum(node_idle_at_head[:req_nodes])
+            node_idle_at_head = [_cap(node_id) - _node_busy_at(node_id, head) for node_id in all_node_ids]
+            # M10 gpu_fit_ratio, pack view. Nodes whose idle GPUs cover the job's per-node share, divided by
+            # req_nodes. E.g. 0.6 means 60% of cluster nodes had enough idle GPUs for the job's per-node share.
+            if COMPUTE_GPU_FIT_RATIO:
+                job_gpus_per_node = gpus / req_nodes
+                fit_count = sum(1 for node_idle in node_idle_at_head if node_idle >= job_gpus_per_node)
+                gpu_fit_ratio = min(1.0, fit_count / req_nodes)
+            # M11 gpu_fit_ratio_spread, spread view (mirrors LeastAllocated placement). Idle GPUs of the
+            # req_nodes most-free nodes divided by the job's GPUs. Below 1.0 means even the most-free nodes
+            # in the cluster cannot fit the job.
+            top_idle_sum = sum(sorted(node_idle_at_head, reverse=True)[:req_nodes])
             gpu_fit_ratio_spread = min(1.0, top_idle_sum / gpus) if gpus > 0 else 1.0
         else:
-            gpu_fit_ratio = 1.0
+            if COMPUTE_GPU_FIT_RATIO:
+                gpu_fit_ratio = 1.0
             gpu_fit_ratio_spread = 1.0
 
         # The prefix sums are exact Fractions; hand back the plain int / float types callers expect.

@@ -211,3 +211,23 @@ def test_queue_gpus_and_growth_follow_the_flags(monkeypatch: pytest.MonkeyPatch)
     # B excluded: submitted A+C = 6, started A = 4
     assert res["B"].queue_gpus == 2
     assert res["B"].queue_gpu_growth_rate == pytest.approx((6 - 4) / w)
+
+
+@pytest.mark.parametrize("policy", _ALL_POLICIES)
+def test_gpu_fit_ratios_at_head(policy: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kavier.sdk.cluster.core import metrics
+
+    # Off by default, so gpu_fit_ratio is None. gpu_fit_ratio_spread is still computed.
+    jobs = _by_id(schedule(_CHAIN, policy=policy, num_nodes=1, node_gpus=4))
+    assert all(job.gpu_fit_ratio is None for job in jobs.values())
+    # J3 reaches the head at t=200. Events at exactly t=200 are not counted, so only J1 (2 GPUs) holds the
+    # node and 2 of the 4 GPUs J3 asks for are idle.
+    assert jobs["J3"].gpu_fit_ratio_spread == 0.5
+    # J0 never waits at the head, so it gets the default 1.0.
+    assert jobs["J0"].gpu_fit_ratio_spread == 1.0
+
+    monkeypatch.setattr(metrics, "COMPUTE_GPU_FIT_RATIO", True)
+    jobs = _by_id(schedule(_CHAIN, policy=policy, num_nodes=1, node_gpus=4))
+    assert jobs["J3"].gpu_fit_ratio == 0.0  # its one node has 2 idle GPUs, fewer than the 4 it needs
+    assert jobs["J0"].gpu_fit_ratio == 1.0
+    assert jobs["J3"].gpu_fit_ratio_spread == 0.5  # the flag does not change the spread ratio

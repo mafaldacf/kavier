@@ -108,7 +108,8 @@ class JobRecord:
 
     ``gpu_fit_ratio`` (M10)
         ``count(nodes where gpu_slack_per_node >= 0) / job_nodes``
-        where ``gpu_slack_per_node = node_idle_gpus - job_gpus_per_node``
+        where ``gpu_slack_per_node = node_idle_gpus - job_gpus_per_node``. None unless
+        ``metrics.COMPUTE_GPU_FIT_RATIO`` is True.
     """
 
     job_id: Any
@@ -142,7 +143,7 @@ class JobRecord:
     queue_gpus: int = 0  # M7: GPUs requested by those pending jobs
     queue_gpu_growth_rate: int = 0  # M8: GPUs submitted - GPUs started in the last window (>0 = growing)
     gpu_deficit: int = 0  # M9: job gpus - idle GPUs at head_of_queue_s (>0 = resource contention)
-    gpu_fit_ratio: float = 0.0  # M10: count(nodes where gpu_slack_per_node >= 0) / req_nodes (pack view, all cluster nodes)
+    gpu_fit_ratio: float | None = 0.0  # M10: count(nodes where gpu_slack_per_node >= 0) / req_nodes (pack view, all cluster nodes)
     gpu_fit_ratio_spread: float = 0.0  # M11: fit count among top-req_nodes most-free nodes / req_nodes (spread/LeastAllocated view)
     queue_gputime: float = 0.0  # M12: GPU-time (gpus * duration_s) of other pending jobs at submit_s
     queue_gputime_growth_rate: float = 0.0  # M13: GPU-time submitted - GPU-time started in the last window (>0 = growing)
