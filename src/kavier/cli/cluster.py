@@ -407,6 +407,8 @@ def _summary(
     if result.admission != Admission.NONE:
         summary_dict["admission"] = result.admission
         summary_dict["n_resized"] = cluster.n_resized
+        summary_dict["n_resized_up"] = cluster.n_resized_up
+        summary_dict["n_resized_down"] = cluster.n_resized_down
         summary_dict["n_halted"] = cluster.n_halted
         if result.admission in _RESIZING_ADMISSIONS:
             summary_dict["recommender"] = recommender_kind

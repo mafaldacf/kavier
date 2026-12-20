@@ -478,6 +478,26 @@ def test_policy_hold_holds_both_a_grow_and_a_shrink(policy: str) -> None:
     assert (result.cluster.n_resized, result.cluster.n_halted) == (0, 2)
 
 
+@pytest.mark.parametrize("policy", POLICIES)
+def test_fair_gpu_counts_resizes_up_and_down(policy: str) -> None:
+    # Same trace as `test_policy_hold_holds_both_a_grow_and_a_shrink`: fair-gpu grows 'late3' and shrinks 'late12'.
+    jobs = [
+        {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
+        {"submit_s": 1.0, "gpus": 2, "duration_s": 10.0, "nodes": 1, "job_id": "xs"},
+        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "m"},
+        {"submit_s": 100.0, "gpus": 12, "duration_s": 100.0, "nodes": 2, "job_id": "late12"},
+        {"submit_s": 100.0, "gpus": 3, "duration_s": 100.0, "nodes": 1, "job_id": "late3"},
+    ]
+    result = schedule(
+        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="fair-gpu", admission_base_threshold_s=10.0,
+        admission_dominant_share=0.5, admission_max_growth_factor=2, admission_trigger_overtaken=0,
+    )
+    rec = {r.job_id: r for r in result.jobs}
+    assert rec["late3"].gpus > rec["late3"].orig_gpus and rec["late12"].gpus < rec["late12"].orig_gpus
+    cluster = result.cluster
+    assert (cluster.n_resized, cluster.n_resized_up, cluster.n_resized_down) == (2, 1, 1)
+
+
 def test_policy_hold_dormant_below_threshold_changes_nothing() -> None:
     kw = {"policy": "consolidated-fcfs", "num_nodes": 2, "node_gpus": 8}
     base = schedule(_starvation_jobs(), **kw)
@@ -749,6 +769,7 @@ def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     summary = json.loads(proc.stdout[proc.stdout.index("{") :])
     assert (summary["admission"], summary["n_resized"]) == ("fair-gpu", 1)
+    assert (summary["n_resized_up"], summary["n_resized_down"]) == (1, 0)  # 'late' grows from 4 to 8 GPUs
     assert "n_resized_details" not in summary
     (detail,) = json.loads((tmp_path / "on-summary-fair-gpu-details.json").read_text())
     policy = detail["admission_policy"]

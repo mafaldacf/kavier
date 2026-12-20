@@ -223,6 +223,8 @@ class ClusterMetrics:
     peak_gpus: int
     peak_queue: int
     n_resized: int = 0  # jobs the admission policy re-sized (0 when no policy ran)
+    n_resized_up: int = 0  # resized jobs given more GPUs than they asked for
+    n_resized_down: int = 0  # resized jobs given fewer GPUs than they asked for
     n_halted: int = 0  # jobs the admission policy halted (0 when no policy ran)
     avg_jain_index: float | None = None  # mean per-job Jain index over the queue each job entered (None without jobs)
 
@@ -1023,6 +1025,8 @@ def _summarise(records: list[JobRecord], capacity_gpus: int) -> tuple[ClusterMet
         peak_gpus=peak_gpus,
         peak_queue=peak_queue,
         n_resized=sum(r.resized for r in records),
+        n_resized_up=sum(r.resized and r.gpus > r.orig_gpus for r in records),
+        n_resized_down=sum(r.resized and r.gpus < r.orig_gpus for r in records),
         n_halted=sum(r.halted for r in records),
     )
     return metrics, Timeline(times_s=times, gpus_in_use=gpus_series, queue_depth=queue_series)
