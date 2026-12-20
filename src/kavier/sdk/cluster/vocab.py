@@ -42,25 +42,27 @@ class Oversized(StrEnum):
 class Admission(StrEnum):
     """Admission policy applied to every newly-submitted job (see :mod:`kavier.sdk.cluster.core.admission`).
 
-    ``"none"`` (default) leaves every job as submitted; ``"fair-gpu"``
+    ``"none"`` (default) leaves every job as submitted; ``"fair-gpu-wait"``
     re-sizes a job's GPU count to maximise fairness and throughput across pending jobs once the
-    pending queue time of any category passes a threshold; ``"hold"`` (formerly ``"job-halt"``) sizes jobs like
-    ``"fair-gpu"`` but never resizes them: a job whose size would change (grow or shrink) is held back, with its
-    original size, until the starvation ends;
-    ``"fair-gpu-jobcount"`` is ``"fair-gpu"`` whose category weights also penalise the categories with many
-    pending jobs (queue time share divided by the pending job count share); ``"fair-gpu-jobcount-square"`` divides by
-    the squared share instead;
-    ``"fair-gpu-oom-only"`` is ``"fair-gpu"`` where the recommendation service does not pick the size: it only gives
-    the fewest GPUs the job needs to avoid OOM, and the job is resized to the fairest size at or above it (the
-    duration is rescaled linearly). It needs the service.
+    pending queue time of any category passes a threshold (each category is weighted by its share of the queue
+    time, so categories whose jobs waited longest are favoured); ``"hold"`` (formerly ``"job-halt"``) sizes jobs like
+    ``"fair-gpu-wait"`` but never resizes them: a job whose size would change (grow or shrink) is held back,
+    with its original size, until the starvation ends;
+    ``"fair-gpu-wait-perjobs"`` is ``"fair-gpu-wait"`` whose category weights also penalise the categories with
+    many pending jobs (queue time share divided by the pending job count share); ``"fair-gpu-wait-perjobs-square"``
+    divides by the squared share instead;
+    ``"fair-gpu-wait-oom-floor-only"`` is ``"fair-gpu-wait"`` where the recommendation service does not pick the
+    size: it only gives the fewest GPUs the job needs to avoid OOM, and the job is resized to the fairest size at or
+    above it (the duration is rescaled linearly). It needs the service. ``"fair-gpu-wait-perjobs-oom-floor-only"`` is
+    the same with the weights of ``"fair-gpu-wait-perjobs"``.
     """
 
     NONE = "none"
-    POLICY_FAIR_GPU = "fair-gpu"
-    FAIR_GPU = "fair-gpu"
-    FAIR_GPU_JOBCOUNT = "fair-gpu-jobcount"
-    FAIR_GPU_JOBCOUNT_SQUARE = "fair-gpu-jobcount-square"
-    FAIR_GPU_OOM_ONLY = "fair-gpu-oom-only"
+    FAIR_GPU_WAIT = "fair-gpu-wait"
+    FAIR_GPU_WAIT_PERJOBS = "fair-gpu-wait-perjobs"
+    FAIR_GPU_WAIT_PERJOBS_SQUARE = "fair-gpu-wait-perjobs-square"
+    FAIR_GPU_WAIT_OOM_FLOOR_ONLY = "fair-gpu-wait-oom-floor-only"
+    FAIR_GPU_WAIT_PERJOBS_OOM_FLOOR_ONLY = "fair-gpu-wait-perjobs-oom-floor-only"
     POLICY_HOLD = "hold"
     HOLD = "hold"
     POLICY_JOB_HALT = "job-halt"

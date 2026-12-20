@@ -33,11 +33,14 @@ _EXAMPLE_CMD = "kavier cluster --jobs jobs.csv --policy consolidated-fcfs --num-
 
 # Policies that resize jobs (not hold them): they report the recommender and write one resized-job details file
 _RESIZING_ADMISSIONS = (
-    Admission.POLICY_FAIR_GPU,
-    Admission.FAIR_GPU_JOBCOUNT,
-    Admission.FAIR_GPU_JOBCOUNT_SQUARE,
-    Admission.FAIR_GPU_OOM_ONLY,
+    Admission.FAIR_GPU_WAIT,
+    Admission.FAIR_GPU_WAIT_PERJOBS,
+    Admission.FAIR_GPU_WAIT_PERJOBS_SQUARE,
+    Admission.FAIR_GPU_WAIT_OOM_FLOOR_ONLY,
+    Admission.FAIR_GPU_WAIT_PERJOBS_OOM_FLOOR_ONLY,
 )
+# Policies that ask the recommendation service only for the minimum GPUs of a job (they need the service)
+_OOM_FLOOR_ADMISSIONS = (Admission.FAIR_GPU_WAIT_OOM_FLOOR_ONLY, Admission.FAIR_GPU_WAIT_PERJOBS_OOM_FLOOR_ONLY)
 
 _PER_JOB_FIELDS = (
     "job_id",
@@ -150,16 +153,18 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         choices=[a.value for a in Admission],
         default=Admission.NONE,
         help="Admission policy applied to every newly-submitted job: none leaves jobs as submitted; "
-        "fair-gpu re-sizes a job's GPU count to balance per-job queue fairness "
-        "and throughput gain; hold (alias job-halt) sizes jobs like fair-gpu but never resizes them: a job whose "
-        "size would change (grow or shrink) is held back, with its original size, until the starvation ends "
-        "(starvation = the queue time percentile (--admission-percentile) of a category passes "
-        "--admission-base-threshold-s); fair-gpu-jobcount is fair-gpu whose category weights "
+        "fair-gpu-wait re-sizes a job's GPU count to balance per-job queue fairness "
+        "and throughput gain, weighting each category by its share of the queue time (so categories whose jobs "
+        "waited longest are favored); hold (alias job-halt) sizes jobs like fair-gpu-wait but never resizes "
+        "them: a job whose size would change (grow or shrink) is held back, with its original size, until the "
+        "starvation ends (starvation = the queue time percentile (--admission-percentile) of a category passes "
+        "--admission-base-threshold-s); fair-gpu-wait-perjobs is fair-gpu-wait whose category weights "
         "also penalize categories with many pending jobs (divided by their share of the pending jobs); "
-        "fair-gpu-jobcount-square divides by the squared share instead; fair-gpu-oom-only is fair-gpu where the "
-        "recommendation service does not pick the size: it only gives the fewest GPUs the job needs to avoid OOM, "
-        "and the job gets the fairest size at or above it, with a linearly rescaled duration (needs "
-        "--admission-recommender-url) (default: none)",
+        "fair-gpu-wait-perjobs-square divides by the squared share instead; fair-gpu-wait-oom-floor-only is "
+        "fair-gpu-wait where the recommendation service does not pick the size: it only gives the fewest GPUs the job "
+        "needs to avoid OOM, and the job gets the fairest size at or above it, with a linearly rescaled duration "
+        "(needs --admission-recommender-url); fair-gpu-wait-perjobs-oom-floor-only is the same with the weights of "
+        "fair-gpu-wait-perjobs (default: none)",
     )
     parser.add_argument(
         "--admission-categories",
@@ -173,8 +178,9 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument(
         "--admission-recommender-url",
         default=None,
-        help="Base URL of the recommendation service (e.g. http://127.0.0.1:8765) for --admission-policy fair-gpu, "
-        "fair-gpu-jobcount, fair-gpu-jobcount-square, fair-gpu-oom-only or hold",
+        help="Base URL of the recommendation service (e.g. http://127.0.0.1:8765) for --admission-policy "
+        "fair-gpu-wait, fair-gpu-wait-perjobs, fair-gpu-wait-perjobs-square, fair-gpu-wait-oom-floor-only, "
+        "fair-gpu-wait-perjobs-oom-floor-only or hold",
     )
     parser.add_argument(
         "--admission-recommender-timeout-s",
@@ -288,6 +294,23 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         help="Snapshot the queue at every job submission and write them to <out>-summary-queue-snapshots.csv, "
         "and add each resized job's queue state (queue_state_before_admission) to the details JSON (needs --out). "
         "Off by default since both grow with the queue length",
+    )
+    parser.add_argument(
+        "--write-admission-details",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Write the admission policy details JSON (<out>-summary-<policy>-details.json for the resizing policies, "
+        "<out>-summary-hold-details.json or <out>-summary-job-halt-details.json for the others; needs --out). "
+        "--no-write-admission-details skips it, and the per-job data only it reads is not recorded, to save "
+        "disk space and memory (default: on)",
+    )
+    parser.add_argument(
+        "--write-jain-index",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Write the Jain index at every job admission to <out>-summary-jain-index.json (needs --out). "
+        "--no-write-jain-index skips it and keeps no per-job trace, to save disk space and memory; the summary "
+        "keeps avg_jain_index (default: on)",
     )
     parser.add_argument(
         "--queue-growth-window-m",
@@ -536,7 +559,7 @@ def _resized_details(
         if job.recommendation_fallback_reason:
             admission_policy_dict["recommendation_fallback_reason"] = job.recommendation_fallback_reason
 
-        if result.admission == Admission.FAIR_GPU_OOM_ONLY:
+        if result.admission in _OOM_FLOOR_ADMISSIONS:
             admission_policy_dict["min_gpus"] = job.min_gpus  # fewest GPUs to avoid OOM (null: no answer)
         if job.resize_skipped:
             admission_policy_dict["skipped"] = True
@@ -793,12 +816,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         vc_quotas = _load_vc_quotas(Path(args.vc_quotas).expanduser()) if args.vc_quotas else None
         admission_categories = _load_admission_categories(args.admission_categories)
         _fair_gpu_policies = (
-            Admission.POLICY_FAIR_GPU,
-            Admission.FAIR_GPU,
-            "fair-gpu",
-            Admission.FAIR_GPU_JOBCOUNT,
-            Admission.FAIR_GPU_JOBCOUNT_SQUARE,
-            Admission.FAIR_GPU_OOM_ONLY,
+            Admission.FAIR_GPU_WAIT,
+            Admission.FAIR_GPU_WAIT_PERJOBS,
+            Admission.FAIR_GPU_WAIT_PERJOBS_SQUARE,
+            Admission.FAIR_GPU_WAIT_OOM_FLOOR_ONLY,
+            Admission.FAIR_GPU_WAIT_PERJOBS_OOM_FLOOR_ONLY,
             Admission.POLICY_HOLD,
             Admission.HOLD,
             Admission.POLICY_JOB_HALT,
@@ -809,12 +831,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         if args.admission_recommender_url and args.admission_policy not in _fair_gpu_policies:
             parser.error(
-                "--admission-recommender-url needs --admission-policy fair-gpu (or fair-gpu-jobcount, "
-                "fair-gpu-jobcount-square, fair-gpu-oom-only, hold)"
+                "--admission-recommender-url needs --admission-policy fair-gpu-wait (or fair-gpu-wait-perjobs, "
+                "fair-gpu-wait-perjobs-square, fair-gpu-wait-oom-floor-only, fair-gpu-wait-perjobs-oom-floor-only, "
+                "hold)"
             )
-        if args.admission_policy == Admission.FAIR_GPU_OOM_ONLY and not args.admission_recommender_url:
+        if args.admission_policy in _OOM_FLOOR_ADMISSIONS and not args.admission_recommender_url:
             # without the service the policy cannot check OOM, so it would size jobs by fairness alone
-            parser.error("--admission-policy fair-gpu-oom-only needs --admission-recommender-url")
+            parser.error(f"--admission-policy {args.admission_policy} needs --admission-recommender-url")
         if not args.admission_recommender_url and (
             args.admission_selection_rule is not None
             or args.admission_min_efficiency_ratio is not None
@@ -849,6 +872,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 min_efficiency_ratio=args.admission_min_efficiency_ratio,
                 flags=shlex.split(args.admission_recommender_flags) if args.admission_recommender_flags else None,
                 scheduling_policy="backfill" if str(args.policy).endswith("backfill") else "fcfs",
+                record_selections=args.write_admission_details,
             )
             recommender_client.check_service()
             recommender_kind = "service"
@@ -879,6 +903,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             admission_trigger_hol_blocked_jobs=args.admission_trigger_hol_blocked_jobs,
             admission_continuous=args.admission_continuous,
             enable_queue_snapshots=args.enable_queue_snapshots,
+            record_jain_trace=args.write_jain_index,
+            record_admission_details=args.write_admission_details,
         )
     except (ValueError, KeyError, RuntimeError) as exc:
         parser.error(str(exc))
@@ -889,13 +915,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         out_path = Path(args.out).expanduser()
         _write_per_job(result, out_path, job_metadata, jobs)
         print(f"Per-job schedule → {out_path}", file=sys.stderr)
-        if result.admission in _RESIZING_ADMISSIONS:
-            # e.g. <out>-summary-fair-gpu-jobcount-square-details.json
+        # The details files grow with the number of jobs, so they can be skipped to save disk space
+        details_on = args.write_admission_details
+        if details_on and result.admission in _RESIZING_ADMISSIONS:
+            # e.g. <out>-summary-fair-gpu-wait-perjobs-square-details.json
             details_path = out_path.with_name(f"{out_path.stem}-summary-{Admission(result.admission).value}-details.json")
             details = _resized_details(result, job_metadata, selections, queue_state=args.enable_queue_snapshots)
             details_path.write_text(_dumps_compact(details) + "\n", encoding="utf-8")
             print(f"Resized-job details → {details_path}", file=sys.stderr)
-        elif result.admission in (Admission.POLICY_HOLD, Admission.HOLD, Admission.POLICY_JOB_HALT, Admission.POLICY_HALT, "hold", "job-halt", "halt"):
+        elif details_on and result.admission in (Admission.POLICY_HOLD, Admission.HOLD, Admission.POLICY_JOB_HALT, Admission.POLICY_HALT, "hold", "job-halt", "halt"):
             details_name = (
                 f"{out_path.stem}-summary-hold-details.json"
                 if result.admission in (Admission.POLICY_HOLD, Admission.HOLD, "hold", "halt")
@@ -904,7 +932,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             details_path = out_path.with_name(details_name)
             details_path.write_text(json.dumps(_halted_details(result, job_metadata), indent=2) + "\n", encoding="utf-8")
             print(f"Halted-job details → {details_path}", file=sys.stderr)
-    if args.out and result.jain_trace:
+    if args.out and args.write_jain_index and result.jain_trace:
         jain_path = Path(args.out).expanduser().with_name(f"{Path(args.out).expanduser().stem}-summary-jain-index.json")
         jain_points = [
             {"time_s": time_s, "job_idx": idx, "queue_len": queue_len, "jain_index": jain}

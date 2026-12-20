@@ -183,6 +183,18 @@ class QueueShares(NamedTuple):
     squares: list[float]
 
 
+@dataclass
+class JainSum:
+    """Running sum and count of the per-job Jain indexes, for the average when the trace is not kept."""
+
+    total: float = 0.0
+    count: int = 0
+
+    def add(self, jain: float) -> None:
+        self.total += jain
+        self.count += 1
+
+
 def _job_share(gpus: int, weights: Sequence[float], categories: Categories, orig_gpus: int | None = None) -> float:
     """``gpus`` over the weight of the category of ``orig_gpus`` (default: ``gpus``).
 
@@ -273,7 +285,7 @@ class BaseAdmission:
 
     # Attribute names :meth:`for_queue` shares between the per-VC copies (and the parent) instead of copying: clients and
     # the per-job records read after the run. A subclass lists its own; :meth:`for_queue` joins those of all base classes.
-    shared_across_queues: tuple[str, ...] = ("jain_trace", "queue_snapshots")
+    shared_across_queues: tuple[str, ...] = ("jain_trace", "jain_sum", "queue_snapshots")
 
     def nodes_after_admit(self, idx: int, nodes: int, gpus: int, node_capacities: Sequence[int]) -> int:
         """Node count of job ``idx`` that asked for ``nodes`` and now runs with ``gpus`` GPUs."""
@@ -315,8 +327,12 @@ class BaseAdmission:
         # One independent policy per queue (VC) when the kernel runs one queue per VC (``vc_queues``);
         # filled by the kernel through :meth:`for_queue`, keyed by VC label. Empty for single-queue runs.
         self.queue_policies: dict[str, BaseAdmission] = {}
-        # One point per job that entered the queue: (time_s, job idx, queue length incl. the job, Jain index)
-        self.jain_trace: list[tuple[float, int, int, float]] = []
+        # One point per job that entered the queue: (time_s, job idx, queue length incl. the job, Jain index).
+        # None: the points are not kept (it grows with the jobs), only ``jain_sum`` for the average.
+        self.jain_trace: list[tuple[float, int, int, float]] | None = []
+        self.jain_sum = JainSum()
+        # False: skip the per-job records read only by the details JSON (e.g. the fair-gpu Jain indexes and weights)
+        self.record_details = True
         # Queue state at each submission, filled only when set to a list (``enable_queue_snapshots``): dicts with
         # time_s, job_idx, queue (queued jobs' (category, gpus), newest first) and the job's before/after values
         self.queue_snapshots: list[dict[str, Any]] | None = None
@@ -335,7 +351,9 @@ class BaseAdmission:
         it is recorded together with the queue (``queued_gpus`` is oldest first) and the before/after values.
         """
         jain = weighted_jain_per_job(queued_gpus, gpus, self.weights, self.categories)
-        self.jain_trace.append((now, idx, len(queued_gpus) + 1, jain))
+        self.jain_sum.add(jain)
+        if self.jain_trace is not None:
+            self.jain_trace.append((now, idx, len(queued_gpus) + 1, jain))
         if self.queue_snapshots is not None:
             orig = gpus if orig_gpus is None else orig_gpus
             jain_before = jain if orig == gpus else weighted_jain_per_job(queued_gpus, orig, self.weights, self.categories)

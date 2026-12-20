@@ -72,10 +72,10 @@ class AdmissionPolicyHaltBase(BaseAdmission):
 
 
 class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
-    """Hold admission policy (hold / job-halt): a job the fair-gpu policy would resize is held back instead.
+    """Hold admission policy (hold / job-halt): a job fair-gpu-wait would resize is held back instead.
 
-    While ``policy_action_enabled`` is on, each newly-submitted job is evaluated like fair-gpu does it: the fairest
-    size within the limits, then the recommendation service (if configured) for the size to run it with. If that
+    While ``policy_action_enabled`` is on, each newly-submitted job is evaluated like fair-gpu-wait does it: the
+    fairest size within the limits, then the recommendation service (if configured) for the size to run it with. If that
     size differs from the one the job asked for (a grow or a shrink), the job is held back from the queue with its
     original size until the starvation ends, then released unchanged. A job whose size would not change enters the
     queue as submitted. A job is never resized. A job with 0 GPUs or of 0 seconds is never held, because it uses no
@@ -99,7 +99,7 @@ class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
         self._queue_at_check = list(pending)
 
     def should_halt(self, idx: int, gpus: int) -> bool:
-        """True if the policy action is on and fair-gpu would give job ``idx`` a size other than the one it asked for.
+        """True if the policy action is on and fair-gpu-wait would give job ``idx`` a size other than it asked for.
 
         Judged against the queue of the last :meth:`check_starvation` / :meth:`check_hol_blocking` (the jobs waiting before this arrival).
         """
@@ -109,12 +109,15 @@ class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
         return self._resize_target(idx, gpus, duration_s, self._queue_at_check) != gpus
 
     def _resize_target(self, idx: int, gpus: int, duration_s: float, pending: Sequence[Any]) -> int:
-        """GPU count fair-gpu would run job ``idx`` with, as in :meth:`AdmissionPolicyFairGPU.admit` (without recording it)."""
+        """GPU count fair-gpu-wait would run job ``idx`` with, as in :meth:`AdmissionPolicyFairGPU.admit`.
+
+        Nothing is recorded.
+        """
         best = self._fairest_gpus_within_limits(idx, gpus, pending).gpus
         if best == gpus:
             return gpus
         recommended, source, _ = self._query_recommender_service(idx, gpus, duration_s, best)
-        if recommended is None and source == "fallback":  # the service had no answer: fair-gpu skips the resize
+        if recommended is None and source == "fallback":  # no answer from the service: fair-gpu-wait skips resize
             return gpus
         return recommended.gpus if recommended is not None else best
 

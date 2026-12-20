@@ -99,16 +99,17 @@ By default, jobs run exactly as submitted. Add `--admission-policy <name>` to re
 
 | Policy | What happens to a new job |
 |---|---|
-| `fair-gpu` | Gets the GPU count that is fairest to the waiting jobs |
-| `fair-gpu-jobcount` | Like `fair-gpu`, but categories with many waiting jobs count less |
-| `fair-gpu-jobcount-square` | Like `fair-gpu-jobcount`, but categories with many waiting jobs count even less |
-| `fair-gpu-oom-only` | Like `fair-gpu`, but the recommendation service only gives the fewest GPUs that avoid OOM. Needs `--admission-recommender-url` |
-| `hold` | Waits outside the queue if `fair-gpu` would resize it. Never resized |
+| `fair-gpu-wait` | Gets the GPU count that is fairest to the waiting jobs. Categories whose jobs waited longest count more |
+| `fair-gpu-wait-perjobs` | Like `fair-gpu-wait`, but categories with many waiting jobs count less |
+| `fair-gpu-wait-perjobs-square` | Like `fair-gpu-wait-perjobs`, but categories with many waiting jobs count even less |
+| `fair-gpu-wait-oom-floor-only` | Like `fair-gpu-wait`, but the recommendation service only gives the fewest GPUs that avoid OOM. Needs `--admission-recommender-url` |
+| `fair-gpu-wait-perjobs-oom-floor-only` | Like `fair-gpu-wait-oom-floor-only`, but with the weights of `fair-gpu-wait-perjobs`. Needs `--admission-recommender-url` |
+| `hold` | Waits outside the queue if `fair-gpu-wait` would resize it. Never resized |
 
 Jobs are grouped into categories by GPU count. A policy acts only while one category waits too long (`--admission-base-threshold-s`). To change the categories, pass a file with `--config run.yaml`:
 
 ```yaml
-admission_policy: fair-gpu
+admission_policy: fair-gpu-wait
 admission_categories:  # fewest GPUs per category (default values)
   XS: 1
   S: 3

@@ -1,4 +1,4 @@
-"""Fair-GPU admission policy."""
+"""Fair-GPU Wait admission policy, also the base of the other fair-gpu policies."""
 
 from __future__ import annotations
 
@@ -27,7 +27,10 @@ TRAINING_COLUMNS = ("metadata.model_name", "metadata.method", "metadata.tokens_p
 
 
 class AdmissionPolicyFairGPU(BaseAdmission):
-    """Fair-GPU admission policy (fair-gpu): re-sizes each newly-submitted job to balance fairness and throughput."""
+    """Fair-GPU Wait admission policy (fair-gpu-wait): re-sizes each new job for fairness and throughput.
+
+    Each category is weighted by its share of the pending queue time, so the jobs that waited longest are favored.
+    """
 
     # Per-job records read after the run: shared by the per-VC copies (see ``BaseAdmission.for_queue``)
     shared_across_queues = (
@@ -448,7 +451,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             candidates = [g for g in candidates if g == gpus or feasible(g)]
         floor, ceiling = self._floor(idx, gpus), self._ceiling(gpus)
         allowed = [g for g in candidates if floor <= g <= ceiling]  # the job's limits (no shrink, growth cap)
-        if not allowed:  # only when a subclass raises the floor above the ceiling (e.g. fair-gpu-oom-only)
+        if not allowed:  # only when a subclass raises the floor above the ceiling (e.g. fair-gpu-wait-oom-floor-only)
             self._no_size_reason[idx] = "no-valid-size"
             return self._keep_requested_size(idx, gpus, pending)
         if self.max_growth_factor == -1:
@@ -507,8 +510,9 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         self.resize_skipped.add(idx)
         self.recommendation_source[idx] = source
         self.recommendation_fallback_reason[idx] = reason
-        self.jain_index_before[idx] = self._jain_with(pending, gpus)
-        self.jain_weights[idx] = {name: w for name, w in zip(self.categories.names, self.weights) if w > 0}
+        if self.record_details:
+            self.jain_index_before[idx] = self._jain_with(pending, gpus)
+            self.jain_weights[idx] = {name: w for name, w in zip(self.categories.names, self.weights) if w > 0}
         if self.queue_snapshots_enabled:
             self.queue_job_gpus[idx] = self._queue_snapshot(now, pending, is_backfill)
 
@@ -529,14 +533,15 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         # A later sizing of the job (e.g. after it was held) may succeed where an earlier one was skipped
         self.resize_skipped.discard(idx)
         self.recommendation_fallback_reason.pop(idx, None)
-        self.jain_index_before[idx] = self._jain_with(pending, resize.orig_gpus)
-        self.jain_index[idx] = self._jain_with(pending, resize.new_gpus, resize.orig_gpus)
-        self.jain_weights[idx] = {name: w for name, w in zip(self.categories.names, self.weights) if w > 0}
+        if self.record_details:  # read only by the details JSON
+            self.jain_index_before[idx] = self._jain_with(pending, resize.orig_gpus)
+            self.jain_index[idx] = self._jain_with(pending, resize.new_gpus, resize.orig_gpus)
+            self.jain_weights[idx] = {name: w for name, w in zip(self.categories.names, self.weights) if w > 0}
+            new_throughput = self._service_throughput(idx, resize.new_gpus)
+            if new_throughput is not None:
+                self.new_throughput[idx] = new_throughput
         if self.queue_snapshots_enabled:
             self.queue_job_gpus[idx] = self._queue_snapshot(now, pending, is_backfill)
-        new_throughput = self._service_throughput(idx, resize.new_gpus)
-        if new_throughput is not None:
-            self.new_throughput[idx] = new_throughput
         self.recommendation_source[idx] = source
         if fallback_reason:
             self.recommendation_fallback_reason[idx] = fallback_reason
@@ -547,7 +552,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         self.recommendation_used.add(idx)
         if hasattr(recommended, "nodes") and recommended.nodes is not None:
             self.recommended_nodes[idx] = recommended.nodes
-        if hasattr(recommended, "est_duration_linear_s") and recommended.est_duration_linear_s is not None:
+        if self.record_details and getattr(recommended, "est_duration_linear_s", None) is not None:
             self.recommendation_linear_estimates[idx] = recommended.est_duration_linear_s
 
     def nodes_after_admit(self, idx: int, nodes: int, gpus: int, node_capacities: Sequence[int]) -> int:

@@ -112,8 +112,11 @@ class RecommendationClient:
         scheduling_policy: Literal["fcfs", "backfill"] | None = None,
         min_efficiency_ratio: float | None = None,
         flags: Sequence[str] | None = None,
+        record_selections: bool = True,
     ) -> None:
         self.url = _validate_loopback_url(url)
+        # False: keep no ``selections``, which only the details output reads (they grow with the jobs)
+        self.record_selections = record_selections
         if min_efficiency_ratio is not None and not 0.0 <= min_efficiency_ratio <= 1.0:
             raise ValueError(
                 f"admission recommender min_efficiency_ratio must be in [0, 1], got {min_efficiency_ratio}"
@@ -254,7 +257,7 @@ class RecommendationClient:
         if data is _FAILED:
             return None
         best = self._parse_best_candidate(data, request.job_id)
-        if best is not None:
+        if best is not None and self.record_selections:
             self.selections[str(request.job_id)] = best  # the latest answer per job, for the details output
         return best
 

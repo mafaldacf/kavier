@@ -1,4 +1,5 @@
-"""Fair-GPU OOM-Only admission policy: fair-gpu that asks the recommender only for the job's minimum GPUs."""
+"""Fair-GPU Wait OOM-Floor-Only admission policies: fair-gpu-wait (or fair-gpu-wait-perjobs) asking the recommender
+only for the job's minimum GPUs."""
 
 from __future__ import annotations
 
@@ -7,6 +8,7 @@ from typing import Any
 
 from kavier.sdk.cluster.core.admission.base import FairestGpus
 from kavier.sdk.cluster.core.admission.fair_gpu import AdmissionPolicyFairGPU
+from kavier.sdk.cluster.core.admission.fair_gpu_jobcount import AdmissionPolicyFairGPUJobCount
 
 # Inputs of the min-GPU recommender. A job's minimum depends only on these training fields.
 MIN_GPUS_FIELDS = ("model_name", "method", "tokens_per_sample", "batch_size")
@@ -21,16 +23,16 @@ class _MinGpusRequestFailed(Exception):
 
 
 class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
-    """Fair-GPU OOM-Only (fair-gpu-oom-only): resizes to the fairest size that does not run out of GPU memory.
+    """Fair-GPU Wait OOM-Floor-Only (fair-gpu-wait-oom-floor-only): resizes to the fairest size that fits in memory.
 
-    Same candidate sizes as fair-gpu (see ``_candidate_gpus``), but the recommendation service never picks the size
-    (no ``POST /recommend``). It only gives the fewest GPUs the job needs to avoid OOM (``POST /min-gpus``, the
-    min-GPU recommender). The sizes below it are dropped, the job's own size included, as ``/recommend`` does. The
-    fairest size left wins, and the duration is rescaled linearly (no ``POST /duration``).
+    Same candidate sizes as fair-gpu-wait (see ``_candidate_gpus``), but the recommendation service never picks
+    the size (no ``POST /recommend``). It only gives the fewest GPUs the job needs to avoid OOM (``POST /min-gpus``,
+    the min-GPU recommender). The sizes below it are dropped, the job's own size included, as ``/recommend`` does.
+    The fairest size left wins, and the duration is rescaled linearly (no ``POST /duration``).
 
     The job keeps its size, recorded as skipped, when no size is left (``no-valid-size``) or the request fails. No
     size is dropped when the min-GPU recommender has no answer, the training fields are incomplete or there is no
-    service (fair-gpu skips ``/recommend`` in the same cases).
+    service (fair-gpu-wait skips ``/recommend`` in the same cases).
     """
 
     shared_across_queues = ("min_gpus",)  # added to the parents' (see ``BaseAdmission.for_queue``)
@@ -51,7 +53,7 @@ class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
     def _fairest_gpus_within_limits(
         self, idx: int, gpus: int, pending: Sequence[Any], feasible: Callable[[int], bool] | None = None
     ) -> FairestGpus:
-        """fair-gpu's pick for job ``idx``, among the sizes at or above its minimum GPUs.
+        """fair-gpu-wait's pick for job ``idx``, among the sizes at or above its minimum GPUs.
 
         The minimum is stored in ``min_gpus[idx]``, where ``_floor`` reads it to drop the smaller sizes.
         """
@@ -68,8 +70,8 @@ class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
         """Fewest GPUs job ``idx`` needs to avoid OOM, or None when it is unknown.
 
         It is unknown without a service, without all the training fields, or when the min-GPU recommender has no
-        answer. fair-gpu skips ``/recommend`` in the same cases. Raises ``_MinGpusRequestFailed`` when the request
-        fails.
+        answer. fair-gpu-wait skips ``/recommend`` in the same cases. Raises ``_MinGpusRequestFailed`` when the
+        request fails.
         """
         client = self._min_gpus_client()
         training = self._min_gpus_training(idx)
@@ -107,16 +109,26 @@ class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
         return answer.gpus
 
     def _floor(self, idx: int, gpus: int) -> int:
-        """Fewest GPUs job ``idx`` may get: fair-gpu's floor, raised to the job's minimum GPUs."""
+        """Fewest GPUs job ``idx`` may get: fair-gpu-wait's floor, raised to the job's minimum GPUs."""
         return max(super()._floor(idx, gpus), self.min_gpus.get(idx) or 1)
 
     def _capped_reason(self, idx: int, gpus: int, target: int) -> str:
-        """``below_min_gpus`` when the fairest size would run out of memory, else fair-gpu's reason."""
+        """``below_min_gpus`` when the fairest size would run out of memory, else fair-gpu-wait's reason."""
         minimum = self.min_gpus.get(idx)
         if minimum is not None and target < minimum:
             return "below_min_gpus"
         return super()._capped_reason(idx, gpus, target)
 
 
-# Alias
+class AdmissionPolicyFairGPUJobCountOOMOnly(AdmissionPolicyFairGPUJobCount, AdmissionPolicyFairGPUOOMOnly):
+    """Fair-GPU Wait Per-Jobs OOM-Floor-Only (fair-gpu-wait-perjobs-oom-floor-only).
+
+    fair-gpu-wait-oom-floor-only with the category weights of fair-gpu-wait-perjobs (queue time share divided by the
+    share of pending jobs). The weights come from ``AdmissionPolicyFairGPUJobCount`` and the minimum-GPU floor from
+    ``AdmissionPolicyFairGPUOOMOnly``.
+    """
+
+
+# Aliases
 FairGPUOOMOnlyAdmission = AdmissionPolicyFairGPUOOMOnly
+FairGPUJobCountOOMOnlyAdmission = AdmissionPolicyFairGPUJobCountOOMOnly

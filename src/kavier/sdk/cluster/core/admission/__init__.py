@@ -13,24 +13,28 @@ queue time share is at least ``DEFAULT_DOMINANT_SHARE`` (75%), and (under backfi
 meets ``DEFAULT_OVERTAKEN`` (0 by default: always met). With ``continuous`` the policy skips this trigger and acts on
 every arrival (not the hold policy, since it releases held jobs only when the action turns off).
 
-*Fair-GPU Admission Policy* (:class:`AdmissionPolicyFairGPU`, ``fair-gpu``).
+*Fair-GPU Wait Admission Policy* (:class:`AdmissionPolicyFairGPU`, ``fair-gpu-wait``).
 On every job arrival, while ``policy_action_enabled`` is on, candidate GPU counts are evaluated by balancing
 per-job pending queue fairness (Jain's index computed over pending jobs) and normalized throughput gain.
-Duration scales inversely with GPU count (or follows recommender throughput estimates).
+Each category is weighted by its queue time share, so the categories whose jobs waited longest are favored.
+Duration scales inversely with GPU count (or follows recommender throughput estimates). The other fair-gpu policies
+build on it.
 
-*Fair-GPU Job-Count Policy* (:class:`AdmissionPolicyFairGPUJobCount`, ``fair-gpu-jobcount``). Fair-GPU, but the
-category weight is its queue time share divided by its share of the pending jobs, so categories with many jobs in
-the queue are penalized. :class:`AdmissionPolicyFairGPUJobCountSquare` (``fair-gpu-jobcount-square``) divides by the
-squared share instead, which penalizes them more strongly.
+*Fair-GPU Wait Per-Jobs Policy* (:class:`AdmissionPolicyFairGPUJobCount`, ``fair-gpu-wait-perjobs``). Fair-GPU
+Wait, but the category weight is its queue time share divided by its share of the pending jobs, so categories with
+many jobs in the queue are penalized. :class:`AdmissionPolicyFairGPUJobCountSquare`
+(``fair-gpu-wait-perjobs-square``) divides by the squared share instead, which penalizes them more strongly.
 
-*Fair-GPU OOM-Only Policy* (:class:`AdmissionPolicyFairGPUOOMOnly`, ``fair-gpu-oom-only``). Fair-GPU, but the
-recommendation service does not pick the size. It only gives the fewest GPUs the job needs to avoid OOM (the min-GPU
-recommender), and the job is resized to the fairest size at or above it. The duration is rescaled linearly.
+*Fair-GPU Wait OOM-Floor-Only Policy* (:class:`AdmissionPolicyFairGPUOOMOnly`, ``fair-gpu-wait-oom-floor-only``).
+Fair-GPU Wait, but the recommendation service does not pick the size. It only gives the fewest GPUs the job needs to
+avoid OOM (the min-GPU recommender), and the job is resized to the fairest size at or above it. The duration is
+rescaled linearly. :class:`AdmissionPolicyFairGPUJobCountOOMOnly` (``fair-gpu-wait-perjobs-oom-floor-only``) does the
+same with the weights of fair-gpu-wait-perjobs.
 
-*Hold Policy* (:class:`AdmissionPolicyHold`, ``hold``, alias ``job-halt``). Sizes each job like fair-gpu (asking the
-recommendation service, if any), but never resizes it: while ``policy_action_enabled`` is on, a newly submitted job
-whose size would change (grow or shrink) is held back from entering the queue, with its original size, until
-``policy_action_enabled`` becomes false again.
+*Hold Policy* (:class:`AdmissionPolicyHold`, ``hold``, alias ``job-halt``). Sizes each job like fair-gpu-wait
+(asking the recommendation service, if any), but never resizes it: while ``policy_action_enabled`` is on, a newly
+submitted job whose size would change (grow or shrink) is held back from entering the queue, with its original size,
+until ``policy_action_enabled`` becomes false again.
 """
 
 from kavier.sdk.cluster.core.admission.base import (
@@ -65,7 +69,9 @@ from kavier.sdk.cluster.core.admission.fair_gpu_jobcount import (
     FairGPUJobCountSquareAdmission,
 )
 from kavier.sdk.cluster.core.admission.fair_gpu_oom_only import (
+    AdmissionPolicyFairGPUJobCountOOMOnly,
     AdmissionPolicyFairGPUOOMOnly,
+    FairGPUJobCountOOMOnlyAdmission,
     FairGPUOOMOnlyAdmission,
 )
 from kavier.sdk.cluster.core.admission.hold import (
@@ -105,9 +111,10 @@ __all__ = [
     "AdmissionPolicyFairGPUJobCount",
     "AdmissionPolicyFairGPUJobCountSquare",
     "AdmissionPolicyFairGPUOOMOnly",
+    "AdmissionPolicyFairGPUJobCountOOMOnly",
     "AdmissionPolicyHold",
     "AdmissionPolicyObserve",
-    # fair-gpu alias
+    # fair-gpu-wait alias
     "FairGPUAdmission",
     # hold aliases
     "AdmissionPolicyHalt",
@@ -115,9 +122,10 @@ __all__ = [
     "HaltAdmission",
     "HoldAdmission",
     "JobHaltAdmission",
-    # fair-gpu-jobcount aliases
+    # fair-gpu-wait-perjobs aliases
     "FairGPUJobCountAdmission",
     "FairGPUJobCountSquareAdmission",
-    # fair-gpu-oom-only alias
+    # fair-gpu-wait-oom-floor-only and fair-gpu-wait-perjobs-oom-floor-only aliases
     "FairGPUOOMOnlyAdmission",
+    "FairGPUJobCountOOMOnlyAdmission",
 ]

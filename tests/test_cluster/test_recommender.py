@@ -532,6 +532,25 @@ def test_best_candidate_reads_the_original_throughput_and_reports_no_valid_size(
     assert client.no_recommendation_count == 1
 
 
+@pytest.mark.parametrize("record", [True, False])
+def test_selections_are_kept_only_when_recorded(monkeypatch, record: bool) -> None:
+    # Only the details JSON reads the selections, so they are not kept without it
+    from kavier.sdk.cluster.core.recommender import CandidatesRequest
+
+    request = CandidatesRequest(
+        job_id="a.yaml",
+        training={"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 1},
+        candidates=((1, 0.5), (2, 0.7)),
+        max_nodes=1,
+        orig_gpus=2,
+    )
+    client = RecommendationClient("http://127.0.0.1:8765", record_selections=record)
+    answer = {"recommended": True, "gpus": 1, "nodes": 1, "throughput": 10.0, "jain_index": 0.5, "throughput_gain": 0.0}
+    monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: answer)
+    assert client.best_candidate(request).gpus == 1  # the answer is the same either way
+    assert list(client.selections) == (["a.yaml"] if record else [])
+
+
 def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) -> None:
     from kavier.sdk.cluster.core.recommender import CandidatesRequest
 
@@ -557,7 +576,7 @@ def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) ->
 
 
 
-# ---------------------------------------------------------------- POST /min-gpus (fair-gpu-oom-only)
+# ---------------------------------------------------------------- POST /min-gpus (fair-gpu-wait-oom-floor-only)
 
 
 def _min_gpus_request(**training: Any):  # noqa: ANN202
