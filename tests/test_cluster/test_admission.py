@@ -274,9 +274,9 @@ def test_target_gpu_and_capped_reason() -> None:
 
 
 def test_never_grows_beyond_the_cluster_capacity() -> None:
-    # Pending L job of 48 GPUs (weight 0.98) and no growth limit. With a capacity of 64 a 10-GPU job would grow to
-    # 64 (the largest request); with a capacity of 40 it stops at 32.
-    policy = _on([0.01, 0.01, 0.98])
+    # Pending L job of 48 GPUs (weight 0.01) and no growth limit. A 10-GPU M job (weight 0.98) would grow to 64 (the
+    # largest request) with a capacity of 64; with a capacity of 40 it stops at 32.
+    policy = _on([0.01, 0.98, 0.01])
     policy.max_growth_factor = -1
     policy.cluster_capacity_gpus = 40
     assert policy.admit(1.0, 0, 10, 100.0, [(48, 0.0)], [8, 9], _anything)[0] == 32
@@ -426,7 +426,8 @@ def test_policy_resizes_the_late_job_and_records_the_change(policy: str) -> None
 
 _HOLD_JOBS = [
     # hog (16 GPUs) runs 0..1000; s1, s2 (6 GPUs) queue behind it from t=1, so at t=100 S is the dominant starved category.
-    # At t=100 fair-gpu would grow 'late_s' (4 -> 8) and 'late_xs' (2 -> 4).
+    # At t=100 fair-gpu would grow 'late_s' (4 -> 8). It grows 'late_xs' (2 -> 4), or shrinks it (2 -> 1) when every
+    # candidate is weighed with the category of the requested size (compute_weights_for_original_sizes).
     {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
     {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s1"},
     {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s2"},
@@ -436,13 +437,19 @@ _HOLD_JOBS = [
 
 
 @pytest.mark.parametrize("policy", POLICIES)
-def test_policy_hold_holds_the_jobs_fair_gpu_would_resize_and_never_resizes(policy: str) -> None:
-    # Hold evaluates each arrival like fair-gpu: both late jobs would change size (a grow), so both are held with their
+@pytest.mark.parametrize(("original_weights", "late_xs_gpus"), [(False, 4), (True, 1)])
+def test_policy_hold_holds_the_jobs_fair_gpu_would_resize_and_never_resizes(
+    policy: str, original_weights: bool, late_xs_gpus: int
+) -> None:
+    # Hold evaluates each arrival like fair-gpu: both late jobs would change size, so both are held with their
     # original size until the hog ends the starvation (t=1000). The jobs that keep their size (hog, s1, s2: submitted
     # before the starvation) are not held. Nothing is resized.
-    kw = {"policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0}
+    kw = {
+        "policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0,
+        "admission_compute_weights_for_original_sizes": original_weights,
+    }
     fair = {r.job_id: r for r in schedule(_HOLD_JOBS, admission="fair-gpu", **kw).jobs}
-    assert (fair["late_s"].gpus, fair["late_xs"].gpus) == (8, 4)  # fair-gpu grows both
+    assert (fair["late_s"].gpus, fair["late_xs"].gpus) == (8, late_xs_gpus)
     result = schedule(_HOLD_JOBS, admission="hold", **kw)
     rec = {r.job_id: r for r in result.jobs}
     assert result.admission == "hold"
@@ -1851,6 +1858,22 @@ def test_candidates_are_powers_of_two_up_to_the_largest_request_in_the_trace() -
         policy = cls(categories=SML, cluster_capacity_gpus=1 << 20, job_specs=specs)
         assert policy._candidate_gpus(4) == [1, 2, 4, 8, 16]  # 32 is above the largest request (24)
         assert policy._candidate_gpus(6) == [1, 2, 4, 6, 8, 16]  # the job's own size is always a candidate
+
+
+def test_candidates_ignore_the_requests_of_jobs_without_training_metadata() -> None:
+    """Such a job is never resized (e.g. an external job without an IBM match), so its size must not widen the candidates."""
+    from kavier.sdk.cluster.core.admission import AdmissionPolicyFairGPUOOMOnly
+
+    no_training = {"gpus": 928, "metadata": {column: "" for column in _admission_fair_gpu.TRAINING_COLUMNS}}
+    specs = {0: _valid_job_spec("a", orig_gpus=8), 1: _valid_job_spec("b", orig_gpus=64), 2: no_training}
+    for cls in (AdmissionPolicyFairGPU, AdmissionPolicyFairGPUOOMOnly):
+        policy = cls(categories=SML, cluster_capacity_gpus=1 << 20, job_specs=specs)
+        assert policy.max_requested_gpus == 64
+        assert policy._candidate_gpus(8) == [1, 2, 4, 8, 16, 32, 64]
+
+    # No job has training metadata, so none is resized: the largest request of all is kept
+    policy = AdmissionPolicyFairGPU(categories=SML, cluster_capacity_gpus=1 << 20, job_specs={0: no_training})
+    assert policy.max_requested_gpus == 928
 
 
 @pytest.mark.parametrize("square", [False, True])

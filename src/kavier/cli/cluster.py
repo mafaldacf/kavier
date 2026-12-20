@@ -248,6 +248,14 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "or grows jobs (default: allowed)",
     )
     parser.add_argument(
+        "--admission-compute-weights-for-original-sizes",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="fair-gpu: score every candidate size of a job with the weight of its requested size's category, so the "
+        "weight does not jump at category borders; without it each candidate uses the weight of its own category "
+        "(default: off)",
+    )
+    parser.add_argument(
         "--admission-trigger-overtaken",
         type=int,
         default=0,
@@ -859,6 +867,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             admission_percentile=args.admission_percentile,
             admission_max_growth_factor=args.admission_max_growth_factor,
             admission_allow_shrink=args.admission_allow_shrink,
+            admission_compute_weights_for_original_sizes=args.admission_compute_weights_for_original_sizes,
             admission_trigger_overtaken=args.admission_trigger_overtaken,
             admission_trigger_hol_blocked_jobs=args.admission_trigger_hol_blocked_jobs,
             enable_queue_snapshots=args.enable_queue_snapshots,

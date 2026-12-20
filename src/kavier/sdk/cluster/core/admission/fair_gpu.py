@@ -22,7 +22,6 @@ from kavier.sdk.cluster.core.admission.base import (
 )
 from kavier.sdk.cluster.core.admission.base import DEFAULT_BASE_THRESHOLD_S
 
-
 # Trace columns the recommendation service needs to estimate the throughput of a job
 TRAINING_COLUMNS = ("metadata.model_name", "metadata.method", "metadata.tokens_per_sample", "metadata.batch_size")
 
@@ -54,6 +53,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         trigger_overtaken: int | None = None,
         trigger_hol_blocked_jobs: int | None = None,
         allow_shrink: bool = True,
+        compute_weights_for_original_sizes: bool = False,
     ) -> None:
         super().__init__(
             base_threshold_s=base_threshold_s,
@@ -64,6 +64,9 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             trigger_hol_blocked_jobs=trigger_hol_blocked_jobs,
         )
         self.allow_shrink = allow_shrink  # False: a job never gets fewer GPUs than it asked for
+        # True: score every candidate size with the weight of the requested size's category, so the weight does not
+        # jump at category borders. False: each candidate size uses the weight of its own category.
+        self.compute_weights_for_original_sizes = compute_weights_for_original_sizes
         # None = the module default (the matching ``DEFAULT_*`` constant)
         self.max_growth_factor = DEFAULT_MAX_GROWTH_FACTOR if max_growth_factor is None else max_growth_factor
         if self.max_growth_factor != -1 and self.max_growth_factor < 1:
@@ -96,11 +99,17 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         self.best_nodes: dict[int, int] = {}  # job idx -> nodes the policy gives the job at ``best_gpus`` (resized jobs)
         self.capped_reasons: dict[int, str] = {}  # job idx -> what kept the job from its target (resized jobs)
         self._request_memo: dict[Any, tuple[Any | None, str, str]] = {}
-        # most GPUs any job in the trace asks for, the largest candidate size
+        # Most GPUs a job with training metadata asks for, the largest candidate size. The others are never resized,
+        # so their size (e.g. a pretraining job of an external trace without an IBM match) must not widen the candidates.
         requested_gpus = [int(s["gpus"]) for s in self.job_specs.values() if s.get("gpus") is not None]
         if not requested_gpus:
             raise ValueError("job_specs must give the GPUs of at least one job (the largest is the top candidate size)")
-        self.max_requested_gpus: int = max(requested_gpus)
+        resizable_gpus = [
+            int(s["gpus"]) for idx, s in self.job_specs.items()
+            if s.get("gpus") is not None and not self._has_empty_training_metadata(idx)
+        ]
+        # No job has training metadata: no job is ever resized, so any size will do
+        self.max_requested_gpus: int = max(resizable_gpus or requested_gpus)
         # job idx -> (GPU count the service chose, its throughput): sent as ``new_throughput`` to ``/duration``
         self.candidate_throughput: dict[int, tuple[int, float | None]] = {}
         # job idx -> throughput of the job's original size, from the same /recommend answer: sent as ``orig_throughput``
@@ -330,7 +339,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
     def argmax_fairness_and_throughput(
         self,
         idx: int,
-        gpus: int,
+        orig_gpus: int,
         candidates: Sequence[int],
         pending: Sequence[Any],
         use_service: bool = False,
@@ -341,15 +350,16 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         applies its own tolerance). Without the service (or when it has no answer) the fairest size wins.
         """
         spec_nodes = int(self.job_specs.get(idx, {}).get("nodes", 1))
-        capacities = self.node_capacities or ([self.cluster_capacity_gpus] if self.cluster_capacity_gpus else [gpus])
+        capacities = self.node_capacities or ([self.cluster_capacity_gpus] if self.cluster_capacity_gpus else [orig_gpus])
 
         queue = queue_shares(pending, self.weights, self.categories)  # the same for every size: computed once
-        jain_scores = {g: jain_with_candidate(queue, g, self.weights, self.categories) for g in candidates}
+        weight_gpus = self._weight_gpus(orig_gpus)
+        jain_scores = {g: jain_with_candidate(queue, g, self.weights, self.categories, weight_gpus) for g in candidates}
         scored = [(g, jain_scores[g]) for g in candidates]
-        scored.sort(key=lambda s: (-round(s[1], 12), abs(s[0] - gpus), s[0]))
+        scored.sort(key=lambda s: (-round(s[1], 12), abs(s[0] - orig_gpus), s[0]))
 
-        ask_service = use_service and not self._skips_service(idx, gpus)
-        chosen = self._service_best_candidate(idx, jain_scores, len(capacities), gpus) if ask_service else None
+        ask_service = use_service and not self._skips_service(idx, orig_gpus)
+        chosen = self._service_best_candidate(idx, jain_scores, len(capacities), orig_gpus) if ask_service else None
         if chosen is not None and chosen in jain_scores:
             scored.sort(key=lambda s: s[0] != chosen)  # stable: the service's pick first
         target = scored[0][0]
@@ -411,10 +421,10 @@ class AdmissionPolicyFairGPU(BaseAdmission):
     def _candidate_gpus(self, gpus: int) -> list[int]:
         """The sizes the policy weighs for a ``gpus``-GPU job, with or without a recommender service.
 
-        Powers of two from 1 up to the most GPUs any job in the trace asks for. ``gpus`` itself is always added, so
-        the job can keep its request even when it is not a power of two.
+        Powers of two from 1 up to the most GPUs any job with training metadata asks for. ``gpus`` itself is always
+        added, so the job can keep its request even when it is not a power of two.
         """
-        sizes = {2**k for k in range(self.max_requested_gpus.bit_length())}  # 1, 2, 4, ... up to the largest request
+        sizes = {2**k for k in range(self.max_requested_gpus.bit_length())}  # 1, 2, 4, ... up to that request
         return sorted(sizes | {gpus})
 
     def _fairest_gpus_within_limits(
@@ -475,7 +485,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         new_duration_s = recommendation.duration_s
         if new_duration_s is None:
             new_duration_s = compute_scaled_duration_s(duration_s, gpus, new_gpus)
-        return new_gpus, new_duration_s, self._jain_with(pending, new_gpus)
+        return new_gpus, new_duration_s, self._jain_with(pending, new_gpus, gpus)
 
     def _record_skip(
         self,
@@ -518,7 +528,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         self.resize_skipped.discard(idx)
         self.recommendation_fallback_reason.pop(idx, None)
         self.jain_index_before[idx] = self._jain_with(pending, resize.orig_gpus)
-        self.jain_index[idx] = self._jain_with(pending, resize.new_gpus)
+        self.jain_index[idx] = self._jain_with(pending, resize.new_gpus, resize.orig_gpus)
         self.jain_weights[idx] = {name: w for name, w in zip(self.categories.names, self.weights) if w > 0}
         if self.queue_snapshots_enabled:
             self.queue_job_gpus[idx] = self._queue_snapshot(now, pending, is_backfill)
@@ -583,9 +593,16 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             allocated[self.categories.index(running_gpus)] += running_gpus
         return allocated
 
-    def _jain_with(self, pending: Sequence[Any], gpus: int) -> float:
-        """Per-job weighted Jain index of ``pending`` plus a ``gpus``-GPU job."""
-        return weighted_jain_per_job(pending, gpus, self.weights, self.categories)
+    def _jain_with(self, pending: Sequence[Any], gpus: int, orig_gpus: int | None = None) -> float:
+        """Per-job weighted Jain index of ``pending`` plus a ``gpus``-GPU job.
+
+        The job is scored with the weight of ``orig_gpus`` only with ``compute_weights_for_original_sizes``.
+        """
+        return weighted_jain_per_job(pending, gpus, self.weights, self.categories, self._weight_gpus(orig_gpus))
+
+    def _weight_gpus(self, orig_gpus: int | None) -> int | None:
+        """GPU count whose category weighs a resized job: ``orig_gpus``, or None (its new size) when the flag is off."""
+        return orig_gpus if self.compute_weights_for_original_sizes else None
 
     def _ceiling(self, gpus: int) -> int:
         """Most GPUs a ``gpus``-GPU job may grow to: ``max_growth_factor`` times, within the cluster capacity.

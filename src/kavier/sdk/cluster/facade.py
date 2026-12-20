@@ -436,6 +436,7 @@ def schedule(
     admission_trigger_overtaken: int | None = None,
     admission_trigger_hol_blocked_jobs: int | None = None,
     admission_allow_shrink: bool = True,
+    admission_compute_weights_for_original_sizes: bool = False,
     enable_queue_snapshots: bool = False,
 ) -> ClusterSimResult:
     """Simulate ``jobs`` on a homogeneous ``num_nodes x node_gpus`` datacenter and return per-job,
@@ -655,6 +656,7 @@ def schedule(
             trigger_overtaken=admission_trigger_overtaken,
             trigger_hol_blocked_jobs=admission_trigger_hol_blocked_jobs,
             allow_shrink=admission_allow_shrink,
+            compute_weights_for_original_sizes=admission_compute_weights_for_original_sizes,
         )
     else:  # no policy: a passive one that leaves every job unchanged and only records the Jain index
         admission_policy = _admission.AdmissionPolicyObserve(
