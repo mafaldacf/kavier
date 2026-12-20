@@ -287,6 +287,7 @@ class BaseAdmission:
         percentile: float | None = None,
         trigger_overtaken: int | None = None,
         trigger_hol_blocked_jobs: int | None = None,
+        continuous: bool = False,
     ) -> None:
         if base_threshold_s <= 0:
             raise ValueError(f"base_threshold_s must be > 0, got {base_threshold_s}")
@@ -304,7 +305,10 @@ class BaseAdmission:
         self.trigger_overtaken = DEFAULT_OVERTAKEN if trigger_overtaken is None else trigger_overtaken
         self.trigger_hol_blocked_jobs = trigger_hol_blocked_jobs
         self.categories = categories or Categories.from_mapping(DEFAULT_CATEGORIES)
-        self.policy_action_enabled = False
+        # True: the policy acts on every arriving job, whether or not a category is starved. The weights and the
+        # dominant category are still refreshed at every arrival.
+        self.continuous = continuous
+        self.policy_action_enabled = continuous
         self.dominant_category: str | None = None
         self.dominant_category_idx: int | None = None
         self.weights: list[float] = [1.0 / len(self.categories)] * len(self.categories)
@@ -421,8 +425,11 @@ class BaseAdmission:
         return p90_waits
 
     def _set_dominant_category(self, idx: int | None) -> None:
-        """Switch the policy action on for the dominant category ``idx``, or off when ``idx`` is None."""
-        self.policy_action_enabled = idx is not None
+        """Switch the policy action on for the dominant category ``idx``, or off when ``idx`` is None.
+
+        With ``continuous`` the action stays on, and ``idx`` only records the dominant category.
+        """
+        self.policy_action_enabled = self.continuous or idx is not None
         self.dominant_category_idx = idx
         self.dominant_category = None if idx is None else self.categories.names[idx]
 

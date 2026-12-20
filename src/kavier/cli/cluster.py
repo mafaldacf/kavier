@@ -268,6 +268,13 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         help="fair-gpu: starvation threshold for number of jobs queued behind head of line (FCFS only) (default: None)",
     )
     parser.add_argument(
+        "--admission-continuous",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="fair-gpu: act on every arriving job, without waiting for a category to be starved (the queue contention "
+        "trigger); not with the hold policy, whose held jobs would never be released (default: off)",
+    )
+    parser.add_argument(
         "--enable-priorities",
         action="store_true",
         default=False,
@@ -870,6 +877,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             admission_compute_weights_for_original_sizes=args.admission_compute_weights_for_original_sizes,
             admission_trigger_overtaken=args.admission_trigger_overtaken,
             admission_trigger_hol_blocked_jobs=args.admission_trigger_hol_blocked_jobs,
+            admission_continuous=args.admission_continuous,
             enable_queue_snapshots=args.enable_queue_snapshots,
         )
     except (ValueError, KeyError, RuntimeError) as exc:

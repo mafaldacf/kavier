@@ -30,7 +30,11 @@ class AdmissionPolicyHaltBase(BaseAdmission):
         percentile: float | None = None,
         trigger_overtaken: int | None = None,
         trigger_hol_blocked_jobs: int | None = None,
+        continuous: bool = False,
     ) -> None:
+        # Held jobs are released only when the policy action turns off, which never happens with ``continuous``
+        if continuous:
+            raise ValueError("continuous does not work with the hold policy: its held jobs would never be released")
         super().__init__(
             base_threshold_s=base_threshold_s,
             categories=categories,

@@ -54,6 +54,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         trigger_hol_blocked_jobs: int | None = None,
         allow_shrink: bool = True,
         compute_weights_for_original_sizes: bool = False,
+        continuous: bool = False,
     ) -> None:
         super().__init__(
             base_threshold_s=base_threshold_s,
@@ -62,6 +63,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             percentile=percentile,
             trigger_overtaken=trigger_overtaken,
             trigger_hol_blocked_jobs=trigger_hol_blocked_jobs,
+            continuous=continuous,
         )
         self.allow_shrink = allow_shrink  # False: a job never gets fewer GPUs than it asked for
         # True: score every candidate size with the weight of the requested size's category, so the weight does not

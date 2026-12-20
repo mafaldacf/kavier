@@ -10,7 +10,8 @@ accumulated queue time (``now - submit_s``) of the pending jobs of each category
 grow with job size (``base_threshold_s`` times upper GPU bound). Epsilon-smoothed weights ensure all candidate
 sizes are evaluated. A category triggers policy action when its percentile queue time exceeds its threshold, its
 queue time share is at least ``DEFAULT_DOMINANT_SHARE`` (75%), and (under backfill) its overtaken count
-meets ``DEFAULT_OVERTAKEN`` (0 by default: always met).
+meets ``DEFAULT_OVERTAKEN`` (0 by default: always met). With ``continuous`` the policy skips this trigger and acts on
+every arrival (not the hold policy, since it releases held jobs only when the action turns off).
 
 *Fair-GPU Admission Policy* (:class:`AdmissionPolicyFairGPU`, ``fair-gpu``).
 On every job arrival, while ``policy_action_enabled`` is on, candidate GPU counts are evaluated by balancing

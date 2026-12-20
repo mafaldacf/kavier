@@ -437,6 +437,7 @@ def schedule(
     admission_trigger_hol_blocked_jobs: int | None = None,
     admission_allow_shrink: bool = True,
     admission_compute_weights_for_original_sizes: bool = False,
+    admission_continuous: bool = False,
     enable_queue_snapshots: bool = False,
 ) -> ClusterSimResult:
     """Simulate ``jobs`` on a homogeneous ``num_nodes x node_gpus`` datacenter and return per-job,
@@ -491,10 +492,12 @@ def schedule(
     mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is
     ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue time of a category's pending
     jobs exceeds ``admission_base_threshold_s`` (default 10 s; checked at every job arrival),
-    then stays on with epsilon-smoothed category weights. For ``fair-gpu``, a job may grow to at most double its GPUs, or shrink
-    down to 1 GPU (no OOM check). Its duration scales inversely (``new = old * old_gpus / new_gpus``, so
-    +100% GPUs halves it). ``JobRecord.gpus`` / ``runtime_s`` are the values actually run; ``resized`` /
-    ``halted`` / ``orig_gpus`` / ``orig_duration_s`` / ``orig_category`` / ``category`` record the change.
+    then stays on with epsilon-smoothed category weights. ``admission_continuous=True`` skips that trigger: the policy
+    acts on every arriving job (not with ``hold``, whose held jobs would never be released). For ``fair-gpu``, a job
+    may grow to at most double its GPUs, or shrink down to 1 GPU (no OOM check). Its duration scales inversely
+    (``new = old * old_gpus / new_gpus``, so +100% GPUs halves it). ``JobRecord.gpus`` / ``runtime_s`` are the values
+    actually run; ``resized`` / ``halted`` / ``orig_gpus`` / ``orig_duration_s`` / ``orig_category`` / ``category``
+    record the change.
     """
     if policy not in _POLICIES:
         raise ValueError(f"policy must be one of {_POLICIES}, got {policy!r}")
@@ -657,6 +660,7 @@ def schedule(
             trigger_hol_blocked_jobs=admission_trigger_hol_blocked_jobs,
             allow_shrink=admission_allow_shrink,
             compute_weights_for_original_sizes=admission_compute_weights_for_original_sizes,
+            continuous=admission_continuous,
         )
     else:  # no policy: a passive one that leaves every job unchanged and only records the Jain index
         admission_policy = _admission.AdmissionPolicyObserve(

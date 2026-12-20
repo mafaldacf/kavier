@@ -767,6 +767,22 @@ def _jobs_file(tmp_path: Path) -> Path:
     return jobs
 
 
+def test_cli_admission_continuous_resizes_below_the_threshold(tmp_path: Path) -> None:
+    jobs = _jobs_file(tmp_path)
+    args = ["--jobs", str(jobs), *_COMMON, "--admission-base-threshold-s", "1e9"]
+
+    def n_resized(proc: subprocess.CompletedProcess[str]) -> tuple[int, int]:
+        assert proc.returncode == 0, proc.stderr
+        summary = json.loads(proc.stdout[proc.stdout.index("{") :])
+        return summary["n_resized"], summary["n_resized_up"]
+
+    # No category is ever starved, so only --admission-continuous resizes 'late' (4 -> 8 GPUs, behind the 6-GPU 'm')
+    assert n_resized(_run_cli([*args, "--admission-policy", "fair-gpu"])) == (0, 0)
+    assert n_resized(_run_cli([*args, "--admission-policy", "fair-gpu", "--admission-continuous"])) == (1, 1)
+    refused = _run_cli([*args, "--admission-policy", "hold", "--admission-continuous"])
+    assert refused.returncode != 0 and "hold" in refused.stderr
+
+
 def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
     jobs, out = _jobs_file(tmp_path), tmp_path / "on.csv"
     proc = _run_cli(
@@ -1749,6 +1765,48 @@ def test_fcfs_schedule_with_admission_trigger_hol_blocked_jobs() -> None:
     # With threshold = 0 blocked jobs: starvation condition triggers -> late12 gets resized
     res_low = schedule(jobs, admission="fair-gpu", admission_trigger_hol_blocked_jobs=0, **kw)
     assert any(r.resized for r in res_low.jobs)
+
+
+def test_continuous_keeps_the_action_on_without_a_starved_category() -> None:
+    from kavier.sdk.cluster.core.admission.base import BaseAdmission
+
+    # Two S jobs (threshold 10 * 8 = 80 s). At t=20 they waited 20 s and 10 s, so no category is starved.
+    pending = [(4, 0.0), (2, 10.0)]
+    policy = BaseAdmission(base_threshold_s=10.0, categories=SML, continuous=True)
+    assert policy.policy_action_enabled  # on before the first arrival too
+    policy.check_hol_blocking(now=20.0, pending=pending)
+    assert policy.policy_action_enabled
+    assert policy.dominant_category is None
+    policy.check_starvation(now=20.0, pending=pending)
+    assert policy.policy_action_enabled
+
+    # The dominant category is still recorded once S is starved (1000 s > 80 s, all of the waiting)
+    policy.check_hol_blocking(now=1000.0, pending=pending)
+    assert policy.policy_action_enabled
+    assert policy.dominant_category == "S"
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_continuous_resizes_every_arrival_below_the_threshold(policy: str) -> None:
+    # The threshold is so high that no category is ever starved, so without continuous nothing changes (see
+    # test_policy_dormant_below_threshold_changes_nothing). With continuous every arrival is sized, with near-equal
+    # weights (wait + 1e9 each). The hog fills the cluster until t=1000, so the other jobs all wait:
+    # - hog and xs arrive to an empty queue: every size gives a Jain index of 1, so they keep their size.
+    # - m (6 GPUs) queues behind xs (2 GPUs): 2 GPUs gives Jain([2, 2]) = 1, so it shrinks (10 s -> 30 s).
+    # - late (3 GPUs) queues behind both 2-GPU jobs: 2 GPUs again (100 s -> 150 s).
+    kw = {"policy": policy, "num_nodes": 2, "node_gpus": 8, "admission": "fair-gpu", "admission_base_threshold_s": 1e9}
+    assert not any(r.resized for r in schedule(_starvation_jobs(), **kw).jobs)
+    result = schedule(_starvation_jobs(), admission_continuous=True, **kw)
+    resized = {r.job_id: (r.orig_gpus, r.gpus, r.runtime_s) for r in result.jobs if r.resized}
+    assert resized == {"m": (6, 2, 30.0), "late": (3, 2, 150.0)}
+
+
+def test_continuous_is_refused_with_the_hold_policy() -> None:
+    # Hold releases its held jobs only when the action turns off, which never happens with continuous
+    with pytest.raises(ValueError, match="hold"):
+        AdmissionPolicyHold(job_specs=_TRACE_SPECS, continuous=True)
+    with pytest.raises(ValueError, match="hold"):
+        schedule(_starvation_jobs(), num_nodes=2, node_gpus=8, admission="hold", admission_continuous=True)
 
 
 class _MinGpusClient:
