@@ -8,6 +8,7 @@ from typing import Any
 
 from kavier.sdk.cluster.core.admission.base import (
     DEFAULT_MAX_GROWTH_FACTOR,
+    DEFAULT_MAX_SHRINK_FACTOR,
     BaseAdmission,
     Categories,
     FairnessCandidates,
@@ -58,6 +59,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         allow_shrink: bool = True,
         compute_weights_for_original_sizes: bool = False,
         continuous: bool = False,
+        max_shrink_factor: int | None = None,
     ) -> None:
         super().__init__(
             base_threshold_s=base_threshold_s,
@@ -76,6 +78,10 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         self.max_growth_factor = DEFAULT_MAX_GROWTH_FACTOR if max_growth_factor is None else max_growth_factor
         if self.max_growth_factor != -1 and self.max_growth_factor < 1:
             raise ValueError(f"max_growth_factor must be -1 (no limit) or >= 1, got {self.max_growth_factor}")
+        # A job may shrink to at most 1/max_shrink_factor of its GPUs (-1: down to 1 GPU). Only with ``allow_shrink``.
+        self.max_shrink_factor = DEFAULT_MAX_SHRINK_FACTOR if max_shrink_factor is None else max_shrink_factor
+        if self.max_shrink_factor != -1 and self.max_shrink_factor < 1:
+            raise ValueError(f"max_shrink_factor must be -1 (no limit) or >= 1, got {self.max_shrink_factor}")
         # Online dynamic recommendation callback (Request -> Recommendation | None)
         self.service_recommend_fn: Callable[[Any], Any] | None = service_recommend_fn or recommend_fn or recommend
         self.job_specs: Mapping[int, Mapping[str, Any]] = job_specs or {}
@@ -158,7 +164,7 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         each running job. ``feasible`` tells whether a size can ever start (it fits the cluster and the job's VC
         quota). A size that cannot is never picked, since the job would wait forever and, in a strict VC queue, block
         every later job of its VC. A changed job is recorded in :attr:`resizes`. A job may
-        shrink down to 1 GPU, unless ``allow_shrink`` is off.
+        shrink down to 1 GPU, unless ``allow_shrink`` is off or ``max_shrink_factor`` limits it.
         A job with 0 GPUs, of 0 seconds or with empty training metadata is never resized (see :meth:`_skips_service`).
         """
         if is_backfill:
@@ -450,11 +456,11 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         if feasible is not None:
             candidates = [g for g in candidates if g == gpus or feasible(g)]
         floor, ceiling = self._floor(idx, gpus), self._ceiling(gpus)
-        allowed = [g for g in candidates if floor <= g <= ceiling]  # the job's limits (no shrink, growth cap)
+        allowed = [g for g in candidates if floor <= g <= ceiling]  # the job's limits (shrink and growth caps)
         if not allowed:  # only when a subclass raises the floor above the ceiling (e.g. fair-gpu-wait-oom-floor-only)
             self._no_size_reason[idx] = "no-valid-size"
             return self._keep_requested_size(idx, gpus, pending)
-        if self.max_growth_factor == -1:
+        if self.max_growth_factor == -1 and self.max_shrink_factor == -1:
             target, targets = self.argmax_fairness_and_throughput(idx, gpus, allowed, pending, use_service=True)
         else:
             # `target` is the size fairness alone would give without the job's limits. It is only used to record
@@ -626,13 +632,20 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         return max(gpus, min(ceiling, self.cluster_capacity_gpus))
 
     def _floor(self, idx: int, gpus: int) -> int:
-        """Fewest GPUs job ``idx`` may shrink to: 1, or the request itself without ``allow_shrink``."""
-        return 1 if self.allow_shrink else gpus
+        """Fewest GPUs job ``idx`` may shrink to.
+
+        That is 1, or ``gpus / max_shrink_factor`` rounded up, or the request itself without ``allow_shrink``.
+        """
+        if not self.allow_shrink:
+            return gpus
+        if self.max_shrink_factor == -1:
+            return 1
+        return max(1, math.ceil(gpus / self.max_shrink_factor))
 
     def _capped_reason(self, idx: int, gpus: int, target: int) -> str:
         """Why job ``idx`` did not get ``target`` GPUs: the first limit it breaks, else ``"none"``."""
         if target < self._floor(idx, gpus):
-            return "no_shrink"
+            return "shrink_limit" if self.allow_shrink else "no_shrink"
         if self.max_growth_factor != -1 and target > self.max_growth_factor * gpus:
             return "growth_limit"
         return "none"

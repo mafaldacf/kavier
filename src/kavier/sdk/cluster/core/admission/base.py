@@ -11,6 +11,7 @@ from itertools import chain
 from typing import Any, NamedTuple
 
 DEFAULT_MAX_GROWTH_FACTOR = -1  # max growth factor (-1 = only cluster capacity)
+DEFAULT_MAX_SHRINK_FACTOR = -1  # max shrink factor (-1 = down to 1 GPU)
 DEFAULT_PERCENTILE = 90.0  # percentile (0-100] of the pending queue time used by the policy
 DEFAULT_BASE_THRESHOLD_S = 10.0  # starvation threshold per GPU of the category's upper bound (s)
 DEFAULT_DOMINANT_SHARE = 0.75  # dominant share of total queue time (at least 75%)

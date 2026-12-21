@@ -286,6 +286,41 @@ def test_never_grows_beyond_the_cluster_capacity() -> None:
         policy.admit(1.0, 1, 50, 100.0, [], [8, 9], _anything)
 
 
+def test_shrink_limit_keeps_a_share_of_the_request() -> None:
+    # Same queue as test_shrinks_job_and_stretches_duration, whose fairest size for the 20-GPU job is 8. A 4x limit
+    # gives a floor of ceil(20 / 4) = 5, so 8 is still allowed. A 2x limit gives a floor of 10, so the job keeps 16,
+    # the fairest size left, and the limit is recorded as what capped it.
+    loose = _on([1 / 3, 1 / 3, 1 / 3])
+    loose.max_shrink_factor = 4
+    assert loose.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12, 20], _anything)[0] == 8
+    assert loose.capped_reasons[0] == "none"
+
+    tight = _on([1 / 3, 1 / 3, 1 / 3])
+    tight.max_shrink_factor = 2
+    assert tight.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12, 20], _anything)[0] == 16
+    assert (tight.target_gpus[0], tight.capped_reasons[0]) == (8, "shrink_limit")
+
+
+@pytest.mark.parametrize(
+    ("allow_shrink", "factor", "gpus", "floor"),
+    [(True, -1, 32, 1), (True, 4, 32, 8), (True, 4, 12, 3), (True, 4, 2, 1), (True, 1, 32, 32), (False, 4, 32, 32)],
+)
+def test_shrink_floor(allow_shrink: bool, factor: int, gpus: int, floor: int) -> None:
+    policy = AdmissionPolicyFairGPU(
+        categories=SML, cluster_capacity_gpus=64, job_specs=_TRACE_SPECS, allow_shrink=allow_shrink,
+        max_shrink_factor=factor,
+    )
+    assert policy._floor(0, gpus) == floor
+
+
+@pytest.mark.parametrize("factor", [0, -2])
+def test_shrink_factor_must_be_minus_one_or_at_least_one(factor: int) -> None:
+    with pytest.raises(ValueError, match="max_shrink_factor"):
+        AdmissionPolicyFairGPU(
+            categories=SML, cluster_capacity_gpus=64, job_specs=_TRACE_SPECS, max_shrink_factor=factor
+        )
+
+
 def test_shrinks_job_and_stretches_duration() -> None:
     # Equal weights; pending holds one 8-GPU S job (share = 24). A 20-GPU job arrives.
     # Shrunk to 8 GPUs -> share 24 -> Jain = 1.0. Duration scales inversely: 100 s * 20/8 = 250 s.
@@ -817,6 +852,13 @@ def test_cli_admission_continuous_resizes_below_the_threshold(tmp_path: Path) ->
     assert n_resized(_run_cli([*args, "--admission-policy", "fair-gpu-wait", "--admission-continuous"])) == (1, 1)
     refused = _run_cli([*args, "--admission-policy", "hold", "--admission-continuous"])
     assert refused.returncode != 0 and "hold" in refused.stderr
+
+
+def test_cli_admission_max_shrink_factor(tmp_path: Path) -> None:
+    args = ["--jobs", str(_jobs_file(tmp_path)), *_COMMON, "--admission-policy", "fair-gpu-wait"]
+    assert _run_cli([*args, "--admission-max-shrink-factor", "4"]).returncode == 0
+    refused = _run_cli([*args, "--admission-max-shrink-factor", "0"])
+    assert refused.returncode != 0 and "max_shrink_factor" in refused.stderr
 
 
 def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
@@ -1854,6 +1896,19 @@ def test_continuous_resizes_every_arrival_below_the_threshold(policy: str) -> No
     result = schedule(_starvation_jobs(), admission_continuous=True, **kw)
     resized = {r.job_id: (r.orig_gpus, r.gpus, r.runtime_s) for r in result.jobs if r.resized}
     assert resized == {"m": (6, 2, 30.0), "late": (3, 2, 150.0)}
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_max_shrink_factor_reaches_the_policy(policy: str) -> None:
+    # The run of test_continuous_resizes_every_arrival_below_the_threshold with a 2x shrink limit. 'm' may not go
+    # below 3 GPUs, so it gets 4 instead of 2 (10 s -> 15 s). 'late' then sits between the 2-GPU and the 4-GPU job
+    # and keeps its 3 GPUs.
+    result = schedule(
+        _starvation_jobs(), policy=policy, num_nodes=2, node_gpus=8, admission="fair-gpu-wait",
+        admission_base_threshold_s=1e9, admission_continuous=True, admission_max_shrink_factor=2,
+    )
+    resized = {r.job_id: (r.orig_gpus, r.gpus, r.runtime_s, r.capped_reason) for r in result.jobs if r.resized}
+    assert resized == {"m": (6, 4, 15.0, "shrink_limit")}
 
 
 def test_continuous_is_refused_with_the_hold_policy() -> None:

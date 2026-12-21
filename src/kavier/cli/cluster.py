@@ -23,6 +23,7 @@ from kavier.sdk.cluster.core.admission import (
     DEFAULT_CATEGORIES,
     DEFAULT_DOMINANT_SHARE,
     DEFAULT_MAX_GROWTH_FACTOR,
+    DEFAULT_MAX_SHRINK_FACTOR,
     DEFAULT_PERCENTILE,
     DEFAULT_BASE_THRESHOLD_S,
 )
@@ -252,6 +253,13 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         default=True,
         help="fair-gpu: a job may be given fewer GPUs than it asked for; --no-admission-allow-shrink only keeps "
         "or grows jobs (default: allowed)",
+    )
+    parser.add_argument(
+        "--admission-max-shrink-factor",
+        type=int,
+        default=None,
+        help="fair-gpu: a job may shrink to at most 1/this of its GPUs, rounded up (4: a 32-GPU job keeps at least 8); "
+        f"-1 = down to 1 GPU. Only with --admission-allow-shrink (default: {DEFAULT_MAX_SHRINK_FACTOR})",
     )
     parser.add_argument(
         "--admission-compute-weights-for-original-sizes",
@@ -586,7 +594,8 @@ def _resized_details(
                 admission_policy_dict["recommendation_used"] = True
             admission_policy_dict.update({
                 "resize": "up" if job.gpus > job.orig_gpus else "down",  # up: more GPUs, down: fewer
-                "capped_reason": job.capped_reason,  # no_shrink | growth_limit | below_min_gpus | recommended | none
+                # no_shrink | shrink_limit | growth_limit | below_min_gpus | recommended | none
+                "capped_reason": job.capped_reason,
                 "resources": new_resources,
                 "duration": {
                     "new_train_runtime": new_train_runtime,
@@ -898,6 +907,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             admission_percentile=args.admission_percentile,
             admission_max_growth_factor=args.admission_max_growth_factor,
             admission_allow_shrink=args.admission_allow_shrink,
+            admission_max_shrink_factor=args.admission_max_shrink_factor,
             admission_compute_weights_for_original_sizes=args.admission_compute_weights_for_original_sizes,
             admission_trigger_overtaken=args.admission_trigger_overtaken,
             admission_trigger_hol_blocked_jobs=args.admission_trigger_hol_blocked_jobs,

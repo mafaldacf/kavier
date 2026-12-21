@@ -438,6 +438,7 @@ def schedule(
     admission_allow_shrink: bool = True,
     admission_compute_weights_for_original_sizes: bool = False,
     admission_continuous: bool = False,
+    admission_max_shrink_factor: int | None = None,
     enable_queue_snapshots: bool = False,
     record_jain_trace: bool = True,
     record_admission_details: bool = True,
@@ -497,8 +498,10 @@ def schedule(
     jobs exceeds ``admission_base_threshold_s`` (default 10 s; checked at every job arrival),
     then stays on with epsilon-smoothed category weights. ``admission_continuous=True`` skips that trigger: the policy
     acts on every arriving job (not with ``hold``, whose held jobs would never be released). For the fair-gpu
-    policies, a job may grow to at most double its GPUs, or shrink down to 1 GPU (no OOM check). Its duration scales
-    inversely (``new = old * old_gpus / new_gpus``, so +100% GPUs halves it). ``JobRecord.gpus`` / ``runtime_s`` are
+    policies, a job may grow to ``admission_max_growth_factor`` times its GPUs and shrink to
+    1/``admission_max_shrink_factor`` of its GPUs, rounded up (-1 = no limit: the cluster capacity, or 1 GPU). There is
+    no OOM check. Its duration scales inversely (``new = old * old_gpus / new_gpus``, so +100% GPUs halves it).
+    ``JobRecord.gpus`` / ``runtime_s`` are
     the values actually run; ``resized`` / ``halted`` / ``orig_gpus`` / ``orig_duration_s`` / ``orig_category`` /
     ``category`` record the change.
 
@@ -671,6 +674,7 @@ def schedule(
             trigger_overtaken=admission_trigger_overtaken,
             trigger_hol_blocked_jobs=admission_trigger_hol_blocked_jobs,
             allow_shrink=admission_allow_shrink,
+            max_shrink_factor=admission_max_shrink_factor,
             compute_weights_for_original_sizes=admission_compute_weights_for_original_sizes,
             continuous=admission_continuous,
         )
