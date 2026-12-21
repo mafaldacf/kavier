@@ -482,7 +482,7 @@ def schedule(
     **Admission policy.** ``admission="none"`` (default) runs every job as submitted.
     ``admission="fair-gpu-wait"`` re-sizes each job's GPU count on submission to balance
     per-job queue fairness and normalized throughput gain, weighting each category by its share of the queue time
-    (see :mod:`kavier.sdk.cluster.core.admission`). ``admission="hold"`` (alias ``"job-halt"``) sizes each job like
+    (see :mod:`kavier.sdk.cluster.core.admission`). ``admission="fair-gpu-hold"`` (alias ``"job-halt"``) sizes each job like
     fair-gpu-wait (asking ``admission_recommend`` if given) but never resizes it: a job whose size would change
     (grow or shrink) is held back, with its original size, until policy_action_enabled turns False again.
     ``admission="fair-gpu-wait-perjobs"`` is fair-gpu-wait whose category weights are the queue time share divided by
@@ -497,7 +497,7 @@ def schedule(
     ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue time of a category's pending
     jobs exceeds ``admission_base_threshold_s`` (default 10 s; checked at every job arrival),
     then stays on with epsilon-smoothed category weights. ``admission_continuous=True`` skips that trigger: the policy
-    acts on every arriving job (not with ``hold``, whose held jobs would never be released). For the fair-gpu
+    acts on every arriving job (not with ``fair-gpu-hold``, whose held jobs would never be released). For the fair-gpu
     policies, a job may grow to ``admission_max_growth_factor`` times its GPUs and shrink to
     1/``admission_max_shrink_factor`` of its GPUs, rounded up (-1 = no limit: the cluster capacity, or 1 GPU). There is
     no OOM check. Its duration scales inversely (``new = old * old_gpus / new_gpus``, so +100% GPUs halves it).
@@ -620,11 +620,10 @@ def schedule(
         "fair-gpu-wait-perjobs-oom-floor-only",
     )
     _hold_admissions = (
-        Admission.POLICY_HOLD,
-        Admission.HOLD,
+        Admission.FAIR_GPU_HOLD,
         Admission.POLICY_JOB_HALT,
         Admission.POLICY_HALT,
-        "hold",
+        "fair-gpu-hold",
         "job-halt",
         "halt",
     )
@@ -640,7 +639,7 @@ def schedule(
         raise ValueError(
             f"admission_recommend needs admission='fair-gpu-wait' (or 'fair-gpu-wait-perjobs', "
             f"'fair-gpu-wait-perjobs-square', 'fair-gpu-wait-oom-floor-only', 'fair-gpu-wait-perjobs-oom-floor-only', "
-            f"'hold'), got {admission!r}"
+            f"'fair-gpu-hold'), got {admission!r}"
         )
     if admission_recommend is None and admission in (*_oom_floor_admissions, *_perjobs_oom_floor_admissions):
         # without the service the policy cannot check OOM, so it would size jobs by fairness alone

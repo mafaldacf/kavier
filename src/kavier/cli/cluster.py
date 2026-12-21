@@ -156,7 +156,7 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         help="Admission policy applied to every newly-submitted job: none leaves jobs as submitted; "
         "fair-gpu-wait re-sizes a job's GPU count to balance per-job queue fairness "
         "and throughput gain, weighting each category by its share of the queue time (so categories whose jobs "
-        "waited longest are favored); hold (alias job-halt) sizes jobs like fair-gpu-wait but never resizes "
+        "waited longest are favored); fair-gpu-hold (alias job-halt) sizes jobs like fair-gpu-wait but never resizes "
         "them: a job whose size would change (grow or shrink) is held back, with its original size, until the "
         "starvation ends (starvation = the queue time percentile (--admission-percentile) of a category passes "
         "--admission-base-threshold-s); fair-gpu-wait-perjobs is fair-gpu-wait whose category weights "
@@ -181,7 +181,7 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         default=None,
         help="Base URL of the recommendation service (e.g. http://127.0.0.1:8765) for --admission-policy "
         "fair-gpu-wait, fair-gpu-wait-perjobs, fair-gpu-wait-perjobs-square, fair-gpu-wait-oom-floor-only, "
-        "fair-gpu-wait-perjobs-oom-floor-only or hold",
+        "fair-gpu-wait-perjobs-oom-floor-only or fair-gpu-hold",
     )
     parser.add_argument(
         "--admission-recommender-timeout-s",
@@ -286,7 +286,7 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         action=argparse.BooleanOptionalAction,
         default=False,
         help="fair-gpu: act on every arriving job, without waiting for a category to be starved (the queue contention "
-        "trigger); not with the hold policy, whose held jobs would never be released (default: off)",
+        "trigger); not with the fair-gpu-hold policy, whose held jobs would never be released (default: off)",
     )
     parser.add_argument(
         "--enable-priorities",
@@ -308,7 +308,7 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Write the admission policy details JSON (<out>-summary-<policy>-details.json for the resizing policies, "
-        "<out>-summary-hold-details.json or <out>-summary-job-halt-details.json for the others; needs --out). "
+        "<out>-summary-fair-gpu-hold-details.json or <out>-summary-job-halt-details.json for the others; needs --out). "
         "--no-write-admission-details skips it, and the per-job data only it reads is not recorded, to save "
         "disk space and memory (default: on)",
     )
@@ -830,11 +830,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             Admission.FAIR_GPU_WAIT_PERJOBS_SQUARE,
             Admission.FAIR_GPU_WAIT_OOM_FLOOR_ONLY,
             Admission.FAIR_GPU_WAIT_PERJOBS_OOM_FLOOR_ONLY,
-            Admission.POLICY_HOLD,
-            Admission.HOLD,
+            Admission.FAIR_GPU_HOLD,
             Admission.POLICY_JOB_HALT,
             Admission.POLICY_HALT,
-            "hold",
+            "fair-gpu-hold",
             "job-halt",
             "halt",
         )
@@ -842,7 +841,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             parser.error(
                 "--admission-recommender-url needs --admission-policy fair-gpu-wait (or fair-gpu-wait-perjobs, "
                 "fair-gpu-wait-perjobs-square, fair-gpu-wait-oom-floor-only, fair-gpu-wait-perjobs-oom-floor-only, "
-                "hold)"
+                "fair-gpu-hold)"
             )
         if args.admission_policy in _OOM_FLOOR_ADMISSIONS and not args.admission_recommender_url:
             # without the service the policy cannot check OOM, so it would size jobs by fairness alone
@@ -933,10 +932,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             details = _resized_details(result, job_metadata, selections, queue_state=args.enable_queue_snapshots)
             details_path.write_text(_dumps_compact(details) + "\n", encoding="utf-8")
             print(f"Resized-job details → {details_path}", file=sys.stderr)
-        elif details_on and result.admission in (Admission.POLICY_HOLD, Admission.HOLD, Admission.POLICY_JOB_HALT, Admission.POLICY_HALT, "hold", "job-halt", "halt"):
+        elif details_on and result.admission in (Admission.FAIR_GPU_HOLD, Admission.POLICY_JOB_HALT, Admission.POLICY_HALT, "fair-gpu-hold", "job-halt", "halt"):
             details_name = (
-                f"{out_path.stem}-summary-hold-details.json"
-                if result.admission in (Admission.POLICY_HOLD, Admission.HOLD, "hold", "halt")
+                f"{out_path.stem}-summary-fair-gpu-hold-details.json"
+                if result.admission in (Admission.FAIR_GPU_HOLD, "fair-gpu-hold", "halt")
                 else f"{out_path.stem}-summary-job-halt-details.json"
             )
             details_path = out_path.with_name(details_name)

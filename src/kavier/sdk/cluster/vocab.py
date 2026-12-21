@@ -45,7 +45,7 @@ class Admission(StrEnum):
     ``"none"`` (default) leaves every job as submitted; ``"fair-gpu-wait"``
     re-sizes a job's GPU count to maximise fairness and throughput across pending jobs once the
     pending queue time of any category passes a threshold (each category is weighted by its share of the queue
-    time, so categories whose jobs waited longest are favoured); ``"hold"`` (formerly ``"job-halt"``) sizes jobs like
+    time, so categories whose jobs waited longest are favoured); ``"fair-gpu-hold"`` (formerly ``"job-halt"``) sizes jobs like
     ``"fair-gpu-wait"`` but never resizes them: a job whose size would change (grow or shrink) is held back,
     with its original size, until the starvation ends;
     ``"fair-gpu-wait-perjobs"`` is ``"fair-gpu-wait"`` whose category weights also penalise the categories with
@@ -63,8 +63,7 @@ class Admission(StrEnum):
     FAIR_GPU_WAIT_PERJOBS_SQUARE = "fair-gpu-wait-perjobs-square"
     FAIR_GPU_WAIT_OOM_FLOOR_ONLY = "fair-gpu-wait-oom-floor-only"
     FAIR_GPU_WAIT_PERJOBS_OOM_FLOOR_ONLY = "fair-gpu-wait-perjobs-oom-floor-only"
-    POLICY_HOLD = "hold"
-    HOLD = "hold"
+    FAIR_GPU_HOLD = "fair-gpu-hold"
     POLICY_JOB_HALT = "job-halt"
     POLICY_HALT = "job-halt"
 

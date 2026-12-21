@@ -11,7 +11,7 @@ grow with job size (``base_threshold_s`` times upper GPU bound). Epsilon-smoothe
 sizes are evaluated. A category triggers policy action when its percentile queue time exceeds its threshold, its
 queue time share is at least ``DEFAULT_DOMINANT_SHARE`` (75%), and (under backfill) its overtaken count
 meets ``DEFAULT_OVERTAKEN`` (0 by default: always met). With ``continuous`` the policy skips this trigger and acts on
-every arrival (not the hold policy, since it releases held jobs only when the action turns off).
+every arrival (not the fair-gpu-hold policy, since it releases held jobs only when the action turns off).
 
 *Fair-GPU Wait Admission Policy* (:class:`AdmissionPolicyFairGPU`, ``fair-gpu-wait``).
 On every job arrival, while ``policy_action_enabled`` is on, candidate GPU counts are evaluated by balancing
@@ -31,7 +31,7 @@ avoid OOM (the min-GPU recommender), and the job is resized to the fairest size 
 rescaled linearly. :class:`AdmissionPolicyFairGPUJobCountOOMOnly` (``fair-gpu-wait-perjobs-oom-floor-only``) does the
 same with the weights of fair-gpu-wait-perjobs.
 
-*Hold Policy* (:class:`AdmissionPolicyHold`, ``hold``, alias ``job-halt``). Sizes each job like fair-gpu-wait
+*Hold Policy* (:class:`AdmissionPolicyHold`, ``fair-gpu-hold``, alias ``job-halt``). Sizes each job like fair-gpu-wait
 (asking the recommendation service, if any), but never resizes it: while ``policy_action_enabled`` is on, a newly
 submitted job whose size would change (grow or shrink) is held back from entering the queue, with its original size,
 until ``policy_action_enabled`` becomes false again.

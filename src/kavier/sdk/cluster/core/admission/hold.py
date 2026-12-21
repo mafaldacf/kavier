@@ -34,7 +34,9 @@ class AdmissionPolicyHaltBase(BaseAdmission):
     ) -> None:
         # Held jobs are released only when the policy action turns off, which never happens with ``continuous``
         if continuous:
-            raise ValueError("continuous does not work with the hold policy: its held jobs would never be released")
+            raise ValueError(
+                "continuous does not work with the fair-gpu-hold policy: its held jobs would never be released"
+            )
         super().__init__(
             base_threshold_s=base_threshold_s,
             categories=categories,
@@ -72,7 +74,7 @@ class AdmissionPolicyHaltBase(BaseAdmission):
 
 
 class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
-    """Hold admission policy (hold / job-halt): a job fair-gpu-wait would resize is held back instead.
+    """Hold admission policy (fair-gpu-hold / job-halt): a job fair-gpu-wait would resize is held back instead.
 
     While ``policy_action_enabled`` is on, each newly-submitted job is evaluated like fair-gpu-wait does it: the
     fairest size within the limits, then the recommendation service (if configured) for the size to run it with. If that

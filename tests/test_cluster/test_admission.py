@@ -515,9 +515,9 @@ def test_policy_hold_holds_the_jobs_fair_gpu_would_resize_and_never_resizes(
     }
     fair = {r.job_id: r for r in schedule(_HOLD_JOBS, admission="fair-gpu-wait", **kw).jobs}
     assert (fair["late_s"].gpus, fair["late_xs"].gpus) == (8, late_xs_gpus)
-    result = schedule(_HOLD_JOBS, admission="hold", **kw)
+    result = schedule(_HOLD_JOBS, admission="fair-gpu-hold", **kw)
     rec = {r.job_id: r for r in result.jobs}
-    assert result.admission == "hold"
+    assert result.admission == "fair-gpu-hold"
     assert rec["late_s"].halted and rec["late_xs"].halted
     assert not any(rec[j].halted for j in ("hog", "s1", "s2"))
     assert (rec["late_s"].gpus, rec["late_xs"].gpus) == (4, 2)  # original sizes
@@ -539,7 +539,7 @@ def test_policy_hold_holds_both_a_grow_and_a_shrink(policy: str) -> None:
         {"submit_s": 100.0, "gpus": 3, "duration_s": 100.0, "nodes": 1, "job_id": "late3"},
     ]
     result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="hold", admission_base_threshold_s=10.0,
+        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="fair-gpu-hold", admission_base_threshold_s=10.0,
         admission_dominant_share=0.5, admission_max_growth_factor=2, admission_trigger_overtaken=0,
     )
     rec = {r.job_id: r for r in result.jobs}
@@ -573,7 +573,7 @@ def test_fair_gpu_counts_resizes_up_and_down(policy: str) -> None:
 def test_policy_hold_dormant_below_threshold_changes_nothing() -> None:
     kw = {"policy": "consolidated-fcfs", "num_nodes": 2, "node_gpus": 8}
     base = schedule(_starvation_jobs(), **kw)
-    on = schedule(_starvation_jobs(), admission="hold", admission_base_threshold_s=1e9, **kw)
+    on = schedule(_starvation_jobs(), admission="fair-gpu-hold", admission_base_threshold_s=1e9, **kw)
     assert _key(base) == _key(on)
 
 
@@ -718,7 +718,7 @@ def test_vc_queues_hold_is_recorded_and_only_the_starved_vc_holds(policy: str) -
     jobs = [{**job, "vc": "vc_a"} for job in _HOLD_JOBS]
     jobs.append({"submit_s": 100.0, "gpus": 2, "duration_s": 50.0, "nodes": 1, "job_id": "other_xs", "vc": "vc_b"})
     result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="hold", admission_base_threshold_s=10.0,
+        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="fair-gpu-hold", admission_base_threshold_s=10.0,
         vc_quotas=_VC_QUOTAS, vc_queues=True,
     )
     rec = {r.job_id: r for r in result.jobs}
@@ -742,7 +742,7 @@ def test_vc_queues_hold_releases_on_a_tick_with_no_arrivals(policy: str) -> None
     jobs = [{**job, "vc": "vc_a"} for job in _HOLD_JOBS]
     jobs.append({"submit_s": 1.0, "gpus": 2, "duration_s": 5000.0, "nodes": 1, "job_id": "b_wait", "vc": "vc_b"})
     result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="hold", admission_base_threshold_s=10.0,
+        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="fair-gpu-hold", admission_base_threshold_s=10.0,
         vc_quotas=_VC_QUOTAS, vc_queues=True,
     )
     rec = {r.job_id: r for r in result.jobs}
@@ -772,7 +772,7 @@ def _random_vc_jobs(seed: int, n: int = 150) -> list[dict]:
 
 
 @pytest.mark.parametrize("policy", POLICIES)
-@pytest.mark.parametrize("admission", ["none", "hold", "fair-gpu-wait", "fair-gpu-wait-perjobs"])
+@pytest.mark.parametrize("admission", ["none", "fair-gpu-hold", "fair-gpu-wait", "fair-gpu-wait-perjobs"])
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_vc_queues_kept_between_ticks_match_a_fresh_split(policy: str, admission: str, seed: int) -> None:
     # The autouse fixture turns on CHECK_KEPT_VC_QUEUES, so every tick compares the kept per-VC queues with a fresh
@@ -850,8 +850,8 @@ def test_cli_admission_continuous_resizes_below_the_threshold(tmp_path: Path) ->
     # No category is ever starved, so only --admission-continuous resizes 'late' (4 -> 8 GPUs, behind the 6-GPU 'm')
     assert n_resized(_run_cli([*args, "--admission-policy", "fair-gpu-wait"])) == (0, 0)
     assert n_resized(_run_cli([*args, "--admission-policy", "fair-gpu-wait", "--admission-continuous"])) == (1, 1)
-    refused = _run_cli([*args, "--admission-policy", "hold", "--admission-continuous"])
-    assert refused.returncode != 0 and "hold" in refused.stderr
+    refused = _run_cli([*args, "--admission-policy", "fair-gpu-hold", "--admission-continuous"])
+    assert refused.returncode != 0 and "fair-gpu-hold" in refused.stderr
 
 
 def test_cli_admission_max_shrink_factor(tmp_path: Path) -> None:
@@ -1006,12 +1006,12 @@ def test_cli_halt_policy(tmp_path: Path) -> None:
         "late_xs,100,2,50,1\n"
     )
     proc = _run_cli(
-        ["--jobs", str(jobs), *_COMMON, "--admission-policy", "hold", "--admission-base-threshold-s", "10",
+        ["--jobs", str(jobs), *_COMMON, "--admission-policy", "fair-gpu-hold", "--admission-base-threshold-s", "10",
          "--out", str(out)]
     )
     assert proc.returncode == 0, proc.stderr
     summary = json.loads(proc.stdout[proc.stdout.index("{") :])
-    assert summary["admission"] == "hold"
+    assert summary["admission"] == "fair-gpu-hold"
     assert summary["n_halted"] == 2  # both late jobs would be resized by fair-gpu-wait: held, never resized
     rows = _rows(out)
     assert rows["late_xs"]["halted"] == "True"
@@ -1913,10 +1913,10 @@ def test_max_shrink_factor_reaches_the_policy(policy: str) -> None:
 
 def test_continuous_is_refused_with_the_hold_policy() -> None:
     # Hold releases its held jobs only when the action turns off, which never happens with continuous
-    with pytest.raises(ValueError, match="hold"):
+    with pytest.raises(ValueError, match="fair-gpu-hold"):
         AdmissionPolicyHold(job_specs=_TRACE_SPECS, continuous=True)
-    with pytest.raises(ValueError, match="hold"):
-        schedule(_starvation_jobs(), num_nodes=2, node_gpus=8, admission="hold", admission_continuous=True)
+    with pytest.raises(ValueError, match="fair-gpu-hold"):
+        schedule(_starvation_jobs(), num_nodes=2, node_gpus=8, admission="fair-gpu-hold", admission_continuous=True)
 
 
 class _MinGpusClient:
@@ -2119,14 +2119,14 @@ def test_fair_gpu_lets_jobs_with_empty_training_metadata_pass(admission: str, po
 def test_hold_holds_jobs_with_empty_training_metadata_without_asking_the_service(policy: str) -> None:
     kw = {"policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0}
     jobs = [{**job, "metadata": dict(_EMPTY_TRAINING)} for job in _HOLD_JOBS]
-    result = schedule(jobs, admission="hold", admission_recommend=_unreachable_service(), **kw)
+    result = schedule(jobs, admission="fair-gpu-hold", admission_recommend=_unreachable_service(), **kw)
     rec = {r.job_id: r for r in result.jobs}
     assert {j for j, r in rec.items() if r.halted} == {"late_s", "late_xs"}  # as without a service
     assert rec["late_s"].released_at_s >= 1000.0
     assert not any(r.resized for r in result.jobs)
 
 
-@pytest.mark.parametrize("admission", ["fair-gpu-wait", "fair-gpu-wait-perjobs", "fair-gpu-wait-perjobs-square", "hold"])
+@pytest.mark.parametrize("admission", ["fair-gpu-wait", "fair-gpu-wait-perjobs", "fair-gpu-wait-perjobs-square", "fair-gpu-hold"])
 @pytest.mark.parametrize("policy", POLICIES)
 def test_zero_gpu_jobs_with_empty_training_metadata_do_not_fail(admission: str, policy: str) -> None:
     cpu = {"submit_s": 100.0, "gpus": 0, "duration_s": 50.0, "nodes": 1, "job_id": "cpu"}
@@ -2144,7 +2144,7 @@ def test_zero_gpu_jobs_with_empty_training_metadata_do_not_fail(admission: str, 
     assert rec["cpu"].gpus == 0 and not rec["cpu"].resized and not rec["cpu"].halted
 
 
-@pytest.mark.parametrize("admission", ["fair-gpu-wait", "fair-gpu-wait-perjobs", "fair-gpu-wait-perjobs-square", "hold"])
+@pytest.mark.parametrize("admission", ["fair-gpu-wait", "fair-gpu-wait-perjobs", "fair-gpu-wait-perjobs-square", "fair-gpu-hold"])
 @pytest.mark.parametrize("policy", POLICIES)
 def test_zero_gpu_jobs_with_training_metadata_skip_the_service(admission: str, policy: str) -> None:
     # The service rejects requests with 0 GPUs. Only the 0-GPU job has training metadata here.
@@ -2168,7 +2168,7 @@ def test_zero_gpu_jobs_with_training_metadata_skip_the_service(admission: str, p
     "admission",
     [
         "fair-gpu-wait", "fair-gpu-wait-perjobs", "fair-gpu-wait-perjobs-square", "fair-gpu-wait-oom-floor-only",
-        "fair-gpu-wait-perjobs-oom-floor-only", "hold",
+        "fair-gpu-wait-perjobs-oom-floor-only", "fair-gpu-hold",
     ],
 )
 @pytest.mark.parametrize("policy", POLICIES)
@@ -2200,7 +2200,7 @@ def test_hold_lets_zero_gpu_and_zero_second_jobs_pass(policy: str, gpus: int, du
         policy=policy,
         num_nodes=2,
         node_gpus=8,
-        admission="hold",
+        admission="fair-gpu-hold",
         admission_base_threshold_s=10.0,
         admission_max_growth_factor=-1,
     )
