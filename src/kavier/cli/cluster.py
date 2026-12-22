@@ -163,9 +163,9 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "also penalize categories with many pending jobs (divided by their share of the pending jobs); "
         "fair-gpu-wait-perjobs-square divides by the squared share instead; fair-gpu-wait-oom-floor-only is "
         "fair-gpu-wait where the recommendation service does not pick the size: it only gives the fewest GPUs the job "
-        "needs to avoid OOM, and the job gets the fairest size at or above it, with a linearly rescaled duration "
-        "(needs --admission-recommender-url); fair-gpu-wait-perjobs-oom-floor-only is the same with the weights of "
-        "fair-gpu-wait-perjobs (default: none)",
+        "needs to avoid OOM, and the job gets the fairest size at or above it, with the duration the service "
+        "estimates for that size (needs --admission-recommender-url); fair-gpu-wait-perjobs-oom-floor-only is the same "
+        "with the weights of fair-gpu-wait-perjobs (default: none)",
     )
     parser.add_argument(
         "--admission-categories",

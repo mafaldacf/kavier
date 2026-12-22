@@ -1400,6 +1400,14 @@ def test_cli_fair_gpu_oom_only_with_the_min_gpus_service(tmp_path: Path, minimum
         def do_POST(self) -> None:  # noqa: N802
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             paths.append(self.path)
+            if self.path == "/duration":  # 1.5 times the linear duration, so the test tells them apart
+                new = req["admission_policy"]
+                linear = req["output"]["duration_s"] * req["resources"]["gpus"] / new["new_gpus"]
+                self._answer({
+                    "job_id": req["job_id"], "recommended": True, "gpus": new["new_gpus"], "nodes": new["new_nodes"],
+                    "est_duration_s": 1.5 * linear, "est_duration_linear_s": linear,
+                })
+                return
             self._answer({"job_id": req["job_id"], "recommended": minimum is not None, "min_gpus": minimum})
 
     server = HTTPServer(("127.0.0.1", 0), _Handler)
@@ -1419,15 +1427,16 @@ def test_cli_fair_gpu_oom_only_with_the_min_gpus_service(tmp_path: Path, minimum
             "--out", str(tmp_path / "out.csv"),
         ])
         assert proc.returncode == 0, proc.stderr
-        assert paths == ["/min-gpus"]  # one training setup, and never /recommend or /duration
         (late,) = json.loads((tmp_path / "out-summary-fair-gpu-wait-oom-floor-only-details.json").read_text())
         policy = late["admission_policy"]
         assert late["job_id"] == "late" and policy["min_gpus"] == expected["min_gpus"]
         if expected.get("skipped"):
+            assert paths == ["/min-gpus"]  # no size is left, so there is no duration to ask for
             assert policy["skipped"] is True and policy["recommendation_fallback_reason"] == "no-valid-size"
         else:
+            assert paths == ["/min-gpus", "/duration"]  # one training setup, and never /recommend
             assert policy["resources"]["new_gpus"] == expected["new_gpus"]
-            assert policy["duration"]["new_duration_s"] == 100 * 4 / expected["new_gpus"]  # rescaled linearly
+            assert policy["duration"]["new_duration_s"] == 1.5 * 100 * 4 / expected["new_gpus"]  # the service's
     finally:
         server.shutdown()
         server.server_close()
@@ -1920,11 +1929,18 @@ def test_continuous_is_refused_with_the_hold_policy() -> None:
 
 
 class _MinGpusClient:
-    """A recommendation client without HTTP: /min-gpus answers ``minimum`` (None: no answer), or fails."""
+    """A recommendation client without HTTP: /min-gpus answers ``minimum`` (None: no answer), or fails.
 
-    def __init__(self, minimum: int | None, fails: bool = False) -> None:
+    /duration answers ``duration_s`` (None: no estimate, so the policy rescales linearly), or fails with
+    ``duration_fails``."""
+
+    def __init__(
+        self, minimum: int | None, fails: bool = False, duration_s: float | None = None, duration_fails: bool = False
+    ) -> None:
         self.minimum, self.fails = minimum, fails
-        self.requests: list = []
+        self.duration_s, self.duration_fails = duration_s, duration_fails
+        self.requests: list = []  # /min-gpus
+        self.duration_requests: list = []
         self.last_fallback_reason: str | None = None
 
     def min_gpus(self, request):  # noqa: ANN001, ANN201
@@ -1939,8 +1955,14 @@ class _MinGpusClient:
     def best_candidate(self, request: object) -> None:
         raise AssertionError("fair-gpu-wait-oom-floor-only must never call /recommend")
 
-    def recommend(self, request: object) -> None:
-        raise AssertionError("fair-gpu-wait-oom-floor-only must never call /duration")
+    def recommend(self, request):  # noqa: ANN001, ANN201
+        from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+
+        self.duration_requests.append(request)
+        if self.duration_fails:
+            self.last_fallback_reason = "unavailable"
+            return None
+        return ServiceRecommendation(gpus=request.target_gpus, nodes=1, duration_s=self.duration_s)
 
 
 def _oom_only_policy(
@@ -1963,22 +1985,32 @@ def _oom_only_policy(
 # 20 (0.84) and 32 (0.74). The growth limit (2x) caps it at 40 GPUs.
 def test_fair_gpu_oom_only_without_a_minimum_sizes_by_fairness_alone() -> None:
     assert _admit_job0(_oom_only_policy(None)) == (8, 250.0)  # no service
-    policy = _oom_only_policy(_MinGpusClient(None))  # the min-GPU recommender has no answer
-    assert _admit_job0(policy) == (8, 250.0)
-    assert policy.min_gpus == {0: None} and policy.recommendation_source[0] == "none"
+    client = _MinGpusClient(None)  # the min-GPU recommender has no answer
+    policy = _oom_only_policy(client)
+    assert _admit_job0(policy) == (8, 250.0)  # /duration has no estimate either: rescaled linearly
+    assert policy.min_gpus == {0: None} and policy.recommendation_source[0] == "service"
+    assert [r.target_gpus for r in client.duration_requests] == [8]
 
 
 @pytest.mark.parametrize("cls", [AdmissionPolicyFairGPUOOMOnly, AdmissionPolicyFairGPUJobCountOOMOnly])
-def test_fair_gpu_oom_only_drops_the_sizes_below_the_minimum_and_rescales_linearly(
+def test_fair_gpu_oom_only_drops_the_sizes_below_the_minimum_and_takes_the_duration_from_the_service(
     cls: type[AdmissionPolicyFairGPU],
 ) -> None:
-    client = _MinGpusClient(16)
+    client = _MinGpusClient(16, duration_s=150.0)
     policy = _oom_only_policy(client, cls=cls)
-    assert _admit_job0(policy) == (16, 125.0)  # the fairest size at or above 16 GPUs, 100 s * 20 / 16
+    assert _admit_job0(policy) == (16, 150.0)  # the fairest size at or above 16 GPUs, never /recommend
     assert [r.training["model_name"] for r in client.requests] == ["granite-3.1-8b-instruct"]
+    (request,) = client.duration_requests
+    # No throughputs are sent, since /recommend never ran: /duration looks them up for both sizes
+    assert (request.orig_gpus, request.target_gpus) == (20, 16)
+    assert (request.new_throughput, request.orig_throughput) == (None, None)
     assert policy.min_gpus == {0: 16}
     assert policy.capped_reasons[0] == "below_min_gpus"  # fairness alone would give 8 GPUs
-    assert policy.recommendation_source[0] == "none" and policy.recommendation_used == set()
+    assert policy.recommendation_source[0] == "service" and policy.recommendation_used == {0}
+
+
+def test_fair_gpu_oom_only_rescales_linearly_when_the_service_has_no_duration() -> None:
+    assert _admit_job0(_oom_only_policy(_MinGpusClient(16))) == (16, 125.0)  # 100 s * 20 / 16
 
 
 def test_fair_gpu_oom_only_drops_the_jobs_own_size_below_the_minimum() -> None:
@@ -1989,6 +2021,7 @@ def test_fair_gpu_oom_only_drops_the_jobs_own_size_below_the_minimum() -> None:
 @pytest.mark.parametrize(("client", "reason"), [
     (_MinGpusClient(64), "no-valid-size"),  # no size between the minimum and the growth limit (40 GPUs)
     (_MinGpusClient(4, fails=True), "unavailable"),  # the request failed: no size is used without the check
+    (_MinGpusClient(4, duration_fails=True), "unavailable"),  # /duration failed: as in fair-gpu-wait
 ])
 def test_fair_gpu_oom_only_keeps_the_job_when_no_size_is_left_or_the_request_fails(
     client: _MinGpusClient, reason: str

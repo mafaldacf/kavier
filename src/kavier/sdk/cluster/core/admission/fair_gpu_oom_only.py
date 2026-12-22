@@ -1,12 +1,12 @@
 """Fair-GPU Wait OOM-Floor-Only admission policies: fair-gpu-wait (or fair-gpu-wait-perjobs) asking the recommender
-only for the job's minimum GPUs."""
+for the job's minimum GPUs and its new duration, but not for its size."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from kavier.sdk.cluster.core.admission.base import FairestGpus
+from kavier.sdk.cluster.core.admission.base import FairestGpus, Resize
 from kavier.sdk.cluster.core.admission.fair_gpu import AdmissionPolicyFairGPU
 from kavier.sdk.cluster.core.admission.fair_gpu_jobcount import AdmissionPolicyFairGPUJobCount
 
@@ -28,9 +28,10 @@ class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
     Same candidate sizes as fair-gpu-wait (see ``_candidate_gpus``), but the recommendation service never picks
     the size (no ``POST /recommend``). It only gives the fewest GPUs the job needs to avoid OOM (``POST /min-gpus``,
     the min-GPU recommender). The sizes below it are dropped, the job's own size included, as ``/recommend`` does.
-    The fairest size left wins, and the duration is rescaled linearly (no ``POST /duration``).
+    The fairest size left wins. Its duration comes from ``POST /duration``, as in fair-gpu-wait, so a resized job
+    scales as the throughput estimates say. It is rescaled linearly only when the service has no estimate.
 
-    The job keeps its size, recorded as skipped, when no size is left (``no-valid-size``) or the request fails. No
+    The job keeps its size, recorded as skipped, when no size is left (``no-valid-size``) or a request fails. No
     size is dropped when the min-GPU recommender has no answer, the training fields are incomplete or there is no
     service (fair-gpu-wait skips ``/recommend`` in the same cases).
     """
@@ -44,11 +45,6 @@ class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
 
     def _service_client(self) -> Any | None:
         return None  # the service never chooses among the candidates (no /recommend)
-
-    def _query_recommender_service(
-        self, idx: int, orig_gpus: int, duration_s: float, best: int
-    ) -> tuple[Any | None, str, str]:
-        return None, "none", ""  # no /duration, so admit rescales the duration linearly
 
     def _fairest_gpus_within_limits(
         self, idx: int, gpus: int, pending: Sequence[Any], feasible: Callable[[int], bool] | None = None
@@ -118,6 +114,14 @@ class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
         if minimum is not None and target < minimum:
             return "below_min_gpus"
         return super()._capped_reason(idx, gpus, target)
+
+    def _record_resize(self, idx: int, resize: Resize, *args: Any, **kwargs: Any) -> None:
+        """fair-gpu-wait's record, keeping the fairness cap reason.
+
+        The service gave the minimum GPUs and the duration, but never the size, so the reason is never ``recommended``.
+        """
+        super()._record_resize(idx, resize, *args, **kwargs)
+        self.capped_reasons[idx] = self._capped_reason(idx, resize.orig_gpus, self.target_gpus[idx])
 
 
 class AdmissionPolicyFairGPUJobCountOOMOnly(AdmissionPolicyFairGPUJobCount, AdmissionPolicyFairGPUOOMOnly):

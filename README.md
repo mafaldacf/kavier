@@ -102,7 +102,7 @@ By default, jobs run exactly as submitted. Add `--admission-policy <name>` to re
 | `fair-gpu-wait` | Gets the GPU count that is fairest to the waiting jobs. Categories whose jobs waited longest count more |
 | `fair-gpu-wait-perjobs` | Like `fair-gpu-wait`, but categories with many waiting jobs count less |
 | `fair-gpu-wait-perjobs-square` | Like `fair-gpu-wait-perjobs`, but categories with many waiting jobs count even less |
-| `fair-gpu-wait-oom-floor-only` | Like `fair-gpu-wait`, but the recommendation service only gives the fewest GPUs that avoid OOM. Needs `--admission-recommender-url` |
+| `fair-gpu-wait-oom-floor-only` | Like `fair-gpu-wait`, but the recommendation service does not pick the size. It only gives the fewest GPUs that avoid OOM and the new duration. Needs `--admission-recommender-url` |
 | `fair-gpu-wait-perjobs-oom-floor-only` | Like `fair-gpu-wait-oom-floor-only`, but with the weights of `fair-gpu-wait-perjobs`. Needs `--admission-recommender-url` |
 | `fair-gpu-hold` | Waits outside the queue if `fair-gpu-wait` would resize it. Never resized |
 

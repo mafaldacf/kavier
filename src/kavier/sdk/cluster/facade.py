@@ -489,8 +489,8 @@ def schedule(
     the share of pending jobs the category holds, penalizing categories with many jobs in the queue.
     ``admission="fair-gpu-wait-perjobs-square"`` divides by the squared share instead, penalizing them more strongly.
     ``admission="fair-gpu-wait-oom-floor-only"`` is fair-gpu-wait where the service (``admission_recommend``, required)
-    only gives the fewest GPUs a job needs to avoid OOM: the job gets the fairest size at or above it, and its
-    duration is rescaled linearly. ``admission="fair-gpu-wait-perjobs-oom-floor-only"`` is the same with the weights
+    only gives the fewest GPUs a job needs to avoid OOM and the duration of the chosen size: the job gets the fairest
+    size at or above that minimum. ``admission="fair-gpu-wait-perjobs-oom-floor-only"`` is the same with the weights
     of fair-gpu-wait-perjobs.
     ``admission_categories`` is an ordered ``{name: min_gpus}``
     mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is
