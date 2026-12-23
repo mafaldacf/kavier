@@ -1,4 +1,4 @@
-"""Fair-GPU Wait OOM-Floor-Only admission policies: fair-gpu-wait (or fair-gpu-wait-perjobs) asking the recommender
+"""jain-fair-oom-resize admission policies: jain-fair-thr-resize (or jain-fair-thr-resize-v2) asking the recommender
 for the job's minimum GPUs and its new duration, but not for its size."""
 
 from __future__ import annotations
@@ -23,17 +23,17 @@ class _MinGpusRequestFailed(Exception):
 
 
 class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
-    """Fair-GPU Wait OOM-Floor-Only (fair-gpu-wait-oom-floor-only): resizes to the fairest size that fits in memory.
+    """jain-fair-oom-resize: resizes to the fairest size that fits in memory.
 
-    Same candidate sizes as fair-gpu-wait (see ``_candidate_gpus``), but the recommendation service never picks
+    Same candidate sizes as jain-fair-thr-resize (see ``_candidate_gpus``), but the recommendation service never picks
     the size (no ``POST /recommend``). It only gives the fewest GPUs the job needs to avoid OOM (``POST /min-gpus``,
     the min-GPU recommender). The sizes below it are dropped, the job's own size included, as ``/recommend`` does.
-    The fairest size left wins. Its duration comes from ``POST /duration``, as in fair-gpu-wait, so a resized job
+    The fairest size left wins. Its duration comes from ``POST /duration``, as in jain-fair-thr-resize, so a resized job
     scales as the throughput estimates say. It is rescaled linearly only when the service has no estimate.
 
     The job keeps its size, recorded as skipped, when no size is left (``no-valid-size``) or a request fails. No
     size is dropped when the min-GPU recommender has no answer, the training fields are incomplete or there is no
-    service (fair-gpu-wait skips ``/recommend`` in the same cases).
+    service (jain-fair-thr-resize skips ``/recommend`` in the same cases).
     """
 
     shared_across_queues = ("min_gpus",)  # added to the parents' (see ``BaseAdmission.for_queue``)
@@ -49,7 +49,7 @@ class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
     def _fairest_gpus_within_limits(
         self, idx: int, gpus: int, pending: Sequence[Any], feasible: Callable[[int], bool] | None = None
     ) -> FairestGpus:
-        """fair-gpu-wait's pick for job ``idx``, among the sizes at or above its minimum GPUs.
+        """jain-fair-thr-resize's pick for job ``idx``, among the sizes at or above its minimum GPUs.
 
         The minimum is stored in ``min_gpus[idx]``, where ``_floor`` reads it to drop the smaller sizes.
         """
@@ -66,7 +66,7 @@ class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
         """Fewest GPUs job ``idx`` needs to avoid OOM, or None when it is unknown.
 
         It is unknown without a service, without all the training fields, or when the min-GPU recommender has no
-        answer. fair-gpu-wait skips ``/recommend`` in the same cases. Raises ``_MinGpusRequestFailed`` when the
+        answer. jain-fair-thr-resize skips ``/recommend`` in the same cases. Raises ``_MinGpusRequestFailed`` when the
         request fails.
         """
         client = self._min_gpus_client()
@@ -105,18 +105,18 @@ class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
         return answer.gpus
 
     def _floor(self, idx: int, gpus: int) -> int:
-        """Fewest GPUs job ``idx`` may get: fair-gpu-wait's floor, raised to the job's minimum GPUs."""
+        """Fewest GPUs job ``idx`` may get: jain-fair-thr-resize's floor, raised to the job's minimum GPUs."""
         return max(super()._floor(idx, gpus), self.min_gpus.get(idx) or 1)
 
     def _capped_reason(self, idx: int, gpus: int, target: int) -> str:
-        """``below_min_gpus`` when the fairest size would run out of memory, else fair-gpu-wait's reason."""
+        """``below_min_gpus`` when the fairest size would run out of memory, else jain-fair-thr-resize's reason."""
         minimum = self.min_gpus.get(idx)
         if minimum is not None and target < minimum:
             return "below_min_gpus"
         return super()._capped_reason(idx, gpus, target)
 
     def _record_resize(self, idx: int, resize: Resize, *args: Any, **kwargs: Any) -> None:
-        """fair-gpu-wait's record, keeping the fairness cap reason.
+        """jain-fair-thr-resize's record, keeping the fairness cap reason.
 
         The service gave the minimum GPUs and the duration, but never the size, so the reason is never ``recommended``.
         """
@@ -125,9 +125,9 @@ class AdmissionPolicyFairGPUOOMOnly(AdmissionPolicyFairGPU):
 
 
 class AdmissionPolicyFairGPUJobCountOOMOnly(AdmissionPolicyFairGPUJobCount, AdmissionPolicyFairGPUOOMOnly):
-    """Fair-GPU Wait Per-Jobs OOM-Floor-Only (fair-gpu-wait-perjobs-oom-floor-only).
+    """jain-fair-oom-resize-v2.
 
-    fair-gpu-wait-oom-floor-only with the category weights of fair-gpu-wait-perjobs (queue time share divided by the
+    jain-fair-oom-resize with the category weights of jain-fair-thr-resize-v2 (queue time share divided by the
     share of pending jobs). The weights come from ``AdmissionPolicyFairGPUJobCount`` and the minimum-GPU floor from
     ``AdmissionPolicyFairGPUOOMOnly``.
     """

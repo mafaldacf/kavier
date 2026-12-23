@@ -51,6 +51,36 @@ class MinGpus:
 
 
 @dataclass(frozen=True)
+class AlphaSizeRequest:
+    """A request for the prediction-aware α-fair size of a job (``POST /alpha-size``, see alpha-fair-thr-resize)."""
+
+    job_id: str
+    training: Mapping[str, Any]  # model_name, method, tokens_per_sample and batch_size
+    orig_gpus: int
+    # Sizes the job may get: powers of two up to the largest request of its VC, and its own size
+    candidate_gpus: tuple[int, ...]
+    max_nodes: int
+    free_gpus: int  # GPUs not used by running jobs nor held for pending ones, within the job's VC quota
+    bar: float | None  # largest gain of a queued job at its size (see AlphaSize.gain); None when none is known
+    now_s: float
+    trace_start_s: float
+    recent_submits_s: tuple[float, ...]  # submit times of the latest arrivals before now_s
+    mean_duration_s: float  # mean duration of the jobs admitted so far
+
+
+@dataclass(frozen=True)
+class AlphaSize:
+    """The service's answer to an ``AlphaSizeRequest``."""
+
+    gpus: int | None  # None when the service has no throughput for the job
+    # (log T(next) - log T(gpus)) / (next - gpus), with next its next candidate: its gain while queued (None: unknown)
+    gain: float | None
+    throughput: float | None  # throughput of ``gpus``, sent to /duration (None: unknown)
+    orig_throughput: float | None  # throughput of the original size, sent to /duration (None: unknown)
+    answer: Mapping[str, Any]  # the whole answer, for the details output
+
+
+@dataclass(frozen=True)
 class SelectionStep:
     """The candidates left after one filter of the service's selection rule."""
 

@@ -1,4 +1,5 @@
-"""Fair-GPU Wait Per-Jobs admission policies: fair-gpu-wait whose category weights also penalise crowded ones."""
+"""jain-fair-thr-resize-v2 admission policies: jain-fair-thr-resize whose category weights also penalise
+crowded ones."""
 
 from __future__ import annotations
 
@@ -9,9 +10,9 @@ from kavier.sdk.cluster.core.admission.fair_gpu import AdmissionPolicyFairGPU
 
 
 class AdmissionPolicyFairGPUJobCount(AdmissionPolicyFairGPU):
-    """Fair-GPU Wait Per-Jobs (fair-gpu-wait-perjobs): fair-gpu-wait, with the category weights also based on job count.
+    """jain-fair-thr-resize-v2: jain-fair-thr-resize, with the category weights also based on job count.
 
-    fair-gpu-wait weighs a category by its share of the (epsilon-smoothed) percentile queue time of the pending
+    jain-fair-thr-resize weighs a category by its share of the (epsilon-smoothed) percentile queue time of the pending
     jobs. Here that queue time share is divided by the category's share of the pending jobs, so a category with many
     jobs in the queue is penalised::
 
@@ -19,11 +20,11 @@ class AdmissionPolicyFairGPUJobCount(AdmissionPolicyFairGPU):
         wait_share_c  = (percentile_wait_c + epsilon) / (total_percentile_wait + K * epsilon)   (K = categories)
         count_share_c = pending_jobs_c / total_pending_jobs
 
-    A category without pending jobs has no count share: it keeps its queue time share (fair-gpu-wait's weight).
-    Everything else (starvation trigger, candidate sizes, resizing) is fair-gpu-wait's.
+    A category without pending jobs has no count share: it keeps its queue time share (jain-fair-thr-resize's weight).
+    Everything else (starvation trigger, candidate sizes, resizing) is jain-fair-thr-resize's.
     """
 
-    count_share_power = 1  # power of the count share in the weight (fair-gpu-wait-perjobs-square uses 2)
+    count_share_power = 1  # power of the count share in the weight (jain-fair-thr-resize-v2-square uses 2)
 
     def _update_weights(self, now: float, pending: Sequence[Any]) -> list[float]:
         """Refresh the weights (wait share over job count share); returns the percentile wait per category."""
@@ -42,9 +43,9 @@ class AdmissionPolicyFairGPUJobCount(AdmissionPolicyFairGPU):
 
 
 class AdmissionPolicyFairGPUJobCountSquare(AdmissionPolicyFairGPUJobCount):
-    """Fair-GPU Wait Per-Jobs Square (fair-gpu-wait-perjobs-square): fair-gpu-wait-perjobs with the count share squared.
+    """jain-fair-thr-resize-v2-square: jain-fair-thr-resize-v2 with the count share squared.
 
-    A category with many jobs in the queue is penalised more strongly than in fair-gpu-wait-perjobs::
+    A category with many jobs in the queue is penalised more strongly than in jain-fair-thr-resize-v2::
 
         weight_c = wait_share_c / count_share_c ** 2
     """

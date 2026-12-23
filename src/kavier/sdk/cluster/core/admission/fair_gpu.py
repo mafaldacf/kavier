@@ -1,4 +1,4 @@
-"""Fair-GPU Wait admission policy, also the base of the other fair-gpu policies."""
+"""jain-fair-thr-resize admission policy, also the base of the other jain-fair policies."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ TRAINING_COLUMNS = ("metadata.model_name", "metadata.method", "metadata.tokens_p
 
 
 class AdmissionPolicyFairGPU(BaseAdmission):
-    """Fair-GPU Wait admission policy (fair-gpu-wait): re-sizes each new job for fairness and throughput.
+    """jain-fair-thr-resize admission policy: re-sizes each new job for fairness and throughput.
 
     Each category is weighted by its share of the pending queue time, so the jobs that waited longest are favored.
     """
@@ -121,6 +121,13 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         ]
         # No job has training metadata: no job is ever resized, so any size will do
         self.max_requested_gpus: int = max(resizable_gpus or requested_gpus)
+        # The same per VC, so a job's candidates stop at the largest request of its own VC. Jobs without a VC form one
+        # group, so a trace without VCs keeps the largest request of the whole trace.
+        self.max_requested_gpus_by_vc: dict[Any, int] = {}
+        for idx, spec in self.job_specs.items():
+            if spec.get("gpus") is not None and not self._has_empty_training_metadata(idx):
+                vc = spec.get("vc") or None
+                self.max_requested_gpus_by_vc[vc] = max(self.max_requested_gpus_by_vc.get(vc, 0), int(spec["gpus"]))
         # job idx -> (GPU count the service chose, its throughput): sent as ``new_throughput`` to ``/duration``
         self.candidate_throughput: dict[int, tuple[int, float | None]] = {}
         # job idx -> throughput of the job's original size, from the same /recommend answer: sent as ``orig_throughput``
@@ -429,13 +436,16 @@ class AdmissionPolicyFairGPU(BaseAdmission):
         value = self.candidate_orig_throughput.get(idx)
         return value if value is not None and value > 0 else None
 
-    def _candidate_gpus(self, gpus: int) -> list[int]:
-        """The sizes the policy weighs for a ``gpus``-GPU job, with or without a recommender service.
+    def _candidate_gpus(self, idx: int, gpus: int) -> list[int]:
+        """The sizes the policy weighs for job ``idx`` with ``gpus`` GPUs, with or without a recommender service.
 
-        Powers of two from 1 up to the most GPUs any job with training metadata asks for. ``gpus`` itself is always
-        added, so the job can keep its request even when it is not a power of two.
+        Powers of two from 1 up to the most GPUs a job with training metadata of the same VC asks for (of the whole
+        trace when it has no VCs). ``gpus`` itself is always added, so the job can keep its request even when it is not
+        a power of two.
         """
-        sizes = {2**k for k in range(self.max_requested_gpus.bit_length())}  # 1, 2, 4, ... up to that request
+        vc = self.job_specs.get(idx, {}).get("vc") or None
+        largest = self.max_requested_gpus_by_vc.get(vc, self.max_requested_gpus)
+        sizes = {2**k for k in range(largest.bit_length())}  # 1, 2, 4, ... up to that request
         return sorted(sizes | {gpus})
 
     def _fairest_gpus_within_limits(
@@ -452,12 +462,12 @@ class AdmissionPolicyFairGPU(BaseAdmission):
             raise ValueError(f"job GPUs ({gpus}) exceed cluster capacity ({self.cluster_capacity_gpus})")
         self._no_size_reason.pop(idx, None)  # set again below if the service gives no size this time
 
-        candidates = self._candidate_gpus(gpus)
+        candidates = self._candidate_gpus(idx, gpus)
         if feasible is not None:
             candidates = [g for g in candidates if g == gpus or feasible(g)]
         floor, ceiling = self._floor(idx, gpus), self._ceiling(gpus)
         allowed = [g for g in candidates if floor <= g <= ceiling]  # the job's limits (shrink and growth caps)
-        if not allowed:  # only when a subclass raises the floor above the ceiling (e.g. fair-gpu-wait-oom-floor-only)
+        if not allowed:  # only when a subclass raises the floor above the ceiling (e.g. jain-fair-oom-resize)
             self._no_size_reason[idx] = "no-valid-size"
             return self._keep_requested_size(idx, gpus, pending)
         if self.max_growth_factor == -1 and self.max_shrink_factor == -1:

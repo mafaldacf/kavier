@@ -594,7 +594,10 @@ def _admit_fcfs(
         if entry[1] > submit
     ]
     running = [entry[3] for entry in log if entry[1] <= submit]
-    new_gpus, new_duration = admission.admit(submit, index, gpus, duration, pending, running, feasible)
+    extra: dict[str, list[int]] = {}
+    if getattr(admission, "wants_running_idx", False):  # only the alpha-fair policies need to know which job runs
+        extra["running_idx"] = [entry[4] if len(entry) > 4 else -1 for entry in log if entry[1] <= submit]
+    new_gpus, new_duration = admission.admit(submit, index, gpus, duration, pending, running, feasible, **extra)
     admission.record_fairness(submit, index, new_gpus, [entry[0] for entry in pending], gpus)
     return new_gpus, new_duration
 
@@ -745,8 +748,11 @@ def _admit_backfill(
         gpus, duration = row[2], row[-1]
         queued = [(other[2], other[1], overtaken.get(other[0], 0), other[0]) for other in pending[:pos]]
         in_use = [sum(count for _, count in assignment) for _, _, assignment in running]
+        extra: dict[str, list[int]] = {}
+        if getattr(admission, "wants_running_idx", False):  # only the alpha-fair policies need to know which job runs
+            extra["running_idx"] = [idx for _, idx, _ in running]
         new_gpus, new_duration = admission.admit(
-            time, row[0], gpus, duration, queued, in_use, feasible_for(row), is_backfill=is_backfill
+            time, row[0], gpus, duration, queued, in_use, feasible_for(row), is_backfill=is_backfill, **extra
         )
         admission.record_fairness(time, row[0], new_gpus, [other[0] for other in queued], gpus)
         if new_gpus == gpus:

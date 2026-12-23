@@ -576,7 +576,7 @@ def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) ->
 
 
 
-# ---------------------------------------------------------------- POST /min-gpus (fair-gpu-wait-oom-floor-only)
+# ---------------------------------------------------------------- POST /min-gpus (jain-fair-oom-resize)
 
 
 def _min_gpus_request(**training: Any):  # noqa: ANN202
@@ -632,3 +632,66 @@ def test_min_gpus_unreachable_service() -> None:
     client = RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fallback")
     assert client.min_gpus(_min_gpus_request()) is None
     assert client.last_fallback_reason == "unavailable"
+
+
+# ---------------------------------------------------------------- POST /alpha-size (alpha-fair-thr-resize)
+
+
+def _alpha_size_request(**training: Any):  # noqa: ANN202
+    from kavier.sdk.cluster.core.recommender import AlphaSizeRequest
+
+    fields = {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 8}
+    return AlphaSizeRequest(
+        job_id="a.yaml", training={**fields, **training}, orig_gpus=4, candidate_gpus=(1, 2, 4, 8), max_nodes=2,
+        free_gpus=12, bar=0.25,
+        now_s=30.0, trace_start_s=0.0, recent_submits_s=(0.0, 10.0), mean_duration_s=50.0,
+    )
+
+
+def test_alpha_size_sends_the_state_and_reads_the_size_or_no_answer(monkeypatch) -> None:
+    from kavier.sdk.cluster.core.recommender import AlphaSize
+
+    client = RecommendationClient("http://127.0.0.1:8765", flags=["--alpha-threshold", "0.7"], scheduling_policy="fcfs")
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def answers(body: Any) -> None:
+        monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: sent.append((path, payload)) or body)
+
+    body = {"job_id": "a.yaml", "recommended": True, "gpus": 6, "gain": 0.2, "throughput": 30, "orig_throughput": 20.0}
+    answers(body)
+    assert client.alpha_size(_alpha_size_request()) == AlphaSize(6, 0.2, 30.0, 20.0, body)
+    assert sent[-1] == ("/alpha-size", {
+        "job_id": "a.yaml", "training": {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 8},
+        "orig_gpus": 4, "candidate_gpus": [1, 2, 4, 8], "max_nodes": 2, "free_gpus": 12, "bar": 0.25, "now_s": 30.0,
+        "trace_start_s": 0.0,
+        "recent_submits_s": [0.0, 10.0], "mean_duration_s": 50.0, "flags": ["--alpha-threshold", "0.7"],
+        "scheduling_policy": "fcfs",
+    })
+    answers({"job_id": "a.yaml", "recommended": True, "gpus": 6, "gain": None, "throughput": None})
+    assert client.alpha_size(_alpha_size_request()).gain is None  # unknown values stay None
+    answers({"job_id": "a.yaml", "recommended": False, "gpus": None})
+    assert client.alpha_size(_alpha_size_request()).gpus is None
+    assert (client.answered_count, client.no_recommendation_count) == (2, 1)
+
+
+@pytest.mark.parametrize("body", [[], {"recommended": "yes"}, {"recommended": True, "gpus": 0},
+                                  {"recommended": True, "gpus": True}, {"recommended": True},
+                                  {"recommended": True, "gpus": 2, "gain": "high"},
+                                  {"recommended": True, "gpus": 2, "throughput": float("nan")}])
+def test_alpha_size_invalid_answer(monkeypatch, body: Any) -> None:
+    for on_error in ("fail", "fallback"):
+        client = RecommendationClient("http://127.0.0.1:8765", on_error=on_error)  # type: ignore[arg-type]
+        monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: body)
+        if on_error == "fail":
+            with pytest.raises(RuntimeError, match="invalid-answer"):
+                client.alpha_size(_alpha_size_request())
+        else:
+            assert client.alpha_size(_alpha_size_request()) is None
+            assert client.fallbacks["invalid-answer"] == 1 and client.last_fallback_reason == "invalid-answer"
+
+
+def test_alpha_size_missing_training_field_aborts_before_any_request(monkeypatch) -> None:
+    client = RecommendationClient("http://127.0.0.1:8765")
+    monkeypatch.setattr(client, "_post_json", lambda *args: pytest.fail("no request expected"))
+    with pytest.raises(ValueError, match="training.batch_size"):
+        client.alpha_size(_alpha_size_request(batch_size=None))

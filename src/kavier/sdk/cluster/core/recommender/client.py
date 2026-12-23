@@ -12,6 +12,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from kavier.sdk.cluster.core.recommender.types import (
+    AlphaSize,
+    AlphaSizeRequest,
     BestCandidate,
     CandidatesRequest,
     MinGpus,
@@ -273,6 +275,34 @@ class RecommendationClient:
             return None
         return self._parse_min_gpus(data, request.job_id)
 
+    def alpha_size(self, request: AlphaSizeRequest) -> AlphaSize | None:
+        """Ask the service for the α-fair size of a job (``POST /alpha-size``).
+
+        None only when the request failed (with ``on_error="fallback"``, the reason is in ``last_fallback_reason``).
+        ``AlphaSize(gpus=None, ...)`` means the service has no throughput for the job.
+        """
+        payload: dict[str, Any] = {
+            "job_id": request.job_id,
+            "training": self._training_payload(request.job_id, request.training),
+            "orig_gpus": request.orig_gpus,
+            "candidate_gpus": list(request.candidate_gpus),
+            "max_nodes": request.max_nodes,
+            "free_gpus": request.free_gpus,
+            "bar": request.bar,
+            "now_s": request.now_s,
+            "trace_start_s": request.trace_start_s,
+            "recent_submits_s": list(request.recent_submits_s),
+            "mean_duration_s": request.mean_duration_s,
+        }
+        if self.flags:
+            payload["flags"] = self.flags
+        if self.scheduling_policy is not None:
+            payload["scheduling_policy"] = self.scheduling_policy
+        data = self._post_json("/alpha-size", payload, request.job_id)
+        if data is _FAILED:
+            return None
+        return self._parse_alpha_size(data, request.job_id)
+
     def _post_json(self, path: str, payload: dict[str, Any], job_id: str) -> Any:
         """POST ``payload`` to ``path``; the decoded JSON, or ``_FAILED`` after a recoverable error."""
         self.requests_count += 1
@@ -386,6 +416,38 @@ class RecommendationClient:
             return self._handle_recoverable_error("invalid-answer", f"invalid 'min_gpus': {gpus!r}", job_id)
         self.answered_count += 1
         return MinGpus(gpus)
+
+    def _parse_alpha_size(self, data: Any, job_id: str) -> AlphaSize | None:
+        """Validate the ``POST /alpha-size`` response."""
+        if not isinstance(data, dict):
+            self._handle_recoverable_error("invalid-answer", f"expected JSON object, got {type(data).__name__}", job_id)
+            return None
+        recommended = data.get("recommended")
+        if not isinstance(recommended, bool):
+            self._handle_recoverable_error("invalid-answer", "'recommended' field must be a boolean", job_id)
+            return None
+        if not recommended:
+            self.no_recommendation_count += 1
+            return AlphaSize(None, None, None, None, data)
+
+        def number(key: str) -> float | None:
+            value = data.get(key)
+            if value is None:
+                return None
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"invalid '{key}': {value!r}")
+            return float(value)
+
+        try:
+            gpus = data.get("gpus")
+            if isinstance(gpus, bool) or not isinstance(gpus, int) or gpus < 1:
+                raise ValueError(f"invalid 'gpus': {gpus!r}")
+            answer = AlphaSize(gpus, number("gain"), number("throughput"), number("orig_throughput"), data)
+        except ValueError as exc:
+            self._handle_recoverable_error("invalid-answer", str(exc), job_id)
+            return None
+        self.answered_count += 1
+        return answer
 
     @staticmethod
     def _parse_steps(raw: Any) -> tuple[SelectionStep, ...]:

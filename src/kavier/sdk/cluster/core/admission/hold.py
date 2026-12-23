@@ -35,7 +35,7 @@ class AdmissionPolicyHaltBase(BaseAdmission):
         # Held jobs are released only when the policy action turns off, which never happens with ``continuous``
         if continuous:
             raise ValueError(
-                "continuous does not work with the fair-gpu-hold policy: its held jobs would never be released"
+                "continuous does not work with the jain-fair-hold policy: its held jobs would never be released"
             )
         super().__init__(
             base_threshold_s=base_threshold_s,
@@ -74,9 +74,9 @@ class AdmissionPolicyHaltBase(BaseAdmission):
 
 
 class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
-    """Hold admission policy (fair-gpu-hold / job-halt): a job fair-gpu-wait would resize is held back instead.
+    """Hold admission policy (jain-fair-hold / job-halt): a job jain-fair-thr-resize would resize is held back instead.
 
-    While ``policy_action_enabled`` is on, each newly-submitted job is evaluated like fair-gpu-wait does it: the
+    While ``policy_action_enabled`` is on, each newly-submitted job is evaluated like jain-fair-thr-resize does it: the
     fairest size within the limits, then the recommendation service (if configured) for the size to run it with. If that
     size differs from the one the job asked for (a grow or a shrink), the job is held back from the queue with its
     original size until the starvation ends, then released unchanged. A job whose size would not change enters the
@@ -101,7 +101,7 @@ class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
         self._queue_at_check = list(pending)
 
     def should_halt(self, idx: int, gpus: int) -> bool:
-        """True if the policy action is on and fair-gpu-wait would give job ``idx`` a size other than it asked for.
+        """True if the policy action is on and jain-fair-thr-resize would resize job ``idx``.
 
         Judged against the queue of the last :meth:`check_starvation` / :meth:`check_hol_blocking` (the jobs waiting before this arrival).
         """
@@ -111,7 +111,7 @@ class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
         return self._resize_target(idx, gpus, duration_s, self._queue_at_check) != gpus
 
     def _resize_target(self, idx: int, gpus: int, duration_s: float, pending: Sequence[Any]) -> int:
-        """GPU count fair-gpu-wait would run job ``idx`` with, as in :meth:`AdmissionPolicyFairGPU.admit`.
+        """GPU count jain-fair-thr-resize would run job ``idx`` with, as in :meth:`AdmissionPolicyFairGPU.admit`.
 
         Nothing is recorded.
         """
@@ -119,7 +119,7 @@ class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
         if best == gpus:
             return gpus
         recommended, source, _ = self._query_recommender_service(idx, gpus, duration_s, best)
-        if recommended is None and source == "fallback":  # no answer from the service: fair-gpu-wait skips resize
+        if recommended is None and source == "fallback":  # no answer: jain-fair-thr-resize skips the resize
             return gpus
         return recommended.gpus if recommended is not None else best
 

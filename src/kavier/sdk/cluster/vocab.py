@@ -42,28 +42,36 @@ class Oversized(StrEnum):
 class Admission(StrEnum):
     """Admission policy applied to every newly-submitted job (see :mod:`kavier.sdk.cluster.core.admission`).
 
-    ``"none"`` (default) leaves every job as submitted; ``"fair-gpu-wait"``
+    ``"none"`` (default) leaves every job as submitted; ``"jain-fair-thr-resize"``
     re-sizes a job's GPU count to maximise fairness and throughput across pending jobs once the
     pending queue time of any category passes a threshold (each category is weighted by its share of the queue
-    time, so categories whose jobs waited longest are favoured); ``"fair-gpu-hold"`` (formerly ``"job-halt"``) sizes jobs like
-    ``"fair-gpu-wait"`` but never resizes them: a job whose size would change (grow or shrink) is held back,
+    time, so categories whose jobs waited longest are favoured); ``"jain-fair-hold"`` (formerly ``"job-halt"``) sizes jobs like
+    ``"jain-fair-thr-resize"`` but never resizes them: a job whose size would change (grow or shrink) is held back,
     with its original size, until the starvation ends;
-    ``"fair-gpu-wait-perjobs"`` is ``"fair-gpu-wait"`` whose category weights also penalise the categories with
-    many pending jobs (queue time share divided by the pending job count share); ``"fair-gpu-wait-perjobs-square"``
+    ``"jain-fair-thr-resize-v2"`` is ``"jain-fair-thr-resize"`` whose category weights also penalise the categories with
+    many pending jobs (queue time share divided by the pending job count share); ``"jain-fair-thr-resize-v2-square"``
     divides by the squared share instead;
-    ``"fair-gpu-wait-oom-floor-only"`` is ``"fair-gpu-wait"`` where the recommendation service does not pick the
+    ``"jain-fair-oom-resize"`` is ``"jain-fair-thr-resize"`` where the recommendation service does not pick the
     size: it only gives the fewest GPUs the job needs to avoid OOM, and the job is resized to the fairest size at or
-    above it (the duration is rescaled linearly). It needs the service. ``"fair-gpu-wait-perjobs-oom-floor-only"`` is
-    the same with the weights of ``"fair-gpu-wait-perjobs"``.
+    above it (the duration is rescaled linearly). It needs the service. ``"jain-fair-oom-resize-v2"`` is
+    the same with the weights of ``"jain-fair-thr-resize-v2"``.
+    ``"alpha-fair-thr-resize"`` has the same trigger and gives each arriving job the prediction-aware α-fair size
+    of the recommendation service (``POST /alpha-size``): it grows one candidate size at a time while it gains as much
+    log throughput per GPU as a queued job would, and takes the largest candidate within the free GPUs, up to the
+    service's growth limit, when no other arrival is expected.
+    It needs the service. ``"alpha-fair-thr-resize-continuous"`` is the same without the trigger: it sizes every
+    arriving job.
     """
 
     NONE = "none"
-    FAIR_GPU_WAIT = "fair-gpu-wait"
-    FAIR_GPU_WAIT_PERJOBS = "fair-gpu-wait-perjobs"
-    FAIR_GPU_WAIT_PERJOBS_SQUARE = "fair-gpu-wait-perjobs-square"
-    FAIR_GPU_WAIT_OOM_FLOOR_ONLY = "fair-gpu-wait-oom-floor-only"
-    FAIR_GPU_WAIT_PERJOBS_OOM_FLOOR_ONLY = "fair-gpu-wait-perjobs-oom-floor-only"
-    FAIR_GPU_HOLD = "fair-gpu-hold"
+    JAIN_FAIR_THR_RESIZE = "jain-fair-thr-resize"
+    JAIN_FAIR_THR_RESIZE_V2 = "jain-fair-thr-resize-v2"
+    JAIN_FAIR_THR_RESIZE_V2_SQUARE = "jain-fair-thr-resize-v2-square"
+    JAIN_FAIR_OOM_RESIZE = "jain-fair-oom-resize"
+    JAIN_FAIR_OOM_RESIZE_V2 = "jain-fair-oom-resize-v2"
+    JAIN_FAIR_HOLD = "jain-fair-hold"
+    ALPHA_FAIR_THR_RESIZE = "alpha-fair-thr-resize"
+    ALPHA_FAIR_THR_RESIZE_CONTINUOUS = "alpha-fair-thr-resize-continuous"
     POLICY_JOB_HALT = "job-halt"
     POLICY_HALT = "job-halt"
 

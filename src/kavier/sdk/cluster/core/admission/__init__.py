@@ -11,32 +11,42 @@ grow with job size (``base_threshold_s`` times upper GPU bound). Epsilon-smoothe
 sizes are evaluated. A category triggers policy action when its percentile queue time exceeds its threshold, its
 queue time share is at least ``DEFAULT_DOMINANT_SHARE`` (75%), and (under backfill) its overtaken count
 meets ``DEFAULT_OVERTAKEN`` (0 by default: always met). With ``continuous`` the policy skips this trigger and acts on
-every arrival (not the fair-gpu-hold policy, since it releases held jobs only when the action turns off).
+every arrival (not the jain-fair-hold policy, since it releases held jobs only when the action turns off).
 
-*Fair-GPU Wait Admission Policy* (:class:`AdmissionPolicyFairGPU`, ``fair-gpu-wait``).
+*jain-fair-thr-resize* (:class:`AdmissionPolicyFairGPU`).
 On every job arrival, while ``policy_action_enabled`` is on, candidate GPU counts are evaluated by balancing
 per-job pending queue fairness (Jain's index computed over pending jobs) and normalized throughput gain.
 Each category is weighted by its queue time share, so the categories whose jobs waited longest are favored.
-Duration scales inversely with GPU count (or follows recommender throughput estimates). The other fair-gpu policies
+Duration scales inversely with GPU count (or follows recommender throughput estimates). The other jain-fair policies
 build on it.
 
-*Fair-GPU Wait Per-Jobs Policy* (:class:`AdmissionPolicyFairGPUJobCount`, ``fair-gpu-wait-perjobs``). Fair-GPU
-Wait, but the category weight is its queue time share divided by its share of the pending jobs, so categories with
+*jain-fair-thr-resize-v2* (:class:`AdmissionPolicyFairGPUJobCount`). Like
+jain-fair-thr-resize, but the category weight is its queue time share divided by its share of the pending jobs, so categories with
 many jobs in the queue are penalized. :class:`AdmissionPolicyFairGPUJobCountSquare`
-(``fair-gpu-wait-perjobs-square``) divides by the squared share instead, which penalizes them more strongly.
+(``jain-fair-thr-resize-v2-square``) divides by the squared share instead, which penalizes them more strongly.
 
-*Fair-GPU Wait OOM-Floor-Only Policy* (:class:`AdmissionPolicyFairGPUOOMOnly`, ``fair-gpu-wait-oom-floor-only``).
-Fair-GPU Wait, but the recommendation service does not pick the size. It only gives the fewest GPUs the job needs to
+*jain-fair-oom-resize* (:class:`AdmissionPolicyFairGPUOOMOnly`).
+Like jain-fair-thr-resize, but the recommendation service does not pick the size. It only gives the fewest GPUs the job needs to
 avoid OOM (the min-GPU recommender), and the job is resized to the fairest size at or above it. The duration is
-rescaled linearly. :class:`AdmissionPolicyFairGPUJobCountOOMOnly` (``fair-gpu-wait-perjobs-oom-floor-only``) does the
-same with the weights of fair-gpu-wait-perjobs.
+rescaled linearly. :class:`AdmissionPolicyFairGPUJobCountOOMOnly` (``jain-fair-oom-resize-v2``) does the
+same with the weights of jain-fair-thr-resize-v2.
 
-*Hold Policy* (:class:`AdmissionPolicyHold`, ``fair-gpu-hold``, alias ``job-halt``). Sizes each job like fair-gpu-wait
+*alpha-fair-thr-resize* (:class:`AdmissionPolicyAlphaFair`). With the trigger of jain-fair-thr-resize, each
+arriving job gets the prediction-aware α-fair size (α = 1) of the recommendation service (``POST /alpha-size``). It
+grows from its minimum GPUs, one candidate size at a time (those of jain-fair-thr-resize), while it gains at least as
+much log throughput per GPU as the largest gain of a queued job. It keeps that size when another arrival is likely
+within the mean job duration (Poisson arrivals), and takes the largest candidate within the free GPUs otherwise, up to
+the service's growth limit. The policy only sends the candidates, the free GPUs, that largest gain, the recent arrivals
+and the mean duration. It needs the service. :class:`AdmissionPolicyAlphaFairContinuous`
+(``alpha-fair-thr-resize-continuous``) skips the trigger and sizes every arriving job.
+
+*jain-fair-hold* (:class:`AdmissionPolicyHold`, alias ``job-halt``). Sizes each job like jain-fair-thr-resize
 (asking the recommendation service, if any), but never resizes it: while ``policy_action_enabled`` is on, a newly
 submitted job whose size would change (grow or shrink) is held back from entering the queue, with its original size,
 until ``policy_action_enabled`` becomes false again.
 """
 
+from kavier.sdk.cluster.core.admission.alpha_fair import AdmissionPolicyAlphaFair, AdmissionPolicyAlphaFairContinuous
 from kavier.sdk.cluster.core.admission.base import (
     DEFAULT_BASE_THRESHOLD_S,
     DEFAULT_CATEGORIES,
@@ -114,9 +124,11 @@ __all__ = [
     "AdmissionPolicyFairGPUJobCountSquare",
     "AdmissionPolicyFairGPUOOMOnly",
     "AdmissionPolicyFairGPUJobCountOOMOnly",
+    "AdmissionPolicyAlphaFair",
+    "AdmissionPolicyAlphaFairContinuous",
     "AdmissionPolicyHold",
     "AdmissionPolicyObserve",
-    # fair-gpu-wait alias
+    # jain-fair-thr-resize alias
     "FairGPUAdmission",
     # hold aliases
     "AdmissionPolicyHalt",
@@ -124,10 +136,10 @@ __all__ = [
     "HaltAdmission",
     "HoldAdmission",
     "JobHaltAdmission",
-    # fair-gpu-wait-perjobs aliases
+    # jain-fair-thr-resize-v2 aliases
     "FairGPUJobCountAdmission",
     "FairGPUJobCountSquareAdmission",
-    # fair-gpu-wait-oom-floor-only and fair-gpu-wait-perjobs-oom-floor-only aliases
+    # jain-fair-oom-resize and jain-fair-oom-resize-v2 aliases
     "FairGPUOOMOnlyAdmission",
     "FairGPUJobCountOOMOnlyAdmission",
 ]
