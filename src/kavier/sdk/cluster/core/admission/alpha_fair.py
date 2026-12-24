@@ -2,7 +2,6 @@
 
 The rule runs in the recommendation service (``POST /alpha-size``). This policy only sends what the service cannot
 know, and applies the answer through the jain-fair-thr-resize flow (``/duration`` and the resize records).
-alpha-fair-thr-resize-continuous is the same policy without the queue contention trigger.
 """
 
 from __future__ import annotations
@@ -17,6 +16,11 @@ from kavier.sdk.cluster.core.admission.fair_gpu import AdmissionPolicyFairGPU
 # Submit times sent with each request, for the arrival rate. When all of them fall in the service's window, another
 # arrival is already near certain, so sending more would not change the size.
 RECENT_SUBMITS = 256
+# Which jobs can set the ceiling (the bar): the largest gain, which each growth step of a new job must reach
+CEILING_PENDING_RESIZED = "pending_jobs_resized_only"
+CEILING_PENDING = "pending_jobs"
+CEILING_PENDING_AND_RUNNING_RESIZED = "pending_and_running_jobs_resized_only"
+CEILING_SET_BY = (CEILING_PENDING_RESIZED, CEILING_PENDING, CEILING_PENDING_AND_RUNNING_RESIZED)
 TRAINING_FIELDS = ("model_name", "method", "tokens_per_sample", "batch_size")
 
 
@@ -34,19 +38,25 @@ class AdmissionPolicyAlphaFair(AdmissionPolicyFairGPU):
     training fields or there is no service. It also keeps it, recorded as skipped, when the request fails or the
     service has no throughput for it.
 
-    Every queued job with a known gain sets the bar. With ``bar_all_pending_jobs`` off, only the queued jobs this
-    policy sized do.
+    ``ceiling_set_by`` picks the jobs that set the bar. A job counts as resized when this policy sized it, even if it
+    kept its requested GPUs.
+
+    - ``pending_jobs`` (default): every queued job with a known gain.
+    - ``pending_jobs_resized_only``: the queued jobs this policy sized.
+    - ``pending_and_running_jobs_resized_only``: the queued and running jobs this policy sized.
     """
 
     wants_running_idx = True  # the engine passes ``running_idx``: the VC quota needs to know which jobs run
     # Added to the parents'
     shared_across_queues = ("gains", "unsized_gains", "alpha_details", "_durations", "_submits")
 
-    def __init__(self, *args: Any, bar_all_pending_jobs: bool = True, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, ceiling_set_by: str = CEILING_PENDING, **kwargs: Any) -> None:
+        if ceiling_set_by not in CEILING_SET_BY:
+            raise ValueError(f"ceiling_set_by must be one of {CEILING_SET_BY}, got {ceiling_set_by!r}")
         super().__init__(*args, **kwargs)
-        self.bar_all_pending_jobs = bar_all_pending_jobs
+        self.ceiling_set_by = ceiling_set_by
         self.gains: dict[int, float] = {}  # job idx -> log T(n+1) - log T(n) at the size it got (sized jobs)
-        # (job idx, gpus) -> gain of a queued job this policy did not size, None when unknown (bar_all_pending_jobs)
+        # (job idx, gpus) -> gain of a queued job this policy did not size, None when unknown (pending_jobs)
         self.unsized_gains: dict[tuple[int, int], float | None] = {}
         self.alpha_details: dict[int, dict[str, Any]] = {}  # job idx -> the service's answer (sized jobs)
         self._durations = [0.0, 0.0]  # sum and count of the admitted durations, for the mean
@@ -94,9 +104,11 @@ class AdmissionPolicyAlphaFair(AdmissionPolicyFairGPU):
         if not hasattr(client, "alpha_size") or training is None:
             return self._keep_requested_size(idx, gpus, pending)
         free = self._free_gpus(idx, pending, feasible)
-        # Queued jobs wait for the same GPUs as this job, so they set the bar. Running jobs never grow, so they do not.
+        # Queued jobs wait for the same GPUs as this job, so they set the bar. Running jobs only do when asked for.
         # Asked before this job's own request, which then sets the client's fallback reason.
         gains = [self._pending_gain(client, p[3], int(p[0])) for p in pending if len(p) > 3]
+        if self.ceiling_set_by == CEILING_PENDING_AND_RUNNING_RESIZED:
+            gains += [self.gains.get(i) for i in self._running_idx]
         known = [gain for gain in gains if gain is not None]
         # As jain-fair-thr-resize, without the sizes that can never start
         candidates = [g for g in self._candidate_gpus(idx, gpus) if g == gpus or feasible is None or feasible(g)]
@@ -144,12 +156,12 @@ class AdmissionPolicyAlphaFair(AdmissionPolicyFairGPU):
     def _pending_gain(self, client: Any, idx: int, gpus: int) -> float | None:
         """The gain of queued job ``idx`` at its ``gpus``, None when unknown.
 
-        The jobs this policy sized have one. With ``bar_all_pending_jobs`` on, the service is asked once for each
-        other job. With no free GPUs, it answers the job's own size (at least its minimum) and the gain there.
+        The jobs this policy sized have one. With ``pending_jobs``, the service is asked once for each other
+        job. With no free GPUs, it answers the job's own size (at least its minimum) and the gain there.
         """
         if idx in self.gains:
             return self.gains[idx]
-        if not self.bar_all_pending_jobs:
+        if self.ceiling_set_by != CEILING_PENDING:
             return None
         if (idx, gpus) not in self.unsized_gains:
             training = self._training(idx)
@@ -179,13 +191,3 @@ class AdmissionPolicyAlphaFair(AdmissionPolicyFairGPU):
 
     def _vc(self, idx: int) -> Any:
         return self.job_specs.get(idx, {}).get("vc")
-
-
-class AdmissionPolicyAlphaFairContinuous(AdmissionPolicyAlphaFair):
-    """alpha-fair-thr-resize-continuous: alpha-fair-thr-resize that sizes every arriving job.
-
-    It never waits for the queue contention trigger, so it always acts as alpha-fair-thr-resize with ``continuous``.
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **{**kwargs, "continuous": True})

@@ -59,8 +59,7 @@ class Admission(StrEnum):
     of the recommendation service (``POST /alpha-size``): it grows one candidate size at a time while it gains as much
     log throughput per GPU as a queued job would, and takes the largest candidate within the free GPUs, up to the
     service's growth limit, when no other arrival is expected.
-    It needs the service. ``"alpha-fair-thr-resize-continuous"`` is the same without the trigger: it sizes every
-    arriving job.
+    It needs the service.
     """
 
     NONE = "none"
@@ -71,7 +70,6 @@ class Admission(StrEnum):
     JAIN_FAIR_OOM_RESIZE_V2 = "jain-fair-oom-resize-v2"
     JAIN_FAIR_HOLD = "jain-fair-hold"
     ALPHA_FAIR_THR_RESIZE = "alpha-fair-thr-resize"
-    ALPHA_FAIR_THR_RESIZE_CONTINUOUS = "alpha-fair-thr-resize-continuous"
     POLICY_JOB_HALT = "job-halt"
     POLICY_HALT = "job-halt"
 

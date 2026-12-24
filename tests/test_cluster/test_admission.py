@@ -838,7 +838,7 @@ def _jobs_file(tmp_path: Path) -> Path:
     return jobs
 
 
-def test_cli_admission_continuous_resizes_below_the_threshold(tmp_path: Path) -> None:
+def test_cli_admission_policy_action_on_continuous_resizes_below_the_threshold(tmp_path: Path) -> None:
     jobs = _jobs_file(tmp_path)
     args = ["--jobs", str(jobs), *_COMMON, "--admission-base-threshold-s", "1e9"]
 
@@ -847,10 +847,12 @@ def test_cli_admission_continuous_resizes_below_the_threshold(tmp_path: Path) ->
         summary = json.loads(proc.stdout[proc.stdout.index("{") :])
         return summary["n_resized"], summary["n_resized_up"]
 
-    # No category is ever starved, so only --admission-continuous resizes 'late' (4 -> 8 GPUs, behind the 6-GPU 'm')
+    # No category is ever starved, so only --admission-policy-action-on continuous resizes 'late' (4 -> 8 GPUs, behind
+    # the 6-GPU 'm')
+    continuous = ["--admission-policy-action-on", "continuous"]
     assert n_resized(_run_cli([*args, "--admission-policy", "jain-fair-thr-resize"])) == (0, 0)
-    assert n_resized(_run_cli([*args, "--admission-policy", "jain-fair-thr-resize", "--admission-continuous"])) == (1, 1)
-    refused = _run_cli([*args, "--admission-policy", "jain-fair-hold", "--admission-continuous"])
+    assert n_resized(_run_cli([*args, "--admission-policy", "jain-fair-thr-resize", *continuous])) == (1, 1)
+    refused = _run_cli([*args, "--admission-policy", "jain-fair-hold", *continuous])
     assert refused.returncode != 0 and "jain-fair-hold" in refused.stderr
 
 
@@ -1363,7 +1365,8 @@ def test_cli_recommender_url_requires_a_sizing_policy(tmp_path: Path) -> None:
     assert proc.returncode == 2 and "jain-fair-thr-resize" in proc.stderr
 
 
-@pytest.mark.parametrize("admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-v2"])
+@pytest.mark.parametrize(
+    "admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-v2"])
 def test_cli_fair_gpu_oom_only_requires_the_recommender_url(tmp_path: Path, admission: str) -> None:
     jobs = tmp_path / "jobs.csv"
     jobs.write_text("job_id,submit_s,gpus,duration_s,nodes\nj1,0,4,100,1\n")
@@ -1902,7 +1905,7 @@ def test_continuous_resizes_every_arrival_below_the_threshold(policy: str) -> No
     # - late (3 GPUs) queues behind both 2-GPU jobs: 2 GPUs again (100 s -> 150 s).
     kw = {"policy": policy, "num_nodes": 2, "node_gpus": 8, "admission": "jain-fair-thr-resize", "admission_base_threshold_s": 1e9}
     assert not any(r.resized for r in schedule(_starvation_jobs(), **kw).jobs)
-    result = schedule(_starvation_jobs(), admission_continuous=True, **kw)
+    result = schedule(_starvation_jobs(), admission_policy_action_on="continuous", **kw)
     resized = {r.job_id: (r.orig_gpus, r.gpus, r.runtime_s) for r in result.jobs if r.resized}
     assert resized == {"m": (6, 2, 30.0), "late": (3, 2, 150.0)}
 
@@ -1914,10 +1917,40 @@ def test_max_shrink_factor_reaches_the_policy(policy: str) -> None:
     # and keeps its 3 GPUs.
     result = schedule(
         _starvation_jobs(), policy=policy, num_nodes=2, node_gpus=8, admission="jain-fair-thr-resize",
-        admission_base_threshold_s=1e9, admission_continuous=True, admission_max_shrink_factor=2,
+        admission_base_threshold_s=1e9, admission_policy_action_on="continuous", admission_max_shrink_factor=2,
     )
     resized = {r.job_id: (r.orig_gpus, r.gpus, r.runtime_s, r.capped_reason) for r in result.jobs if r.resized}
     assert resized == {"m": (6, 4, 15.0, "shrink_limit")}
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-oom-resize"])
+def test_action_on_continuous_resizes_without_queue_contention(admission: str, policy: str) -> None:
+    # The threshold is never reached, so only continuous resizes jobs
+    def run(**kw: str) -> list[bool]:
+        recommend = _MinGpusClient(1).recommend if "oom" in admission else None
+        result = schedule(_starvation_jobs(), policy=policy, num_nodes=2, node_gpus=8, admission=admission,
+                          admission_base_threshold_s=1e9, admission_recommend=recommend, **kw)
+        return [r.resized for r in result.jobs]
+
+    assert not any(run())
+    assert any(run(admission_policy_action_on="continuous"))
+
+
+@pytest.mark.parametrize(
+    "admission",
+    ["jain-fair-thr-resize-continuous", "jain-fair-oom-resize-continuous", "alpha-fair-thr-resize-continuous"])
+def test_the_old_continuous_policy_names_are_refused(admission: str) -> None:
+    with pytest.raises(ValueError, match="admission must be one of"):
+        schedule(_starvation_jobs(), num_nodes=2, node_gpus=8, admission=admission)
+
+
+def test_an_unknown_action_on_is_refused() -> None:
+    with pytest.raises(ValueError, match="admission_policy_action_on"):
+        schedule(
+            _starvation_jobs(), num_nodes=2, node_gpus=8, admission="jain-fair-thr-resize",
+            admission_policy_action_on="always",
+        )
 
 
 def test_continuous_is_refused_with_the_hold_policy() -> None:
@@ -1925,7 +1958,10 @@ def test_continuous_is_refused_with_the_hold_policy() -> None:
     with pytest.raises(ValueError, match="jain-fair-hold"):
         AdmissionPolicyHold(job_specs=_TRACE_SPECS, continuous=True)
     with pytest.raises(ValueError, match="jain-fair-hold"):
-        schedule(_starvation_jobs(), num_nodes=2, node_gpus=8, admission="jain-fair-hold", admission_continuous=True)
+        schedule(
+            _starvation_jobs(), num_nodes=2, node_gpus=8, admission="jain-fair-hold",
+            admission_policy_action_on="continuous",
+        )
 
 
 class _MinGpusClient:
@@ -2045,7 +2081,8 @@ def test_fair_gpu_oom_only_asks_once_per_training_and_not_without_the_training_f
     assert client.requests == []  # as jain-fair-thr-resize, which skips /recommend without all the training fields
 
 
-@pytest.mark.parametrize("admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-v2"])
+@pytest.mark.parametrize(
+    "admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-v2"])
 def test_fair_gpu_oom_only_needs_the_service(admission: str) -> None:
     with pytest.raises(ValueError, match=f"{admission}.*admission_recommend"):
         schedule([{"submit_s": 0.0, "gpus": 1, "duration_s": 1.0, "nodes": 1, "job_id": "a"}],

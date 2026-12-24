@@ -438,8 +438,8 @@ def schedule(
     admission_trigger_hol_blocked_jobs: int | None = None,
     admission_allow_shrink: bool = True,
     admission_compute_weights_for_original_sizes: bool = False,
-    admission_continuous: bool = False,
-    admission_alpha_bar_all_pending_jobs: bool = True,
+    admission_policy_action_on: str = "trigger",
+    admission_alpha_ceiling_set_by: str = "pending_jobs",
     admission_max_shrink_factor: int | None = None,
     enable_queue_snapshots: bool = False,
     record_jain_trace: bool = True,
@@ -498,10 +498,11 @@ def schedule(
     mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is
     ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue time of a category's pending
     jobs exceeds ``admission_base_threshold_s`` (default 10 s; checked at every job arrival),
-    then stays on with epsilon-smoothed category weights. ``admission_continuous=True`` skips that trigger: the policy
-    acts on every arriving job (not with ``jain-fair-hold``, whose held jobs would never be released).
-    In the alpha-fair policies, every queued job with a known gain sets the bar.
-    ``admission_alpha_bar_all_pending_jobs=False`` limits it to the jobs they sized. For the fair-gpu
+    then stays on with epsilon-smoothed category weights. ``admission_policy_action_on="continuous"`` skips that
+    trigger: the policy acts on every arriving job (not with ``jain-fair-hold``, whose held jobs would never be released).
+    In the alpha-fair policies, ``admission_alpha_ceiling_set_by`` picks the jobs that set the bar: every queued job
+    with a known gain (``pending_jobs``, the default), the queued jobs they sized (``pending_jobs_resized_only``), or
+    the queued and running jobs they sized (``pending_and_running_jobs_resized_only``). For the fair-gpu
     policies, a job may grow to ``admission_max_growth_factor`` times its GPUs and shrink to
     1/``admission_max_shrink_factor`` of its GPUs, rounded up (-1 = no limit: the cluster capacity, or 1 GPU). There is
     no OOM check. Its duration scales inversely (``new = old * old_gpus / new_gpus``, so +100% GPUs halves it).
@@ -522,6 +523,15 @@ def schedule(
         raise ValueError(f"placement must be one of {_PLACEMENTS}, got {placement!r}")
     if admission not in _ADMISSIONS:
         raise ValueError(f"admission must be one of {_ADMISSIONS}, got {admission!r}")
+    if admission_policy_action_on not in _admission.ACTION_ON:
+        raise ValueError(
+            f"admission_policy_action_on must be one of {_admission.ACTION_ON}, got {admission_policy_action_on!r}"
+        )
+    if admission_alpha_ceiling_set_by not in _admission.CEILING_SET_BY:
+        raise ValueError(
+            f"admission_alpha_ceiling_set_by must be one of {_admission.CEILING_SET_BY}, "
+            f"got {admission_alpha_ceiling_set_by!r}"
+        )
     if vc_queues and not vc_quotas:
         raise ValueError("vc_queues=True requires vc_quotas")
     heterogeneous = node_capacities is not None
@@ -624,10 +634,6 @@ def schedule(
         "jain-fair-oom-resize-v2",
     )
     _alpha_admissions = (Admission.ALPHA_FAIR_THR_RESIZE, "alpha-fair-thr-resize")
-    _alpha_continuous_admissions = (
-        Admission.ALPHA_FAIR_THR_RESIZE_CONTINUOUS,
-        "alpha-fair-thr-resize-continuous",
-    )
     _hold_admissions = (
         Admission.JAIN_FAIR_HOLD,
         Admission.POLICY_JOB_HALT,
@@ -643,20 +649,18 @@ def schedule(
         *_oom_floor_admissions,
         *_perjobs_oom_floor_admissions,
         *_alpha_admissions,
-        *_alpha_continuous_admissions,
         *_hold_admissions,
     )
     if admission_recommend is not None and admission not in _all_sizing_admissions:
         raise ValueError(
             f"admission_recommend needs admission='jain-fair-thr-resize' (or 'jain-fair-thr-resize-v2', "
             f"'jain-fair-thr-resize-v2-square', 'jain-fair-oom-resize', 'jain-fair-oom-resize-v2', "
-            f"'alpha-fair-thr-resize', 'alpha-fair-thr-resize-continuous', 'jain-fair-hold'), got {admission!r}"
+            f"'alpha-fair-thr-resize', 'jain-fair-hold'), got {admission!r}"
         )
     if admission_recommend is None and admission in (
         *_oom_floor_admissions,
         *_perjobs_oom_floor_admissions,
         *_alpha_admissions,
-        *_alpha_continuous_admissions,
     ):
         # without the service the policy cannot check OOM, so it would size jobs by fairness alone
         raise ValueError(f"admission={admission!r} needs admission_recommend (the recommendation service)")
@@ -672,15 +676,13 @@ def schedule(
             fair_gpu_class = _admission.AdmissionPolicyFairGPUJobCountOOMOnly
         elif admission in _alpha_admissions:
             fair_gpu_class = _admission.AdmissionPolicyAlphaFair
-        elif admission in _alpha_continuous_admissions:
-            fair_gpu_class = _admission.AdmissionPolicyAlphaFairContinuous
         elif admission in _hold_admissions:
             fair_gpu_class = _admission.AdmissionPolicyHold
         else:
             fair_gpu_class = _admission.AdmissionPolicyFairGPU
         # Only the alpha-fair policies take this argument
         alpha_kwargs = (
-            {"bar_all_pending_jobs": admission_alpha_bar_all_pending_jobs}
+            {"ceiling_set_by": admission_alpha_ceiling_set_by}
             if issubclass(fair_gpu_class, _admission.AdmissionPolicyAlphaFair)
             else {}
         )
@@ -701,7 +703,7 @@ def schedule(
             allow_shrink=admission_allow_shrink,
             max_shrink_factor=admission_max_shrink_factor,
             compute_weights_for_original_sizes=admission_compute_weights_for_original_sizes,
-            continuous=admission_continuous,
+            continuous=admission_policy_action_on == "continuous",
             **alpha_kwargs,
         )
     else:  # no policy: a passive one that leaves every job unchanged and only records the Jain index

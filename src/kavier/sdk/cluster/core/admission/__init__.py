@@ -37,8 +37,7 @@ grows from its minimum GPUs, one candidate size at a time (those of jain-fair-th
 much log throughput per GPU as the largest gain of a queued job. It keeps that size when another arrival is likely
 within the mean job duration (Poisson arrivals), and takes the largest candidate within the free GPUs otherwise, up to
 the service's growth limit. The policy only sends the candidates, the free GPUs, that largest gain, the recent arrivals
-and the mean duration. It needs the service. :class:`AdmissionPolicyAlphaFairContinuous`
-(``alpha-fair-thr-resize-continuous``) skips the trigger and sizes every arriving job.
+and the mean duration. It needs the service.
 
 *jain-fair-hold* (:class:`AdmissionPolicyHold`, alias ``job-halt``). Sizes each job like jain-fair-thr-resize
 (asking the recommendation service, if any), but never resizes it: while ``policy_action_enabled`` is on, a newly
@@ -46,7 +45,10 @@ submitted job whose size would change (grow or shrink) is held back from enterin
 until ``policy_action_enabled`` becomes false again.
 """
 
-from kavier.sdk.cluster.core.admission.alpha_fair import AdmissionPolicyAlphaFair, AdmissionPolicyAlphaFairContinuous
+from kavier.sdk.cluster.core.admission.alpha_fair import (
+    CEILING_SET_BY,
+    AdmissionPolicyAlphaFair,
+)
 from kavier.sdk.cluster.core.admission.base import (
     DEFAULT_BASE_THRESHOLD_S,
     DEFAULT_CATEGORIES,
@@ -95,7 +97,12 @@ from kavier.sdk.cluster.core.admission.hold import (
 )
 from kavier.sdk.cluster.core.admission.observe import AdmissionPolicyObserve
 
+# When a policy acts: once the queue contention trigger is met, or on every arriving job (``continuous``)
+ACTION_ON = ("trigger", "continuous")
+
 __all__ = [
+    "ACTION_ON",
+    "CEILING_SET_BY",
     # constants
     "DEFAULT_BASE_THRESHOLD_S",
     "DEFAULT_CATEGORIES",
@@ -125,7 +132,6 @@ __all__ = [
     "AdmissionPolicyFairGPUOOMOnly",
     "AdmissionPolicyFairGPUJobCountOOMOnly",
     "AdmissionPolicyAlphaFair",
-    "AdmissionPolicyAlphaFairContinuous",
     "AdmissionPolicyHold",
     "AdmissionPolicyObserve",
     # jain-fair-thr-resize alias

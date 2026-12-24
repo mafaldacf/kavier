@@ -20,6 +20,8 @@ from typing import Any
 from kavier.cli._shared import FriendlyParser, apply_config
 from kavier.sdk.cluster import schedule
 from kavier.sdk.cluster.core.admission import (
+    ACTION_ON,
+    CEILING_SET_BY,
     DEFAULT_CATEGORIES,
     DEFAULT_DOMINANT_SHARE,
     DEFAULT_MAX_GROWTH_FACTOR,
@@ -40,12 +42,14 @@ _RESIZING_ADMISSIONS = (
     Admission.JAIN_FAIR_OOM_RESIZE,
     Admission.JAIN_FAIR_OOM_RESIZE_V2,
     Admission.ALPHA_FAIR_THR_RESIZE,
-    Admission.ALPHA_FAIR_THR_RESIZE_CONTINUOUS,
 )
 # Alpha-fair policies, which get each size from the recommendation service (they need it)
-_ALPHA_ADMISSIONS = (Admission.ALPHA_FAIR_THR_RESIZE, Admission.ALPHA_FAIR_THR_RESIZE_CONTINUOUS)
+_ALPHA_ADMISSIONS = (Admission.ALPHA_FAIR_THR_RESIZE,)
 # Policies that ask the recommendation service only for the minimum GPUs of a job (they need the service)
-_OOM_FLOOR_ADMISSIONS = (Admission.JAIN_FAIR_OOM_RESIZE, Admission.JAIN_FAIR_OOM_RESIZE_V2)
+_OOM_FLOOR_ADMISSIONS = (
+    Admission.JAIN_FAIR_OOM_RESIZE,
+    Admission.JAIN_FAIR_OOM_RESIZE_V2,
+)
 
 _PER_JOB_FIELDS = (
     "job_id",
@@ -171,11 +175,12 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "GPUs the job "
         "needs to avoid OOM, and the job gets the fairest size at or above it, with the duration the service "
         "estimates for that size (needs --admission-recommender-url); jain-fair-oom-resize-v2 is the same "
-        "with the weights of jain-fair-thr-resize-v2; alpha-fair-thr-resize, with the same trigger, gives each "
+        "with the weights of jain-fair-thr-resize-v2; "
+        "alpha-fair-thr-resize, with the same trigger, gives each "
         "arriving job the "
         "prediction-aware α-fair size of the recommendation service, set with --admission-recommender-flags such as "
-        "--alpha-threshold (needs --admission-recommender-url); alpha-fair-thr-resize-continuous is "
-        "alpha-fair-thr-resize without the trigger: it sizes every arriving job (default: none)",
+        "--alpha-threshold (needs --admission-recommender-url). --admission-policy-action-on continuous skips the "
+        "trigger (default: none)",
     )
     parser.add_argument(
         "--admission-categories",
@@ -191,7 +196,7 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         default=None,
         help="Base URL of the recommendation service (e.g. http://127.0.0.1:8765) for --admission-policy "
         "jain-fair-thr-resize, jain-fair-thr-resize-v2, jain-fair-thr-resize-v2-square, jain-fair-oom-resize, "
-        "jain-fair-oom-resize-v2, alpha-fair-thr-resize, alpha-fair-thr-resize-continuous or jain-fair-hold",
+        "jain-fair-oom-resize-v2, alpha-fair-thr-resize or jain-fair-hold",
     )
     parser.add_argument(
         "--admission-recommender-timeout-s",
@@ -292,19 +297,21 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         help="fair-gpu: starvation threshold for number of jobs queued behind head of line (FCFS only) (default: None)",
     )
     parser.add_argument(
-        "--admission-continuous",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="fair-gpu: act on every arriving job, without waiting for a category to be starved (the queue contention "
-        "trigger); not with the jain-fair-hold policy, whose held jobs would never be released (default: off)",
+        "--admission-policy-action-on",
+        choices=ACTION_ON,
+        default="trigger",
+        help="when the policy acts. trigger: once a category is starved (the queue contention trigger). continuous: on "
+        "every arriving job; not with the jain-fair-hold policy, whose held jobs would never be released "
+        "(default: %(default)s)",
     )
     parser.add_argument(
-        "--admission-alpha-bar-all-pending-jobs",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="alpha-fair: every queued job with a known gain sets the bar, not only the jobs the policy sized; the "
-        "service is asked once for the gain of each other job. --no-admission-alpha-bar-all-pending-jobs keeps only "
-        "the jobs the policy sized (default: on)",
+        "--admission-alpha-ceiling-set-by",
+        choices=CEILING_SET_BY,
+        default="pending_jobs",
+        help="alpha-fair: the jobs that set the bar a new job's growth must reach. pending_jobs: every queued job with "
+        "a known gain (the service is asked once for each job the policy did not size). pending_jobs_resized_only: "
+        "the queued jobs the policy sized. pending_and_running_jobs_resized_only: the queued and running jobs the "
+        "policy sized (default: %(default)s)",
     )
     parser.add_argument(
         "--enable-priorities",
@@ -864,7 +871,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "--admission-recommender-url needs --admission-policy jain-fair-thr-resize (or "
                 "jain-fair-thr-resize-v2, "
                 "jain-fair-thr-resize-v2-square, jain-fair-oom-resize, jain-fair-oom-resize-v2, "
-                "alpha-fair-thr-resize, alpha-fair-thr-resize-continuous, jain-fair-hold)"
+                "alpha-fair-thr-resize, jain-fair-hold)"
             )
         needs_service = (*_OOM_FLOOR_ADMISSIONS, *_ALPHA_ADMISSIONS)
         if args.admission_policy in needs_service and not args.admission_recommender_url:
@@ -934,8 +941,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             admission_compute_weights_for_original_sizes=args.admission_compute_weights_for_original_sizes,
             admission_trigger_overtaken=args.admission_trigger_overtaken,
             admission_trigger_hol_blocked_jobs=args.admission_trigger_hol_blocked_jobs,
-            admission_continuous=args.admission_continuous,
-            admission_alpha_bar_all_pending_jobs=args.admission_alpha_bar_all_pending_jobs,
+            admission_policy_action_on=args.admission_policy_action_on,
+            admission_alpha_ceiling_set_by=args.admission_alpha_ceiling_set_by,
             enable_queue_snapshots=args.enable_queue_snapshots,
             record_jain_trace=args.write_jain_index,
             record_admission_details=args.write_admission_details,
