@@ -11,7 +11,7 @@ import urllib.request
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from kavier.sdk.cluster.core.recommender.types import (
+from kavier.sdk.cluster.core.admission.recommender.types import (
     AlphaSize,
     AlphaSizeRequest,
     BestCandidate,
@@ -127,10 +127,11 @@ class RecommendationClient:
             raise ValueError(
                 f"admission recommender scheduling_policy must be 'fcfs' or 'backfill', got {scheduling_policy!r}"
             )
-        # Sent to the service in /recommend (rule, efficiency floor) and /recommend + /duration (scheduling policy) when set
+        # Sent to the service in /policies/jain-fair (rule, efficiency floor) and /policies/jain-fair +
+        # /predictions/duration (scheduling policy) when set
         self.selection_rule = selection_rule
         self.min_efficiency_ratio = min_efficiency_ratio
-        # Opaque to kavier: sent as-is in /recommend, the service parses and validates them
+        # Opaque to kavier: sent as-is in /policies/jain-fair, the service parses and validates them
         self.flags = list(flags) if flags else None
         self.scheduling_policy = scheduling_policy
         if timeout_s <= 0 or not math.isfinite(timeout_s):
@@ -150,7 +151,7 @@ class RecommendationClient:
             "invalid-answer": 0,
         }
         self.last_fallback_reason: str | None = None
-        # job_id -> the latest best candidate /recommend answered for it (with the steps of the selection rule)
+        # job_id -> the latest best candidate /policies/jain-fair answered for it (with the steps of the selection rule)
         self.selections: dict[str, BestCandidate] = {}
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
@@ -175,8 +176,8 @@ class RecommendationClient:
                 raise
             raise RuntimeError(f"recommendation service at {self.url} is not reachable: {exc}") from exc
 
-    def recommend(self, request: RecommendationRequest) -> Recommendation | None:
-        """Query the service for a recommendation for ``request``."""
+    def predict_duration(self, request: RecommendationRequest) -> Recommendation | None:
+        """Ask the service for the duration of a job on its new size (``POST /predictions/duration``)."""
         _validate_request_fields(request)
 
         training_payload: dict[str, Any] = {
@@ -217,14 +218,15 @@ class RecommendationClient:
         if request.orig_throughput is not None:
             payload["orig_throughput"] = request.orig_throughput
 
-        data = self._post_json("/duration", payload, request.job_id)
+        data = self._post_json("/predictions/duration", payload, request.job_id)
         if data is _FAILED:
             return None
         return self._parse_and_validate_response(data, request.job_id)
 
     @staticmethod
     def _training_payload(job_id: str, training: Mapping[str, Any]) -> dict[str, Any]:
-        """The ``training`` section of ``/recommend`` and ``/min-gpus``. Raises ValueError when a field is missing."""
+        """The ``training`` section of ``/policies/jain-fair`` and ``/predictions/min-gpus``. Raises ValueError when a
+        field is missing."""
         training_payload = {
             "model_name": training.get("model_name"),
             "method": training.get("method"),
@@ -237,8 +239,8 @@ class RecommendationClient:
             raise ValueError(f"admission recommender: job {job_id!r} is missing required attribute '{attribute}'")
         return training_payload
 
-    def best_candidate(self, request: CandidatesRequest) -> BestCandidate | None:
-        """Ask the service for the best of the candidate sizes (``POST /recommend``); None when it has none."""
+    def recommend_jain_fair(self, request: CandidatesRequest) -> BestCandidate | None:
+        """Ask the service for the best of the candidate sizes (``POST /policies/jain-fair``); None when it has none."""
         payload = {
             "job_id": request.job_id,
             "training": self._training_payload(request.job_id, request.training),
@@ -255,7 +257,7 @@ class RecommendationClient:
             payload["flags"] = self.flags
         if self.scheduling_policy is not None:
             payload["scheduling_policy"] = self.scheduling_policy
-        data = self._post_json("/recommend", payload, request.job_id)
+        data = self._post_json("/policies/jain-fair", payload, request.job_id)
         if data is _FAILED:
             return None
         best = self._parse_best_candidate(data, request.job_id)
@@ -263,20 +265,20 @@ class RecommendationClient:
             self.selections[str(request.job_id)] = best  # the latest answer per job, for the details output
         return best
 
-    def min_gpus(self, request: MinGpusRequest) -> MinGpus | None:
-        """Ask the service for the fewest GPUs the job needs to avoid OOM (``POST /min-gpus``).
+    def predict_min_gpus(self, request: MinGpusRequest) -> MinGpus | None:
+        """Ask the service for the fewest GPUs the job needs to avoid OOM (``POST /predictions/min-gpus``).
 
         None only when the request failed (with ``on_error="fallback"``, the reason is in ``last_fallback_reason``).
         ``MinGpus(gpus=None)`` means the min-GPU recommender has no answer for the job.
         """
         payload = {"job_id": request.job_id, "training": self._training_payload(request.job_id, request.training)}
-        data = self._post_json("/min-gpus", payload, request.job_id)
+        data = self._post_json("/predictions/min-gpus", payload, request.job_id)
         if data is _FAILED:
             return None
         return self._parse_min_gpus(data, request.job_id)
 
-    def alpha_size(self, request: AlphaSizeRequest) -> AlphaSize | None:
-        """Ask the service for the α-fair size of a job (``POST /alpha-size``).
+    def recommend_alpha_fair(self, request: AlphaSizeRequest) -> AlphaSize | None:
+        """Ask the service for the α-fair size of a job (``POST /policies/alpha-fair``).
 
         None only when the request failed (with ``on_error="fallback"``, the reason is in ``last_fallback_reason``).
         ``AlphaSize(gpus=None, ...)`` means the service has no throughput for the job.
@@ -298,7 +300,7 @@ class RecommendationClient:
             payload["flags"] = self.flags
         if self.scheduling_policy is not None:
             payload["scheduling_policy"] = self.scheduling_policy
-        data = self._post_json("/alpha-size", payload, request.job_id)
+        data = self._post_json("/policies/alpha-fair", payload, request.job_id)
         if data is _FAILED:
             return None
         return self._parse_alpha_size(data, request.job_id)
@@ -358,7 +360,7 @@ class RecommendationClient:
         return _FAILED
 
     def _parse_best_candidate(self, data: Any, job_id: str) -> BestCandidate | None:
-        """Validate the ``POST /recommend`` response."""
+        """Validate the ``POST /policies/jain-fair`` response."""
         if not isinstance(data, dict):
             return self._handle_recoverable_error("invalid-answer", f"expected JSON object, got {type(data).__name__}", job_id)
         recommended = data.get("recommended")
@@ -401,7 +403,7 @@ class RecommendationClient:
         )
 
     def _parse_min_gpus(self, data: Any, job_id: str) -> MinGpus | None:
-        """Validate the ``POST /min-gpus`` response."""
+        """Validate the ``POST /predictions/min-gpus`` response."""
         if not isinstance(data, dict):
             message = f"expected JSON object, got {type(data).__name__}"
             return self._handle_recoverable_error("invalid-answer", message, job_id)
@@ -418,7 +420,7 @@ class RecommendationClient:
         return MinGpus(gpus)
 
     def _parse_alpha_size(self, data: Any, job_id: str) -> AlphaSize | None:
-        """Validate the ``POST /alpha-size`` response."""
+        """Validate the ``POST /policies/alpha-fair`` response."""
         if not isinstance(data, dict):
             self._handle_recoverable_error("invalid-answer", f"expected JSON object, got {type(data).__name__}", job_id)
             return None
@@ -451,8 +453,8 @@ class RecommendationClient:
 
     @staticmethod
     def _parse_steps(raw: Any) -> tuple[SelectionStep, ...]:
-        """The ``steps`` of a ``POST /recommend`` response: [{"step": str, "candidates": [{"gpus": int, ...}]}];
-        () when absent. Raises ValueError when malformed."""
+        """The ``steps`` of a ``POST /policies/jain-fair`` response: [{"step": str, "candidates": [{"gpus": int,
+        ...}]}]; () when absent. Raises ValueError when malformed."""
         if raw is None:
             return ()
         if not isinstance(raw, list):

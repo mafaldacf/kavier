@@ -15,18 +15,19 @@ class RecommendationRequest:
     training: Mapping[str, Any]
     orig_gpus: int
     orig_nodes: int
-    target_gpus: int  # the size the policy chose (by /recommend): the service estimates the duration on it
+    target_gpus: int  # the size the policy chose (by /policies/jain-fair): the service estimates the duration on it
     target_nodes: int
     train_runtime_s: float | None
     duration_s: float
     training_time_s: float | None = None  # metadata.training_time_seconds; None when the trace has no such column
-    new_throughput: float | None = None  # throughput (samples/s) of target_gpus from /recommend; None = not sent
+    # throughput (samples/s) of target_gpus from /policies/jain-fair; None = not sent
+    new_throughput: float | None = None
     orig_throughput: float | None = None  # throughput (samples/s) of the original resources; None = not sent
 
 
 @dataclass(frozen=True)
 class CandidatesRequest:
-    """A request for the best size of a job among the candidates of the policy (``POST /recommend``)."""
+    """A request for the best size of a job among the candidates of the policy (``POST /policies/jain-fair``)."""
 
     job_id: str
     training: Mapping[str, Any]
@@ -37,7 +38,7 @@ class CandidatesRequest:
 
 @dataclass(frozen=True)
 class MinGpusRequest:
-    """A request for the fewest GPUs a job needs to avoid OOM (``POST /min-gpus``)."""
+    """A request for the fewest GPUs a job needs to avoid OOM (``POST /predictions/min-gpus``)."""
 
     job_id: str
     training: Mapping[str, Any]  # model_name, method, tokens_per_sample and batch_size
@@ -52,7 +53,8 @@ class MinGpus:
 
 @dataclass(frozen=True)
 class AlphaSizeRequest:
-    """A request for the prediction-aware α-fair size of a job (``POST /alpha-size``, see alpha-fair-thr-resize)."""
+    """A request for the prediction-aware α-fair size of a job (``POST /policies/alpha-fair``, see
+    alpha-fair-thr-resize)."""
 
     job_id: str
     training: Mapping[str, Any]  # model_name, method, tokens_per_sample and batch_size
@@ -75,8 +77,8 @@ class AlphaSize:
     gpus: int | None  # None when the service has no throughput for the job
     # (log T(next) - log T(gpus)) / (next - gpus), with next its next candidate: its gain while queued (None: unknown)
     gain: float | None
-    throughput: float | None  # throughput of ``gpus``, sent to /duration (None: unknown)
-    orig_throughput: float | None  # throughput of the original size, sent to /duration (None: unknown)
+    throughput: float | None  # throughput of ``gpus``, sent to /predictions/duration (None: unknown)
+    orig_throughput: float | None  # throughput of the original size, sent to /predictions/duration (None: unknown)
     answer: Mapping[str, Any]  # the whole answer, for the details output
 
 

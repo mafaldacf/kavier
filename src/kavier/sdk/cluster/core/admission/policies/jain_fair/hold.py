@@ -5,15 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from kavier.sdk.cluster.core.admission.base import (
-    DEFAULT_BASE_THRESHOLD_S,
-    BaseAdmission,
-    Categories,
-)
-from kavier.sdk.cluster.core.admission.fair_gpu import AdmissionPolicyFairGPU
+from kavier.sdk.cluster.core.admission.base import DEFAULT_BASE_THRESHOLD_S, BaseAdmission
+from kavier.sdk.cluster.core.admission.categories import Categories
+from kavier.sdk.cluster.core.admission.policies.jain_fair.thr_resize import JainFairThrResize
 
 
-class AdmissionPolicyHaltBase(BaseAdmission):
+class HoldBase(BaseAdmission):
     """Halt mechanism shared by the hold policies: the buffer of held jobs and its records.
 
     Subclasses decide which arrivals are held (:meth:`should_halt`) and what the others run with (``admit``).
@@ -73,7 +70,7 @@ class AdmissionPolicyHaltBase(BaseAdmission):
         return released
 
 
-class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
+class JainFairHold(JainFairThrResize, HoldBase):
     """Hold admission policy (jain-fair-hold / job-halt): a job jain-fair-thr-resize would resize is held back instead.
 
     While ``policy_action_enabled`` is on, each newly-submitted job is evaluated like jain-fair-thr-resize does it: the
@@ -111,11 +108,11 @@ class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
         return self._resize_target(idx, gpus, duration_s, self._queue_at_check) != gpus
 
     def _resize_target(self, idx: int, gpus: int, duration_s: float, pending: Sequence[Any]) -> int:
-        """GPU count jain-fair-thr-resize would run job ``idx`` with, as in :meth:`AdmissionPolicyFairGPU.admit`.
+        """GPU count jain-fair-thr-resize would run job ``idx`` with, as in :meth:`JainFairThrResize.admit`.
 
         Nothing is recorded.
         """
-        best = self._fairest_gpus_within_limits(idx, gpus, pending).gpus
+        best = self._pick_size(idx, gpus, pending).gpus
         if best == gpus:
             return gpus
         recommended, source, _ = self._query_recommender_service(idx, gpus, duration_s, best)
@@ -134,17 +131,9 @@ class AdmissionPolicyHold(AdmissionPolicyFairGPU, AdmissionPolicyHaltBase):
         feasible: Callable[[int], bool],
         is_backfill: bool = False,
     ) -> tuple[int, float]:
-        """Admit method for AdmissionPolicyHold (jobs are not resized)."""
+        """Admit method for JainFairHold (jobs are not resized)."""
         if is_backfill:
             self.check_starvation(now, pending)
         else:
             self.check_hol_blocking(now, pending)
         return gpus, duration_s
-
-
-# Aliases for backward compatibility
-AdmissionPolicyJobHalt = AdmissionPolicyHold
-AdmissionPolicyHalt = AdmissionPolicyHold
-HoldAdmission = AdmissionPolicyHold
-HaltAdmission = AdmissionPolicyHold
-JobHaltAdmission = AdmissionPolicyHold

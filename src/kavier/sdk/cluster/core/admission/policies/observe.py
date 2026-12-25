@@ -7,7 +7,7 @@ from collections.abc import Callable, Sequence
 from kavier.sdk.cluster.core.admission.base import BaseAdmission
 
 
-class AdmissionPolicyObserve(BaseAdmission):
+class Observe(BaseAdmission):
     """Never resizes or holds a job. It refreshes the category weights like the other policies (same starvation checks)
     so the Jain index it records at each admission (``jain_trace``) is comparable with theirs."""
 

@@ -1,4 +1,4 @@
-"""jain-fair-thr-resize-v2 admission policies: jain-fair-thr-resize whose category weights also penalise
+"""jain-fair-thr-resize-count-penalty admission policies: jain-fair-thr-resize whose category weights also penalise
 crowded ones."""
 
 from __future__ import annotations
@@ -6,11 +6,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from kavier.sdk.cluster.core.admission.fair_gpu import AdmissionPolicyFairGPU
+from kavier.sdk.cluster.core.admission.policies.jain_fair.thr_resize import JainFairThrResize
 
 
-class AdmissionPolicyFairGPUJobCount(AdmissionPolicyFairGPU):
-    """jain-fair-thr-resize-v2: jain-fair-thr-resize, with the category weights also based on job count.
+class JainFairThrResizeCountPenalty(JainFairThrResize):
+    """jain-fair-thr-resize-count-penalty: jain-fair-thr-resize, with the category weights also based on job count.
 
     jain-fair-thr-resize weighs a category by its share of the (epsilon-smoothed) percentile queue time of the pending
     jobs. Here that queue time share is divided by the category's share of the pending jobs, so a category with many
@@ -24,7 +24,7 @@ class AdmissionPolicyFairGPUJobCount(AdmissionPolicyFairGPU):
     Everything else (starvation trigger, candidate sizes, resizing) is jain-fair-thr-resize's.
     """
 
-    count_share_power = 1  # power of the count share in the weight (jain-fair-thr-resize-v2-square uses 2)
+    count_share_power = 1  # power of the count share in the weight (jain-fair-thr-resize-count-penalty-square uses 2)
 
     def _update_weights(self, now: float, pending: Sequence[Any]) -> list[float]:
         """Refresh the weights (wait share over job count share); returns the percentile wait per category."""
@@ -42,17 +42,12 @@ class AdmissionPolicyFairGPUJobCount(AdmissionPolicyFairGPU):
         return p90_waits
 
 
-class AdmissionPolicyFairGPUJobCountSquare(AdmissionPolicyFairGPUJobCount):
-    """jain-fair-thr-resize-v2-square: jain-fair-thr-resize-v2 with the count share squared.
+class JainFairThrResizeCountPenaltySquare(JainFairThrResizeCountPenalty):
+    """jain-fair-thr-resize-count-penalty-square: jain-fair-thr-resize-count-penalty with the count share squared.
 
-    A category with many jobs in the queue is penalised more strongly than in jain-fair-thr-resize-v2::
+    A category with many jobs in the queue is penalised more strongly than in jain-fair-thr-resize-count-penalty::
 
         weight_c = wait_share_c / count_share_c ** 2
     """
 
     count_share_power = 2
-
-
-# Aliases
-FairGPUJobCountAdmission = AdmissionPolicyFairGPUJobCount
-FairGPUJobCountSquareAdmission = AdmissionPolicyFairGPUJobCountSquare

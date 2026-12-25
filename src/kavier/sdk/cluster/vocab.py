@@ -48,26 +48,26 @@ class Admission(StrEnum):
     time, so categories whose jobs waited longest are favoured); ``"jain-fair-hold"`` (formerly ``"job-halt"``) sizes jobs like
     ``"jain-fair-thr-resize"`` but never resizes them: a job whose size would change (grow or shrink) is held back,
     with its original size, until the starvation ends;
-    ``"jain-fair-thr-resize-v2"`` is ``"jain-fair-thr-resize"`` whose category weights also penalise the categories with
-    many pending jobs (queue time share divided by the pending job count share); ``"jain-fair-thr-resize-v2-square"``
-    divides by the squared share instead;
+    ``"jain-fair-thr-resize-count-penalty"`` is ``"jain-fair-thr-resize"`` whose category weights also penalise
+    the categories with many pending jobs (queue time share divided by the pending job count share);
+    ``"jain-fair-thr-resize-count-penalty-square"`` divides by the squared share instead;
     ``"jain-fair-oom-resize"`` is ``"jain-fair-thr-resize"`` where the recommendation service does not pick the
     size: it only gives the fewest GPUs the job needs to avoid OOM, and the job is resized to the fairest size at or
-    above it (the duration is rescaled linearly). It needs the service. ``"jain-fair-oom-resize-v2"`` is
-    the same with the weights of ``"jain-fair-thr-resize-v2"``.
+    above it. The duration comes from the service (``POST /predictions/duration``), and is rescaled linearly only when
+    the service has no estimate. It needs the service. ``"jain-fair-oom-resize-count-penalty"`` is the same
+    with the weights of ``"jain-fair-thr-resize-count-penalty"``.
     ``"alpha-fair-thr-resize"`` has the same trigger and gives each arriving job the prediction-aware α-fair size
-    of the recommendation service (``POST /alpha-size``): it grows one candidate size at a time while it gains as much
-    log throughput per GPU as a queued job would, and takes the largest candidate within the free GPUs, up to the
-    service's growth limit, when no other arrival is expected.
-    It needs the service.
+    of the recommendation service (``POST /policies/alpha-fair``): it grows one candidate size at a time while it gains
+    as much log throughput per GPU as a queued job would, and takes the largest candidate within the free GPUs, up to
+    the service's growth limit, when no other arrival is expected. It needs the service.
     """
 
     NONE = "none"
     JAIN_FAIR_THR_RESIZE = "jain-fair-thr-resize"
-    JAIN_FAIR_THR_RESIZE_V2 = "jain-fair-thr-resize-v2"
-    JAIN_FAIR_THR_RESIZE_V2_SQUARE = "jain-fair-thr-resize-v2-square"
+    JAIN_FAIR_THR_RESIZE_COUNT_PENALTY = "jain-fair-thr-resize-count-penalty"
+    JAIN_FAIR_THR_RESIZE_COUNT_PENALTY_SQUARE = "jain-fair-thr-resize-count-penalty-square"
     JAIN_FAIR_OOM_RESIZE = "jain-fair-oom-resize"
-    JAIN_FAIR_OOM_RESIZE_V2 = "jain-fair-oom-resize-v2"
+    JAIN_FAIR_OOM_RESIZE_COUNT_PENALTY = "jain-fair-oom-resize-count-penalty"
     JAIN_FAIR_HOLD = "jain-fair-hold"
     ALPHA_FAIR_THR_RESIZE = "alpha-fair-thr-resize"
     POLICY_JOB_HALT = "job-halt"

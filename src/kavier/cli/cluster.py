@@ -37,10 +37,10 @@ _EXAMPLE_CMD = "kavier cluster --jobs jobs.csv --policy consolidated-fcfs --num-
 # Policies that resize jobs (not hold them): they report the recommender and write one resized-job details file
 _RESIZING_ADMISSIONS = (
     Admission.JAIN_FAIR_THR_RESIZE,
-    Admission.JAIN_FAIR_THR_RESIZE_V2,
-    Admission.JAIN_FAIR_THR_RESIZE_V2_SQUARE,
+    Admission.JAIN_FAIR_THR_RESIZE_COUNT_PENALTY,
+    Admission.JAIN_FAIR_THR_RESIZE_COUNT_PENALTY_SQUARE,
     Admission.JAIN_FAIR_OOM_RESIZE,
-    Admission.JAIN_FAIR_OOM_RESIZE_V2,
+    Admission.JAIN_FAIR_OOM_RESIZE_COUNT_PENALTY,
     Admission.ALPHA_FAIR_THR_RESIZE,
 )
 # Alpha-fair policies, which get each size from the recommendation service (they need it)
@@ -48,7 +48,7 @@ _ALPHA_ADMISSIONS = (Admission.ALPHA_FAIR_THR_RESIZE,)
 # Policies that ask the recommendation service only for the minimum GPUs of a job (they need the service)
 _OOM_FLOOR_ADMISSIONS = (
     Admission.JAIN_FAIR_OOM_RESIZE,
-    Admission.JAIN_FAIR_OOM_RESIZE_V2,
+    Admission.JAIN_FAIR_OOM_RESIZE_COUNT_PENALTY,
 )
 
 _PER_JOB_FIELDS = (
@@ -168,14 +168,14 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "but never resizes "
         "them: a job whose size would change (grow or shrink) is held back, with its original size, until the "
         "starvation ends (starvation = the queue time percentile (--admission-percentile) of a category passes "
-        "--admission-base-threshold-s); jain-fair-thr-resize-v2 is jain-fair-thr-resize whose category weights "
-        "also penalize categories with many pending jobs (divided by their share of the pending jobs); "
-        "jain-fair-thr-resize-v2-square divides by the squared share instead; jain-fair-oom-resize is "
+        "--admission-base-threshold-s); jain-fair-thr-resize-count-penalty is jain-fair-thr-resize whose category "
+        "weights also penalize categories with many pending jobs (divided by their share of the pending jobs); "
+        "jain-fair-thr-resize-count-penalty-square divides by the squared share instead; jain-fair-oom-resize is "
         "jain-fair-thr-resize where the recommendation service does not pick the size: it only gives the fewest "
         "GPUs the job "
         "needs to avoid OOM, and the job gets the fairest size at or above it, with the duration the service "
-        "estimates for that size (needs --admission-recommender-url); jain-fair-oom-resize-v2 is the same "
-        "with the weights of jain-fair-thr-resize-v2; "
+        "estimates for that size (needs --admission-recommender-url); jain-fair-oom-resize-count-penalty is the same "
+        "with the weights of jain-fair-thr-resize-count-penalty; "
         "alpha-fair-thr-resize, with the same trigger, gives each "
         "arriving job the "
         "prediction-aware α-fair size of the recommendation service, set with --admission-recommender-flags such as "
@@ -195,8 +195,8 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--admission-recommender-url",
         default=None,
         help="Base URL of the recommendation service (e.g. http://127.0.0.1:8765) for --admission-policy "
-        "jain-fair-thr-resize, jain-fair-thr-resize-v2, jain-fair-thr-resize-v2-square, jain-fair-oom-resize, "
-        "jain-fair-oom-resize-v2, alpha-fair-thr-resize or jain-fair-hold",
+        "jain-fair-thr-resize, jain-fair-thr-resize-count-penalty, jain-fair-thr-resize-count-penalty-square, "
+        "jain-fair-oom-resize, jain-fair-oom-resize-count-penalty, alpha-fair-thr-resize or jain-fair-hold",
     )
     parser.add_argument(
         "--admission-recommender-timeout-s",
@@ -213,7 +213,7 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument(
         "--admission-selection-rule",
         default=None,
-        help="Selection rule the recommendation service applies (sent in POST /recommend), e.g. "
+        help="Selection rule the recommendation service applies (sent in POST /policies/jain-fair), e.g. "
         "pick_most_efficient_among_fairest; the service validates it. Only with --admission-recommender-url "
         "(default: the service's own rule)",
     )
@@ -223,15 +223,15 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         default=None,
         help="[0, 1] efficiency floor of the service's pick_most_efficient_among_fairest rule: a size above the job's "
         "original must keep at least this fraction of the original's throughput per GPU (0.5 = 4x the GPUs must run "
-        "at least 2x faster, 0 = no floor); sent in POST /recommend. Only with --admission-recommender-url "
+        "at least 2x faster, 0 = no floor); sent in POST /policies/jain-fair. Only with --admission-recommender-url "
         "(default: the service's own value)",
     )
     parser.add_argument(
         "--admission-recommender-flags",
         default=None,
         help="Extra flags for the recommendation service, e.g. '--max-shrink-slowdown 1.5'. Split like a shell command "
-        "line and sent as-is, as a list of strings, in POST /recommend; kavier does not look at them, the service "
-        "parses and validates them. Only with --admission-recommender-url (default: none)",
+        "line and sent as-is, as a list of strings, in POST /policies/jain-fair; kavier does not look at them, the "
+        "service parses and validates them. Only with --admission-recommender-url (default: none)",
     )
     parser.add_argument(
         "--admission-base-threshold-s",
@@ -307,11 +307,11 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument(
         "--admission-alpha-ceiling-set-by",
         choices=CEILING_SET_BY,
-        default="pending_jobs",
-        help="alpha-fair: the jobs that set the bar a new job's growth must reach. pending_jobs: every queued job with "
-        "a known gain (the service is asked once for each job the policy did not size). pending_jobs_resized_only: "
-        "the queued jobs the policy sized. pending_and_running_jobs_resized_only: the queued and running jobs the "
-        "policy sized (default: %(default)s)",
+        default="pending_jobs_all",
+        help="alpha-fair: the jobs that set the bar a new job's growth must reach. pending_jobs_all: every queued job "
+        "with a known gain (the service is asked once for each job the policy did not size). pending_jobs_resized: "
+        "the queued jobs the policy sized. pending_and_running_jobs_all: every queued and running job with a known "
+        "gain. pending_and_running_jobs_resized: the queued and running jobs the policy sized (default: %(default)s)",
     )
     parser.add_argument(
         "--enable-priorities",
@@ -596,7 +596,8 @@ def _resized_details(
         if result.admission in _OOM_FLOOR_ADMISSIONS:
             admission_policy_dict["min_gpus"] = job.min_gpus  # fewest GPUs to avoid OOM (null: no answer)
         if job.alpha:
-            admission_policy_dict["alpha"] = job.alpha  # the /alpha-size answer: free GPUs, bar, n_fair, prediction
+            # the /policies/alpha-fair answer: free GPUs, bar, n_fair, prediction
+            admission_policy_dict["alpha"] = job.alpha
         if job.resize_skipped:
             admission_policy_dict["skipped"] = True
         else:
@@ -854,10 +855,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         admission_categories = _load_admission_categories(args.admission_categories)
         _fair_gpu_policies = (
             Admission.JAIN_FAIR_THR_RESIZE,
-            Admission.JAIN_FAIR_THR_RESIZE_V2,
-            Admission.JAIN_FAIR_THR_RESIZE_V2_SQUARE,
+            Admission.JAIN_FAIR_THR_RESIZE_COUNT_PENALTY,
+            Admission.JAIN_FAIR_THR_RESIZE_COUNT_PENALTY_SQUARE,
             Admission.JAIN_FAIR_OOM_RESIZE,
-            Admission.JAIN_FAIR_OOM_RESIZE_V2,
+            Admission.JAIN_FAIR_OOM_RESIZE_COUNT_PENALTY,
             *_ALPHA_ADMISSIONS,
             Admission.JAIN_FAIR_HOLD,
             Admission.POLICY_JOB_HALT,
@@ -869,8 +870,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.admission_recommender_url and args.admission_policy not in _fair_gpu_policies:
             parser.error(
                 "--admission-recommender-url needs --admission-policy jain-fair-thr-resize (or "
-                "jain-fair-thr-resize-v2, "
-                "jain-fair-thr-resize-v2-square, jain-fair-oom-resize, jain-fair-oom-resize-v2, "
+                "jain-fair-thr-resize-count-penalty, "
+                "jain-fair-thr-resize-count-penalty-square, jain-fair-oom-resize, jain-fair-oom-resize-count-penalty, "
                 "alpha-fair-thr-resize, jain-fair-hold)"
             )
         needs_service = (*_OOM_FLOOR_ADMISSIONS, *_ALPHA_ADMISSIONS)
@@ -890,7 +891,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         recommender_client = None
         recommender_kind = "none"
         if args.admission_recommender_url:
-            from kavier.sdk.cluster.core.recommender import RecommendationClient
+            from kavier.sdk.cluster.core.admission.recommender import RecommendationClient
 
             required_meta = {"metadata.model_name", "metadata.method", "metadata.tokens_per_sample", "metadata.batch_size"}
             has_any_required_meta = any(
@@ -932,7 +933,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             admission=args.admission_policy,
             admission_base_threshold_s=args.admission_base_threshold_s,
             admission_categories=admission_categories,
-            admission_recommend=recommender_client.recommend if recommender_client else None,
+            admission_recommend=recommender_client.predict_duration if recommender_client else None,
             admission_dominant_share=args.admission_dominant_share,
             admission_percentile=args.admission_percentile,
             admission_max_growth_factor=args.admission_max_growth_factor,
@@ -959,7 +960,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         # The details files grow with the number of jobs, so they can be skipped to save disk space
         details_on = args.write_admission_details
         if details_on and result.admission in _RESIZING_ADMISSIONS:
-            # e.g. <out>-summary-jain-fair-thr-resize-v2-square-details.json
+            # e.g. <out>-summary-jain-fair-thr-resize-count-penalty-square-details.json
             details_path = out_path.with_name(f"{out_path.stem}-summary-{Admission(result.admission).value}-details.json")
             details = _resized_details(result, job_metadata, selections, queue_state=args.enable_queue_snapshots)
             details_path.write_text(_dumps_compact(details) + "\n", encoding="utf-8")

@@ -1,4 +1,5 @@
-"""Tests for the alpha-fair-thr-resize admission policies (the size comes from the service's ``POST /alpha-size``)."""
+"""Tests for the alpha-fair-thr-resize admission policies (the size comes from the service's
+``POST /policies/alpha-fair``)."""
 
 from __future__ import annotations
 
@@ -11,8 +12,8 @@ from typing import Any
 import pytest
 
 from kavier.sdk.cluster import schedule
-from kavier.sdk.cluster.core.admission import AdmissionPolicyAlphaFair
-from kavier.sdk.cluster.core.recommender import AlphaSize, AlphaSizeRequest, Recommendation
+from kavier.sdk.cluster.core.admission import AlphaFairThrResize
+from kavier.sdk.cluster.core.admission.recommender import AlphaSize, AlphaSizeRequest, Recommendation
 
 POLICIES = ["distributed-fcfs", "distributed-backfill", "consolidated-fcfs", "consolidated-backfill"]
 METADATA = {
@@ -26,8 +27,9 @@ METADATA = {
 class _AlphaClient:
     """A recommendation client without HTTP.
 
-    /alpha-size gives ``size(request)`` GPUs (None: no throughput for the job), with gain ``gpus / 10``. It fails when
-    ``fails`` is set. /duration answers ``300 / gpus`` seconds, so the test tells it apart from a linear rescale.
+    /policies/alpha-fair gives ``size(request)`` GPUs (None: no throughput for the job), with gain ``gpus / 10``. It
+    fails when ``fails`` is set. /predictions/duration answers ``300 / gpus`` seconds, so the test tells it apart from a
+    linear rescale.
     """
 
     def __init__(self, size: Callable[[AlphaSizeRequest], int | None], fails: bool = False) -> None:
@@ -36,7 +38,7 @@ class _AlphaClient:
         self.duration_requests: list[Any] = []
         self.last_fallback_reason: str | None = None
 
-    def alpha_size(self, request: AlphaSizeRequest) -> AlphaSize | None:
+    def recommend_alpha_fair(self, request: AlphaSizeRequest) -> AlphaSize | None:
         self.requests.append(request)
         if self.fails:  # what the client does after an error with on_error="fallback"
             self.last_fallback_reason = "unavailable"
@@ -46,10 +48,10 @@ class _AlphaClient:
             return AlphaSize(None, None, None, None, {"recommended": False})
         return AlphaSize(gpus, gpus / 10, 5.0 * gpus, 20.0, {"gpus": gpus, "reason": "more-expected"})
 
-    def best_candidate(self, request: object) -> None:
-        raise AssertionError("alpha-fair-thr-resize must never call /recommend")
+    def recommend_jain_fair(self, request: object) -> None:
+        raise AssertionError("alpha-fair-thr-resize must never call /policies/jain-fair")
 
-    def recommend(self, request: Any) -> Recommendation:
+    def predict_duration(self, request: Any) -> Recommendation:
         self.duration_requests.append(request)
         return Recommendation(gpus=request.target_gpus, nodes=1, duration_s=300.0 / request.target_gpus)
 
@@ -70,13 +72,13 @@ def _policy(
     client: _AlphaClient | None,
     specs: dict[int, dict[str, Any]] | None = None,
     continuous: bool = True,
-    ceiling_set_by: str = "pending_jobs",
-) -> AdmissionPolicyAlphaFair:
+    ceiling_set_by: str = "pending_jobs_all",
+) -> AlphaFairThrResize:
     """The policy under test. ``continuous`` by default, so a test needs no queue contention to get a size."""
-    return AdmissionPolicyAlphaFair(
+    return AlphaFairThrResize(
         cluster_capacity_gpus=16,
         node_capacities=[8, 8],
-        recommend=getattr(client, "recommend", None),
+        recommend=getattr(client, "predict_duration", None),
         job_specs=specs or {0: _spec(0.0), 1: _spec(10.0), 2: _spec(20.0)},
         continuous=continuous,
         ceiling_set_by=ceiling_set_by,
@@ -164,13 +166,13 @@ def test_ceiling_set_by_pending_jobs_asks_once_for_the_gain_of_a_job_the_policy_
     specs = {0: _spec(0.0), 1: _spec(10.0), 7: _spec(5.0)}
     queued = [(3, 5.0, 0, 7)]  # job 7 was never sized, so it has no gain of its own
     # Resized jobs only: job 7 sets no bar and the service is not asked about it
-    _policy(client, specs, ceiling_set_by="pending_jobs_resized_only").admit(10.0, 0, 4, 100.0, queued, [], _anything)
+    _policy(client, specs, ceiling_set_by="pending_jobs_resized").admit(10.0, 0, 4, 100.0, queued, [], _anything)
     assert len(client.requests) == 1 and client.requests[0].bar is None
 
     # Every pending job by default
     client = _AlphaClient(_own_size)
-    default = AdmissionPolicyAlphaFair(cluster_capacity_gpus=16, node_capacities=[8, 8], job_specs=specs)
-    assert default.ceiling_set_by == "pending_jobs"
+    default = AlphaFairThrResize(cluster_capacity_gpus=16, node_capacities=[8, 8], job_specs=specs)
+    assert default.ceiling_set_by == "pending_jobs_all"
     policy = _policy(client, specs)
     policy.admit(10.0, 0, 4, 100.0, queued, [], _anything)
     lookup, own = client.requests
@@ -194,7 +196,12 @@ def test_ceiling_set_by_pending_jobs_skips_jobs_whose_own_size_has_no_known_gain
 
 @pytest.mark.parametrize(
     ("ceiling_set_by", "bar"),
-    [("pending_jobs_resized_only", 0.3), ("pending_jobs", 0.4), ("pending_and_running_jobs_resized_only", 0.9)],
+    [
+        ("pending_jobs_resized", 0.3),
+        ("pending_jobs_all", 0.4),
+        ("pending_and_running_jobs_all", 0.9),
+        ("pending_and_running_jobs_resized", 0.9),
+    ],
 )
 def test_ceiling_set_by_picks_the_jobs_that_set_the_bar(ceiling_set_by: str, bar: float) -> None:
     client = _AlphaClient(_own_size)
@@ -205,7 +212,22 @@ def test_ceiling_set_by_picks_the_jobs_that_set_the_bar(ceiling_set_by: str, bar
     queued = [(1, 1.0, 0, 1), (4, 7.0, 0, 7)]
     policy.admit(10.0, 2, 4, 100.0, queued, [2, 5], _anything, running_idx=[0, 8])
     assert client.requests[-1].bar == pytest.approx(bar)
-    assert "j8" not in [r.job_id for r in client.requests]
+    # Only pending_and_running_jobs_all asks for the gain of a running job that was never sized
+    assert ("j8" in [r.job_id for r in client.requests]) == (ceiling_set_by == "pending_and_running_jobs_all")
+
+
+def test_ceiling_set_by_pending_and_running_jobs_counts_running_jobs_the_policy_did_not_size() -> None:
+    client = _AlphaClient(_own_size)
+    specs = {i: _spec(float(i)) for i in (0, 1, 7, 8)}
+    policy = _policy(client, specs, ceiling_set_by="pending_and_running_jobs_all")
+    # Job 7 waits with 4 GPUs (gain 0.4) and job 8 runs with 5 (gain 0.5). The running job -1 is unknown.
+    queued = [(4, 7.0, 0, 7)]
+    policy.admit(10.0, 0, 4, 100.0, queued, [5, 1], _anything, running_idx=[8, -1])
+    assert [r.job_id for r in client.requests] == ["j7", "j8", "j0"]
+    assert client.requests[-1].bar == pytest.approx(0.5)
+    # Both gains are kept, so the next arrival does not ask again
+    policy.admit(10.0, 1, 4, 100.0, queued, [5, 1], _anything, running_idx=[8, -1])
+    assert len(client.requests) == 4
 
 
 def test_ceiling_set_by_rejects_other_values() -> None:
@@ -346,7 +368,7 @@ def test_schedule_resizes_every_trained_job_and_drops_none(policy: str) -> None:
         num_nodes=2,
         node_gpus=8,
         admission="alpha-fair-thr-resize",
-        admission_recommend=client.recommend,
+        admission_recommend=client.predict_duration,
         admission_policy_action_on="continuous",
     )
     rec = {r.job_id: r for r in result.jobs}
@@ -376,7 +398,7 @@ def test_schedule_bar_counts_a_queued_job_the_policy_did_not_size_by_default(pol
         num_nodes=2,
         node_gpus=8,
         admission="alpha-fair-thr-resize",
-        admission_recommend=client.recommend,
+        admission_recommend=client.predict_duration,
         admission_policy_action_on="continuous",
     )
     # c arrives at t=20: the service is asked for the gain of the queued b at its 4 GPUs, which sets c's bar
@@ -393,7 +415,7 @@ def test_schedule_without_queue_contention_keeps_every_job(policy: str) -> None:
         num_nodes=2,
         node_gpus=8,
         admission="alpha-fair-thr-resize",
-        admission_recommend=client.recommend,
+        admission_recommend=client.predict_duration,
     )
     # Three 4-GPU jobs fit in 16 GPUs, so no job waits and the trigger never turns on
     assert all(not r.resized and r.gpus == (2 if r.job_id == "d" else 4) for r in result.jobs)
@@ -409,7 +431,7 @@ def test_schedule_with_continuous_resizes_every_trained_job_without_queue_conten
         num_nodes=2,
         node_gpus=8,
         admission="alpha-fair-thr-resize",
-        admission_recommend=client.recommend,
+        admission_recommend=client.predict_duration,
         admission_policy_action_on="continuous",
     )
     # The same jobs as above, but no trigger is needed: every trained job gets 2 GPUs

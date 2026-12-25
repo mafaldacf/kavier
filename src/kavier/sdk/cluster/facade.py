@@ -168,8 +168,9 @@ class JobRecord:
     recommendation_used: bool = False  # resized jobs: True when the size came from the recommendation service
     recommendation_source: str = "none"  # "none" | "file" | "service" | "fallback"
     # "timeout" | "unavailable" | "service-error" | "invalid-answer"
-    # | "no-recommendation" (no duration from /duration)
-    # | "no-valid-size" (no size from /recommend, or none at or above the minimum GPUs in the oom-resize policies)
+    # | "no-recommendation" (no duration from /predictions/duration)
+    # | "no-valid-size" (no size from /policies/jain-fair, or none at or above the minimum GPUs in the oom-resize
+    #   policies)
     recommendation_fallback_reason: str = ""
     recommendation_linear_estimate: float | None = None  # the service's linear estimate (est_duration_linear_s)
     jain_index_before: float = 0.0  # resized jobs: weighted Jain index with the job at its original GPU count
@@ -178,7 +179,8 @@ class JobRecord:
     queue_job_gpus: list[tuple[str, int, float, int]] = field(default_factory=list)  # (job_id, GPUs, wait until admission, jobs overtaken) of the queued jobs (queue order, without this job; only with enable_queue_snapshots)
     new_throughput: float | None = None  # resized jobs: throughput (samples/s) of the new GPU count, when the service gave it
     min_gpus: int | None = None  # jobs an oom-resize policy sized: fewest GPUs to avoid OOM (None: unknown)
-    alpha: dict[str, Any] = field(default_factory=dict)  # jobs alpha-fair-thr-resize sized: the /alpha-size answer
+    # jobs alpha-fair-thr-resize sized: the /policies/alpha-fair answer
+    alpha: dict[str, Any] = field(default_factory=dict)
     halted_at_s: float = 0.0  # halted jobs: when the admission policy held the job back
     released_at_s: float = 0.0  # halted jobs: when the job was released to the queue (0 if never released)
     halted_by: str = ""  # halted jobs: the dominant starved category at the moment of the halt
@@ -439,7 +441,7 @@ def schedule(
     admission_allow_shrink: bool = True,
     admission_compute_weights_for_original_sizes: bool = False,
     admission_policy_action_on: str = "trigger",
-    admission_alpha_ceiling_set_by: str = "pending_jobs",
+    admission_alpha_ceiling_set_by: str = "pending_jobs_all",
     admission_max_shrink_factor: int | None = None,
     enable_queue_snapshots: bool = False,
     record_jain_trace: bool = True,
@@ -487,13 +489,14 @@ def schedule(
     (see :mod:`kavier.sdk.cluster.core.admission`). ``admission="jain-fair-hold"`` (alias ``"job-halt"``) sizes each job like
     jain-fair-thr-resize (asking ``admission_recommend`` if given) but never resizes it: a job whose size would change
     (grow or shrink) is held back, with its original size, until policy_action_enabled turns False again.
-    ``admission="jain-fair-thr-resize-v2"`` is jain-fair-thr-resize whose category weights are the queue time share
-    divided by the share of pending jobs the category holds, penalizing categories with many jobs in the queue.
-    ``admission="jain-fair-thr-resize-v2-square"`` divides by the squared share instead, penalizing them more strongly.
+    ``admission="jain-fair-thr-resize-count-penalty"`` is jain-fair-thr-resize whose category weights are the
+    queue time share divided by the share of pending jobs the category holds, penalizing categories with many jobs in
+    the queue. ``admission="jain-fair-thr-resize-count-penalty-square"`` divides by the squared share instead,
+    penalizing them more strongly.
     ``admission="jain-fair-oom-resize"`` is jain-fair-thr-resize where the service (``admission_recommend``, required)
     only gives the fewest GPUs a job needs to avoid OOM and the duration of the chosen size: the job gets the fairest
-    size at or above that minimum. ``admission="jain-fair-oom-resize-v2"`` is the same with the weights
-    of jain-fair-thr-resize-v2.
+    size at or above that minimum. ``admission="jain-fair-oom-resize-count-penalty"`` is the same with the weights
+    of jain-fair-thr-resize-count-penalty.
     ``admission_categories`` is an ordered ``{name: min_gpus}``
     mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is
     ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue time of a category's pending
@@ -501,11 +504,12 @@ def schedule(
     then stays on with epsilon-smoothed category weights. ``admission_policy_action_on="continuous"`` skips that
     trigger: the policy acts on every arriving job (not with ``jain-fair-hold``, whose held jobs would never be released).
     In the alpha-fair policies, ``admission_alpha_ceiling_set_by`` picks the jobs that set the bar: every queued job
-    with a known gain (``pending_jobs``, the default), the queued jobs they sized (``pending_jobs_resized_only``), or
-    the queued and running jobs they sized (``pending_and_running_jobs_resized_only``). For the fair-gpu
-    policies, a job may grow to ``admission_max_growth_factor`` times its GPUs and shrink to
-    1/``admission_max_shrink_factor`` of its GPUs, rounded up (-1 = no limit: the cluster capacity, or 1 GPU). There is
-    no OOM check. Its duration scales inversely (``new = old * old_gpus / new_gpus``, so +100% GPUs halves it).
+    with a known gain (``pending_jobs_all``, the default), the queued jobs they sized (``pending_jobs_resized``),
+    every queued and running job with a known gain (``pending_and_running_jobs_all``), or the queued and running
+    jobs they sized (``pending_and_running_jobs_resized``). For the fair-gpu policies, a job may grow to
+    ``admission_max_growth_factor`` times its GPUs and shrink to 1/``admission_max_shrink_factor`` of its GPUs,
+    rounded up (-1 = no limit: the cluster capacity, or 1 GPU). There is no OOM check.
+    Its duration scales inversely (``new = old * old_gpus / new_gpus``, so +100% GPUs halves it).
     ``JobRecord.gpus`` / ``runtime_s`` are
     the values actually run; ``resized`` / ``halted`` / ``orig_gpus`` / ``orig_duration_s`` / ``orig_category`` /
     ``category`` record the change.
@@ -626,12 +630,15 @@ def schedule(
     ]
 
     _wait_admissions = (Admission.JAIN_FAIR_THR_RESIZE, "jain-fair-thr-resize")
-    _perjobs_admissions = (Admission.JAIN_FAIR_THR_RESIZE_V2, "jain-fair-thr-resize-v2")
-    _perjobs_square_admissions = (Admission.JAIN_FAIR_THR_RESIZE_V2_SQUARE, "jain-fair-thr-resize-v2-square")
+    _count_penalty_admissions = (Admission.JAIN_FAIR_THR_RESIZE_COUNT_PENALTY, "jain-fair-thr-resize-count-penalty")
+    _count_penalty_square_admissions = (
+        Admission.JAIN_FAIR_THR_RESIZE_COUNT_PENALTY_SQUARE,
+        "jain-fair-thr-resize-count-penalty-square",
+    )
     _oom_floor_admissions = (Admission.JAIN_FAIR_OOM_RESIZE, "jain-fair-oom-resize")
-    _perjobs_oom_floor_admissions = (
-        Admission.JAIN_FAIR_OOM_RESIZE_V2,
-        "jain-fair-oom-resize-v2",
+    _count_penalty_oom_floor_admissions = (
+        Admission.JAIN_FAIR_OOM_RESIZE_COUNT_PENALTY,
+        "jain-fair-oom-resize-count-penalty",
     )
     _alpha_admissions = (Admission.ALPHA_FAIR_THR_RESIZE, "alpha-fair-thr-resize")
     _hold_admissions = (
@@ -644,46 +651,47 @@ def schedule(
     )
     _all_sizing_admissions = (
         *_wait_admissions,
-        *_perjobs_admissions,
-        *_perjobs_square_admissions,
+        *_count_penalty_admissions,
+        *_count_penalty_square_admissions,
         *_oom_floor_admissions,
-        *_perjobs_oom_floor_admissions,
+        *_count_penalty_oom_floor_admissions,
         *_alpha_admissions,
         *_hold_admissions,
     )
     if admission_recommend is not None and admission not in _all_sizing_admissions:
         raise ValueError(
-            f"admission_recommend needs admission='jain-fair-thr-resize' (or 'jain-fair-thr-resize-v2', "
-            f"'jain-fair-thr-resize-v2-square', 'jain-fair-oom-resize', 'jain-fair-oom-resize-v2', "
+            f"admission_recommend needs admission='jain-fair-thr-resize' (or 'jain-fair-thr-resize-count-penalty', "
+            f"'jain-fair-thr-resize-count-penalty-square', 'jain-fair-oom-resize', "
+            f"'jain-fair-oom-resize-count-penalty', "
             f"'alpha-fair-thr-resize', 'jain-fair-hold'), got {admission!r}"
         )
     if admission_recommend is None and admission in (
         *_oom_floor_admissions,
-        *_perjobs_oom_floor_admissions,
+        *_count_penalty_oom_floor_admissions,
         *_alpha_admissions,
     ):
         # without the service the policy cannot check OOM, so it would size jobs by fairness alone
         raise ValueError(f"admission={admission!r} needs admission_recommend (the recommendation service)")
     admission_policy: _admission.BaseAdmission | None = None
     if admission in _all_sizing_admissions:
-        if admission in _perjobs_admissions:
-            fair_gpu_class = _admission.AdmissionPolicyFairGPUJobCount
-        elif admission in _perjobs_square_admissions:
-            fair_gpu_class = _admission.AdmissionPolicyFairGPUJobCountSquare
+        if admission in _count_penalty_admissions:
+            fair_gpu_class = _admission.JainFairThrResizeCountPenalty
+        elif admission in _count_penalty_square_admissions:
+            fair_gpu_class = _admission.JainFairThrResizeCountPenaltySquare
         elif admission in _oom_floor_admissions:
-            fair_gpu_class = _admission.AdmissionPolicyFairGPUOOMOnly
-        elif admission in _perjobs_oom_floor_admissions:
-            fair_gpu_class = _admission.AdmissionPolicyFairGPUJobCountOOMOnly
+            fair_gpu_class = _admission.JainFairOomResize
+        elif admission in _count_penalty_oom_floor_admissions:
+            fair_gpu_class = _admission.JainFairOomResizeCountPenalty
         elif admission in _alpha_admissions:
-            fair_gpu_class = _admission.AdmissionPolicyAlphaFair
+            fair_gpu_class = _admission.AlphaFairThrResize
         elif admission in _hold_admissions:
-            fair_gpu_class = _admission.AdmissionPolicyHold
+            fair_gpu_class = _admission.JainFairHold
         else:
-            fair_gpu_class = _admission.AdmissionPolicyFairGPU
+            fair_gpu_class = _admission.JainFairThrResize
         # Only the alpha-fair policies take this argument
         alpha_kwargs = (
             {"ceiling_set_by": admission_alpha_ceiling_set_by}
-            if issubclass(fair_gpu_class, _admission.AdmissionPolicyAlphaFair)
+            if issubclass(fair_gpu_class, _admission.AlphaFairThrResize)
             else {}
         )
         admission_policy = fair_gpu_class(
@@ -707,7 +715,7 @@ def schedule(
             **alpha_kwargs,
         )
     else:  # no policy: a passive one that leaves every job unchanged and only records the Jain index
-        admission_policy = _admission.AdmissionPolicyObserve(
+        admission_policy = _admission.Observe(
             base_threshold_s=admission_base_threshold_s,
             categories=_admission.Categories.from_mapping(admission_categories)
             if admission_categories is not None
@@ -749,8 +757,8 @@ def schedule(
         )
 
     placed = {p.idx: p for p in placements}
-    resizes = admission_policy.resizes if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else {}
-    halts = admission_policy.halted_indices if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else set()
+    resizes = admission_policy.resizes if isinstance(admission_policy, _admission.ResizingPolicy) else {}
+    halts = admission_policy.halted_indices if isinstance(admission_policy, _admission.JainFairHold) else set()
     # Duration actually run: the admission policy may have rescaled it along with the GPU count.
     for job in norm:
         if job["index"] in resizes:
@@ -786,8 +794,8 @@ def schedule(
 
         # time held by the halt admission policy that falls inside [ready_s, start_s] (0 when not halted);
         # ``queue_time_s`` is the wait with that hold removed.
-        halted_at = admission_policy.halted_at_s.get(job["index"]) if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else None
-        released_at = admission_policy.released_at_s.get(job["index"]) if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else None
+        halted_at = admission_policy.halted_at_s.get(job["index"]) if isinstance(admission_policy, _admission.JainFairHold) else None
+        released_at = admission_policy.released_at_s.get(job["index"]) if isinstance(admission_policy, _admission.JainFairHold) else None
         admission_time_s = (
             max(0.0, min(released_at, start_s) - max(halted_at, ready_s))
             if halted_at is not None and released_at is not None
@@ -856,7 +864,7 @@ def schedule(
                 priority=job["priority"],
                 vc=job["vc"],
                 resized=resize is not None,
-                resize_skipped=isinstance(admission_policy, _admission.AdmissionPolicyFairGPU)
+                resize_skipped=isinstance(admission_policy, _admission.ResizingPolicy)
                 and job["index"] in admission_policy.resize_skipped,
                 halted=job["index"] in halts,
                 orig_gpus=orig_gpus,
@@ -864,28 +872,28 @@ def schedule(
                 orig_nodes=job["nodes"],
                 orig_category=categories.name(orig_gpus) if categories else "",
                 category=categories.name(gpus) if categories else "",
-                target_gpu=admission_policy.best_gpus.get(job["index"], 0) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else 0,
-                target_nodes=admission_policy.best_nodes.get(job["index"], 0) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else 0,
-                capped_reason=admission_policy.capped_reasons.get(job["index"], "") if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else "",
-                recommendation_used=isinstance(admission_policy, _admission.AdmissionPolicyFairGPU)
+                target_gpu=admission_policy.best_gpus.get(job["index"], 0) if isinstance(admission_policy, _admission.ResizingPolicy) else 0,
+                target_nodes=admission_policy.best_nodes.get(job["index"], 0) if isinstance(admission_policy, _admission.ResizingPolicy) else 0,
+                capped_reason=admission_policy.capped_reasons.get(job["index"], "") if isinstance(admission_policy, _admission.ResizingPolicy) else "",
+                recommendation_used=isinstance(admission_policy, _admission.ResizingPolicy)
                 and job["index"] in admission_policy.recommendation_used,
-                recommendation_source=admission_policy.recommendation_source.get(job["index"], "none") if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else "none",
-                recommendation_fallback_reason=admission_policy.recommendation_fallback_reason.get(job["index"], "") if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else "",
-                recommendation_linear_estimate=admission_policy.recommendation_linear_estimates.get(job["index"]) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else None,
+                recommendation_source=admission_policy.recommendation_source.get(job["index"], "none") if isinstance(admission_policy, _admission.ResizingPolicy) else "none",
+                recommendation_fallback_reason=admission_policy.recommendation_fallback_reason.get(job["index"], "") if isinstance(admission_policy, _admission.ResizingPolicy) else "",
+                recommendation_linear_estimate=admission_policy.recommendation_linear_estimates.get(job["index"]) if isinstance(admission_policy, _admission.ResizingPolicy) else None,
 
-                jain_index_before=admission_policy.jain_index_before.get(job["index"], 0.0) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else 0.0,
-                jain_index=admission_policy.jain_index.get(job["index"], 0.0) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else 0.0,
-                jain_weights=dict(admission_policy.jain_weights.get(job["index"], {})) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else {},
-                queue_job_gpus=list(admission_policy.queue_job_gpus.get(job["index"], [])) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else [],
-                new_throughput=admission_policy.new_throughput.get(job["index"]) if isinstance(admission_policy, _admission.AdmissionPolicyFairGPU) else None,
+                jain_index_before=admission_policy.jain_index_before.get(job["index"], 0.0) if isinstance(admission_policy, _admission.ResizingPolicy) else 0.0,
+                jain_index=admission_policy.jain_index.get(job["index"], 0.0) if isinstance(admission_policy, _admission.ResizingPolicy) else 0.0,
+                jain_weights=dict(admission_policy.jain_weights.get(job["index"], {})) if isinstance(admission_policy, _admission.ResizingPolicy) else {},
+                queue_job_gpus=list(admission_policy.queue_job_gpus.get(job["index"], [])) if isinstance(admission_policy, _admission.ResizingPolicy) else [],
+                new_throughput=admission_policy.new_throughput.get(job["index"]) if isinstance(admission_policy, _admission.ResizingPolicy) else None,
                 min_gpus=(
                     admission_policy.min_gpus.get(job["index"])
-                    if isinstance(admission_policy, _admission.AdmissionPolicyFairGPUOOMOnly) else None
+                    if isinstance(admission_policy, _admission.JainFairOomResize) else None
                 ),
                 alpha=dict(getattr(admission_policy, "alpha_details", {}).get(job["index"], {})),
-                halted_at_s=admission_policy.halted_at_s.get(job["index"], 0.0) if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else 0.0,
-                released_at_s=admission_policy.released_at_s.get(job["index"], 0.0) if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else 0.0,
-                halted_by=admission_policy.halted_by.get(job["index"], "") if isinstance(admission_policy, _admission.AdmissionPolicyJobHalt) else "",
+                halted_at_s=admission_policy.halted_at_s.get(job["index"], 0.0) if isinstance(admission_policy, _admission.JainFairHold) else 0.0,
+                released_at_s=admission_policy.released_at_s.get(job["index"], 0.0) if isinstance(admission_policy, _admission.JainFairHold) else 0.0,
+                halted_by=admission_policy.halted_by.get(job["index"], "") if isinstance(admission_policy, _admission.JainFairHold) else "",
             )
         )
 

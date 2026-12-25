@@ -19,8 +19,7 @@ import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
-from kavier.sdk.cluster.core.admission import BaseAdmission
-from kavier.sdk.cluster.core.admission.base import resized_nodes
+from kavier.sdk.cluster.core.admission import BaseAdmission, resized_nodes
 from kavier.sdk.cluster.vocab import Oversized
 
 # Tuning switch for ``Placement.fairshare_delay_s`` (see :class:`Placement`). Fair-share delay is the

@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from kavier.sdk.cluster.core.recommender import (
+from kavier.sdk.cluster.core.admission.recommender import (
     MAX_BODY_BYTES,
     Recommendation,
     RecommendationClient,
@@ -54,11 +54,11 @@ class _FakeServiceHandler(BaseHTTPRequestHandler):
 
         if self.path == "/redirect":
             self.send_response(302)
-            self.send_header("Location", "/duration")
+            self.send_header("Location", "/predictions/duration")
             self.end_headers()
             return
 
-        if self.path == "/duration":
+        if self.path == "/predictions/duration":
             content_length = int(self.headers.get("Content-Length", 0))
             req_body = self.rfile.read(content_length)
             try:
@@ -217,7 +217,7 @@ def test_check_service_invalid_body(fake_service) -> None:
 def test_successful_recommendation(fake_service) -> None:
     client = RecommendationClient(fake_service.url)
     req = _valid_request()
-    rec = client.recommend(req)
+    rec = client.predict_duration(req)
 
     assert rec == Recommendation(
         gpus=32,
@@ -250,17 +250,17 @@ def test_successful_recommendation(fake_service) -> None:
 
 def test_training_time_seconds_sent_in_output(fake_service) -> None:
     client = RecommendationClient(fake_service.url)
-    client.recommend(_valid_request(training_time_s=31030.25856))
+    client.predict_duration(_valid_request(training_time_s=31030.25856))
     output = fake_service.received_requests[0][0]["output"]
     assert output == {"train_runtime": 3993.77, "duration_s": 31202.0, "training_time_seconds": 31030.25856}
 
 
 def test_throughputs_sent_when_set(fake_service) -> None:
     client = RecommendationClient(fake_service.url)
-    client.recommend(dataclasses.replace(_valid_request(), new_throughput=56.5, orig_throughput=20.0))
+    client.predict_duration(dataclasses.replace(_valid_request(), new_throughput=56.5, orig_throughput=20.0))
     payload = fake_service.received_requests[0][0]
     assert (payload["new_throughput"], payload["orig_throughput"]) == (56.5, 20.0)
-    client.recommend(_valid_request())
+    client.predict_duration(_valid_request())
     assert "new_throughput" not in fake_service.received_requests[1][0]
     assert "orig_throughput" not in fake_service.received_requests[1][0]
 
@@ -274,7 +274,7 @@ def test_optional_per_device_batch_size_omitted_when_none(fake_service) -> None:
         "batch_size": 8,
     }
     req = _valid_request(training=training)
-    client.recommend(req)
+    client.predict_duration(req)
     payload = fake_service.received_requests[0][0]
     assert "per_device_batch_size" not in payload["training"]
 
@@ -290,7 +290,7 @@ def test_null_train_runtime_s(fake_service) -> None:
         "est_duration_s": None,
         "est_duration_linear_s": None,
     }
-    rec = client.recommend(req)
+    rec = client.predict_duration(req)
     assert rec.duration_s is None
     payload = fake_service.received_requests[0][0]
     assert payload["output"]["train_runtime"] is None
@@ -303,13 +303,13 @@ def test_recommended_false_returns_none_in_both_modes(fake_service) -> None:
     }
     # fail mode
     client_fail = RecommendationClient(fake_service.url, on_error="fail")
-    assert client_fail.recommend(_valid_request()) is None
+    assert client_fail.predict_duration(_valid_request()) is None
     assert client_fail.no_recommendation_count == 1
     assert client_fail.last_fallback_reason == "no-recommendation"
 
     # fallback mode
     client_fallback = RecommendationClient(fake_service.url, on_error="fallback")
-    assert client_fallback.recommend(_valid_request()) is None
+    assert client_fallback.predict_duration(_valid_request()) is None
     assert client_fallback.no_recommendation_count == 1
     assert client_fallback.last_fallback_reason == "no-recommendation"
 
@@ -324,7 +324,7 @@ def test_http_400_always_aborts_with_service_error(fake_service) -> None:
     for on_error in ("fail", "fallback"):
         client = RecommendationClient(fake_service.url, on_error=on_error)  # type: ignore[arg-type]
         with pytest.raises(RuntimeError, match="invalid request: unknown model"):
-            client.recommend(_valid_request())
+            client.predict_duration(_valid_request())
 
 
 def test_http_404_always_aborts(fake_service) -> None:
@@ -334,7 +334,7 @@ def test_http_404_always_aborts(fake_service) -> None:
     for on_error in ("fail", "fallback"):
         client = RecommendationClient(fake_service.url, on_error=on_error)  # type: ignore[arg-type]
         with pytest.raises(RuntimeError, match="HTTP 404"):
-            client.recommend(_valid_request())
+            client.predict_duration(_valid_request())
 
 
 def test_http_500_service_error(fake_service) -> None:
@@ -343,10 +343,10 @@ def test_http_500_service_error(fake_service) -> None:
 
     client_fail = RecommendationClient(fake_service.url, on_error="fail")
     with pytest.raises(RuntimeError, match="service-error"):
-        client_fail.recommend(_valid_request())
+        client_fail.predict_duration(_valid_request())
 
     client_fallback = RecommendationClient(fake_service.url, on_error="fallback")
-    assert client_fallback.recommend(_valid_request()) is None
+    assert client_fallback.predict_duration(_valid_request()) is None
     assert client_fallback.fallbacks["service-error"] == 1
     assert client_fallback.last_fallback_reason == "service-error"
 
@@ -356,10 +356,10 @@ def test_timeout_error(fake_service) -> None:
 
     client_fail = RecommendationClient(fake_service.url, timeout_s=0.1, on_error="fail")
     with pytest.raises(RuntimeError, match="timeout"):
-        client_fail.recommend(_valid_request())
+        client_fail.predict_duration(_valid_request())
 
     client_fallback = RecommendationClient(fake_service.url, timeout_s=0.1, on_error="fallback")
-    assert client_fallback.recommend(_valid_request()) is None
+    assert client_fallback.predict_duration(_valid_request()) is None
     assert client_fallback.fallbacks["timeout"] == 1
     assert client_fallback.last_fallback_reason == "timeout"
 
@@ -368,10 +368,10 @@ def test_connection_unavailable() -> None:
     # Port 1 is not open
     client_fail = RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fail")
     with pytest.raises(RuntimeError, match="unavailable"):
-        client_fail.recommend(_valid_request())
+        client_fail.predict_duration(_valid_request())
 
     client_fallback = RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fallback")
-    assert client_fallback.recommend(_valid_request()) is None
+    assert client_fallback.predict_duration(_valid_request()) is None
     assert client_fallback.fallbacks["unavailable"] == 1
     assert client_fallback.last_fallback_reason == "unavailable"
 
@@ -395,10 +395,10 @@ def test_invalid_answer_handling(fake_service, bad_body) -> None:
 
     client_fail = RecommendationClient(fake_service.url, on_error="fail")
     with pytest.raises(RuntimeError, match="invalid-answer"):
-        client_fail.recommend(_valid_request())
+        client_fail.predict_duration(_valid_request())
 
     client_fallback = RecommendationClient(fake_service.url, on_error="fallback")
-    assert client_fallback.recommend(_valid_request()) is None
+    assert client_fallback.predict_duration(_valid_request()) is None
     assert client_fallback.fallbacks["invalid-answer"] == 1
     assert client_fallback.last_fallback_reason == "invalid-answer"
 
@@ -408,10 +408,10 @@ def test_oversized_response_body(fake_service) -> None:
 
     client_fail = RecommendationClient(fake_service.url, on_error="fail")
     with pytest.raises(RuntimeError, match="invalid-answer"):
-        client_fail.recommend(_valid_request())
+        client_fail.predict_duration(_valid_request())
 
     client_fallback = RecommendationClient(fake_service.url, on_error="fallback")
-    assert client_fallback.recommend(_valid_request()) is None
+    assert client_fallback.predict_duration(_valid_request()) is None
     assert client_fallback.fallbacks["invalid-answer"] == 1
 
 
@@ -450,7 +450,7 @@ def test_missing_required_request_field_aborts(fake_service, kw, missing_field) 
     for on_error in ("fail", "fallback"):
         client = RecommendationClient(fake_service.url, on_error=on_error)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match=missing_field):
-            client.recommend(req)
+            client.predict_duration(req)
 
     # Confirm no request was sent over HTTP
     assert len(fake_service.received_requests) == 0
@@ -467,15 +467,15 @@ def test_client_init_validation_of_selection_options() -> None:
 
 
 def test_duration_request_carries_the_scheduling_policy_only_when_set(fake_service) -> None:
-    RecommendationClient(fake_service.url).recommend(_valid_request())
-    RecommendationClient(fake_service.url, scheduling_policy="backfill").recommend(_valid_request())
+    RecommendationClient(fake_service.url).predict_duration(_valid_request())
+    RecommendationClient(fake_service.url, scheduling_policy="backfill").predict_duration(_valid_request())
     plain, with_policy = (body for body, _ in fake_service.received_requests)
     assert "scheduling_policy" not in plain
     assert with_policy["scheduling_policy"] == "backfill"
 
 
 def test_recommend_request_carries_rule_efficiency_floor_and_scheduling_policy_only_when_set(monkeypatch) -> None:
-    from kavier.sdk.cluster.core.recommender import CandidatesRequest
+    from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
 
     request = CandidatesRequest(
         job_id="a.yaml",
@@ -488,7 +488,7 @@ def test_recommend_request_carries_rule_efficiency_floor_and_scheduling_policy_o
 
     def run(client: RecommendationClient) -> dict[str, Any]:
         monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: sent.append(payload) or {"recommended": False})
-        client.best_candidate(request)
+        client.recommend_jain_fair(request)
         return sent[-1]
 
     plain = run(RecommendationClient("http://127.0.0.1:8765"))
@@ -505,7 +505,7 @@ def test_recommend_request_carries_rule_efficiency_floor_and_scheduling_policy_o
 
 
 def test_best_candidate_reads_the_original_throughput_and_reports_no_valid_size(monkeypatch) -> None:
-    from kavier.sdk.cluster.core.recommender import CandidatesRequest
+    from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
 
     request = CandidatesRequest(
         job_id="a.yaml",
@@ -521,13 +521,13 @@ def test_best_candidate_reads_the_original_throughput_and_reports_no_valid_size(
         monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: body)
 
     answers({**answer, "orig_throughput": 18.0})
-    assert client.best_candidate(request).orig_throughput == 18.0
+    assert client.recommend_jain_fair(request).orig_throughput == 18.0
     answers({**answer, "orig_throughput": None})
-    assert client.best_candidate(request).orig_throughput is None
+    assert client.recommend_jain_fair(request).orig_throughput is None
     answers(answer)  # an older service without the field
-    assert client.best_candidate(request).orig_throughput is None
+    assert client.recommend_jain_fair(request).orig_throughput is None
     answers({"recommended": False})
-    assert client.best_candidate(request) is None
+    assert client.recommend_jain_fair(request) is None
     assert client.last_fallback_reason == "no-valid-size"
     assert client.no_recommendation_count == 1
 
@@ -535,7 +535,7 @@ def test_best_candidate_reads_the_original_throughput_and_reports_no_valid_size(
 @pytest.mark.parametrize("record", [True, False])
 def test_selections_are_kept_only_when_recorded(monkeypatch, record: bool) -> None:
     # Only the details JSON reads the selections, so they are not kept without it
-    from kavier.sdk.cluster.core.recommender import CandidatesRequest
+    from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
 
     request = CandidatesRequest(
         job_id="a.yaml",
@@ -547,12 +547,12 @@ def test_selections_are_kept_only_when_recorded(monkeypatch, record: bool) -> No
     client = RecommendationClient("http://127.0.0.1:8765", record_selections=record)
     answer = {"recommended": True, "gpus": 1, "nodes": 1, "throughput": 10.0, "jain_index": 0.5, "throughput_gain": 0.0}
     monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: answer)
-    assert client.best_candidate(request).gpus == 1  # the answer is the same either way
+    assert client.recommend_jain_fair(request).gpus == 1  # the answer is the same either way
     assert list(client.selections) == (["a.yaml"] if record else [])
 
 
 def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) -> None:
-    from kavier.sdk.cluster.core.recommender import CandidatesRequest
+    from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
 
     request = CandidatesRequest(
         job_id="a.yaml",
@@ -565,7 +565,7 @@ def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) ->
 
     def run(client: RecommendationClient) -> dict[str, Any]:
         monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: sent.append(payload) or {"recommended": False})
-        client.best_candidate(request)
+        client.recommend_jain_fair(request)
         return sent[-1]
 
     assert "flags" not in run(RecommendationClient("http://127.0.0.1:8765"))
@@ -576,18 +576,18 @@ def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) ->
 
 
 
-# ---------------------------------------------------------------- POST /min-gpus (jain-fair-oom-resize)
+# ---------------------------------------------------------------- POST /predictions/min-gpus (jain-fair-oom-resize)
 
 
 def _min_gpus_request(**training: Any):  # noqa: ANN202
-    from kavier.sdk.cluster.core.recommender import MinGpusRequest
+    from kavier.sdk.cluster.core.admission.recommender import MinGpusRequest
 
     fields = {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 8, "per_device_batch_size": 1}
     return MinGpusRequest(job_id="a.yaml", training={**fields, **training})
 
 
 def test_min_gpus_sends_the_job_and_reads_the_minimum_or_no_answer(monkeypatch) -> None:
-    from kavier.sdk.cluster.core.recommender import MinGpus
+    from kavier.sdk.cluster.core.admission.recommender import MinGpus
 
     client = RecommendationClient("http://127.0.0.1:8765")
     sent: list[tuple[str, dict[str, Any]]] = []
@@ -596,12 +596,12 @@ def test_min_gpus_sends_the_job_and_reads_the_minimum_or_no_answer(monkeypatch) 
         monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: sent.append((path, payload)) or body)
 
     answers({"job_id": "a.yaml", "recommended": True, "min_gpus": 4})
-    assert client.min_gpus(_min_gpus_request()) == MinGpus(4)
-    assert sent[-1] == ("/min-gpus", {
+    assert client.predict_min_gpus(_min_gpus_request()) == MinGpus(4)
+    assert sent[-1] == ("/predictions/min-gpus", {
         "job_id": "a.yaml", "training": {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 8},
     })
     answers({"job_id": "a.yaml", "recommended": False, "min_gpus": None})
-    assert client.min_gpus(_min_gpus_request()) == MinGpus(None)
+    assert client.predict_min_gpus(_min_gpus_request()) == MinGpus(None)
     assert (client.answered_count, client.no_recommendation_count) == (1, 1)
 
 
@@ -613,9 +613,9 @@ def test_min_gpus_invalid_answer(monkeypatch, body: Any) -> None:
         monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: body)
         if on_error == "fail":
             with pytest.raises(RuntimeError, match="invalid-answer"):
-                client.min_gpus(_min_gpus_request())
+                client.predict_min_gpus(_min_gpus_request())
         else:
-            assert client.min_gpus(_min_gpus_request()) is None
+            assert client.predict_min_gpus(_min_gpus_request()) is None
             assert client.fallbacks["invalid-answer"] == 1 and client.last_fallback_reason == "invalid-answer"
 
 
@@ -623,22 +623,22 @@ def test_min_gpus_missing_training_field_aborts_before_any_request(monkeypatch) 
     client = RecommendationClient("http://127.0.0.1:8765")
     monkeypatch.setattr(client, "_post_json", lambda *args: pytest.fail("no request expected"))
     with pytest.raises(ValueError, match="training.batch_size"):
-        client.min_gpus(_min_gpus_request(batch_size=None))
+        client.predict_min_gpus(_min_gpus_request(batch_size=None))
 
 
 def test_min_gpus_unreachable_service() -> None:
     with pytest.raises(RuntimeError, match="unavailable"):
-        RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fail").min_gpus(_min_gpus_request())
+        RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fail").predict_min_gpus(_min_gpus_request())
     client = RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fallback")
-    assert client.min_gpus(_min_gpus_request()) is None
+    assert client.predict_min_gpus(_min_gpus_request()) is None
     assert client.last_fallback_reason == "unavailable"
 
 
-# ---------------------------------------------------------------- POST /alpha-size (alpha-fair-thr-resize)
+# ---------------------------------------------------------------- POST /policies/alpha-fair (alpha-fair-thr-resize)
 
 
 def _alpha_size_request(**training: Any):  # noqa: ANN202
-    from kavier.sdk.cluster.core.recommender import AlphaSizeRequest
+    from kavier.sdk.cluster.core.admission.recommender import AlphaSizeRequest
 
     fields = {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 8}
     return AlphaSizeRequest(
@@ -649,7 +649,7 @@ def _alpha_size_request(**training: Any):  # noqa: ANN202
 
 
 def test_alpha_size_sends_the_state_and_reads_the_size_or_no_answer(monkeypatch) -> None:
-    from kavier.sdk.cluster.core.recommender import AlphaSize
+    from kavier.sdk.cluster.core.admission.recommender import AlphaSize
 
     client = RecommendationClient("http://127.0.0.1:8765", flags=["--alpha-threshold", "0.7"], scheduling_policy="fcfs")
     sent: list[tuple[str, dict[str, Any]]] = []
@@ -659,8 +659,8 @@ def test_alpha_size_sends_the_state_and_reads_the_size_or_no_answer(monkeypatch)
 
     body = {"job_id": "a.yaml", "recommended": True, "gpus": 6, "gain": 0.2, "throughput": 30, "orig_throughput": 20.0}
     answers(body)
-    assert client.alpha_size(_alpha_size_request()) == AlphaSize(6, 0.2, 30.0, 20.0, body)
-    assert sent[-1] == ("/alpha-size", {
+    assert client.recommend_alpha_fair(_alpha_size_request()) == AlphaSize(6, 0.2, 30.0, 20.0, body)
+    assert sent[-1] == ("/policies/alpha-fair", {
         "job_id": "a.yaml", "training": {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 8},
         "orig_gpus": 4, "candidate_gpus": [1, 2, 4, 8], "max_nodes": 2, "free_gpus": 12, "bar": 0.25, "now_s": 30.0,
         "trace_start_s": 0.0,
@@ -668,9 +668,9 @@ def test_alpha_size_sends_the_state_and_reads_the_size_or_no_answer(monkeypatch)
         "scheduling_policy": "fcfs",
     })
     answers({"job_id": "a.yaml", "recommended": True, "gpus": 6, "gain": None, "throughput": None})
-    assert client.alpha_size(_alpha_size_request()).gain is None  # unknown values stay None
+    assert client.recommend_alpha_fair(_alpha_size_request()).gain is None  # unknown values stay None
     answers({"job_id": "a.yaml", "recommended": False, "gpus": None})
-    assert client.alpha_size(_alpha_size_request()).gpus is None
+    assert client.recommend_alpha_fair(_alpha_size_request()).gpus is None
     assert (client.answered_count, client.no_recommendation_count) == (2, 1)
 
 
@@ -684,9 +684,9 @@ def test_alpha_size_invalid_answer(monkeypatch, body: Any) -> None:
         monkeypatch.setattr(client, "_post_json", lambda path, payload, job_id: body)
         if on_error == "fail":
             with pytest.raises(RuntimeError, match="invalid-answer"):
-                client.alpha_size(_alpha_size_request())
+                client.recommend_alpha_fair(_alpha_size_request())
         else:
-            assert client.alpha_size(_alpha_size_request()) is None
+            assert client.recommend_alpha_fair(_alpha_size_request()) is None
             assert client.fallbacks["invalid-answer"] == 1 and client.last_fallback_reason == "invalid-answer"
 
 
@@ -694,4 +694,4 @@ def test_alpha_size_missing_training_field_aborts_before_any_request(monkeypatch
     client = RecommendationClient("http://127.0.0.1:8765")
     monkeypatch.setattr(client, "_post_json", lambda *args: pytest.fail("no request expected"))
     with pytest.raises(ValueError, match="training.batch_size"):
-        client.alpha_size(_alpha_size_request(batch_size=None))
+        client.recommend_alpha_fair(_alpha_size_request(batch_size=None))

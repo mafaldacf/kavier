@@ -20,25 +20,23 @@ from kavier.sdk.cluster import schedule
 from kavier.sdk.cluster.core import admission as admission_module
 from kavier.sdk.cluster.core import engine
 from kavier.sdk.cluster.core.admission import base as _admission_base
-from kavier.sdk.cluster.core.admission import fair_gpu as _admission_fair_gpu
+from kavier.sdk.cluster.core.admission import fairness as _admission_fairness
 from kavier.sdk.cluster.core.admission import (
     DEFAULT_CATEGORIES,
     DEFAULT_OVERTAKEN,
-    AdmissionPolicyFairGPU,
-    AdmissionPolicyFairGPUJobCount,
-    AdmissionPolicyFairGPUJobCountOOMOnly,
-    AdmissionPolicyFairGPUOOMOnly,
-    AdmissionPolicyHold,
-    AdmissionPolicyJobHalt,
-    AdmissionPolicyFairGPU,
     Categories,
-    FairGPUAdmission,
-    HoldAdmission,
+    JainFairHold,
+    JainFairOomResize,
+    JainFairOomResizeCountPenalty,
+    JainFairThrResize,
+    JainFairThrResizeCountPenalty,
     Resize,
     p90,
     weighted_jain,
     weighted_jain_per_job,
 )
+from kavier.sdk.cluster.core.admission.policies import resizing as _resizing
+from kavier.sdk.cluster.core.admission.recommender.training import TRAINING_FIELDS
 
 POLICIES = ["distributed-fcfs", "distributed-backfill", "consolidated-fcfs", "consolidated-backfill"]
 SML = Categories.from_mapping({"S": 1, "M": 9, "L": 17})  # 3 categories keep the hand maths short
@@ -55,7 +53,7 @@ def _pin_policy_constants(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_admission_base, "DEFAULT_MAX_GROWTH_FACTOR", 2)
     monkeypatch.setattr(_admission_base, "DEFAULT_DOMINANT_SHARE", 0.5)
     monkeypatch.setattr(_admission_base, "DEFAULT_OVERTAKEN", 0)
-    monkeypatch.setattr(_admission_fair_gpu, "DEFAULT_MAX_GROWTH_FACTOR", 2)
+    monkeypatch.setattr(_resizing, "DEFAULT_MAX_GROWTH_FACTOR", 2)
 
 
 def _anything(_g: int) -> bool:
@@ -175,18 +173,18 @@ def test_jain_from_the_queue_part_is_the_same_float_as_one_list_of_all_shares() 
         pending = [  # tuples and plain ints, CPU-only jobs (0 GPUs) included
             rng.choice([rng.randint(0, 40), (rng.randint(0, 40), 0.0)]) for _ in range(rng.randint(0, 200))
         ]
-        queue = _admission_base.queue_shares(pending, weights, SML)
+        queue = _admission_fairness.queue_shares(pending, weights, SML)
         for gpus in (0, 1, 2, 3, 8, 16, 32, 64):
             expected = _jain_per_job_in_one_list(pending, gpus, weights, SML)
             assert weighted_jain_per_job(pending, gpus, weights, SML) == expected
-            assert _admission_base.jain_with_candidate(queue, gpus, weights, SML) == expected
+            assert _admission_fairness.jain_with_candidate(queue, gpus, weights, SML) == expected
 
 
 # ---------------------------------------------------------------- weights
 
 
 def test_dormant_until_threshold_crossed() -> None:
-    policy = AdmissionPolicyFairGPU(
+    policy = JainFairThrResize(
         base_threshold_s=100.0, categories=SML, cluster_capacity_gpus=1 << 20, job_specs=_TRACE_SPECS
     )
     pending = [(16, 0.0)]  # one M job (9-16 GPUs -> threshold 16 * 100) submitted at t=0
@@ -199,12 +197,12 @@ def test_dormant_until_threshold_crossed() -> None:
 
 def test_threshold_grows_with_the_category_upper_gpu_bound() -> None:
     # default categories: XS 1-2, S 3-8, M 9-16, L 17-32, XL > 32
-    policy = AdmissionPolicyFairGPU(base_threshold_s=10.0, job_specs=_TRACE_SPECS)
+    policy = JainFairThrResize(base_threshold_s=10.0, job_specs=_TRACE_SPECS)
     assert [policy.threshold_s(i) for i in range(5)] == [20.0, 80.0, 160.0, 320.0, 640.0]
 
 
 def test_weights_are_epsilon_smoothed() -> None:
-    policy = AdmissionPolicyFairGPU(base_threshold_s=10.0, categories=SML, job_specs=_TRACE_SPECS)
+    policy = JainFairThrResize(base_threshold_s=10.0, categories=SML, job_specs=_TRACE_SPECS)
     # S job waited 100 s, M job 300 s, L job 600 s; the same epsilon (base_threshold_s = 10) for every category
     # Smoothed: S = 100+10=110, M = 300+10=310, L = 600+10=610; sum = 1030
     # Weights = [110/1030, 310/1030, 610/1030]
@@ -216,7 +214,7 @@ def test_weights_are_epsilon_smoothed() -> None:
 
 def test_category_without_waiting_jobs_gets_positive_smoothed_weight() -> None:
     # default 5 categories: XS, S, M, L, XL
-    policy = AdmissionPolicyFairGPU(base_threshold_s=10.0, job_specs=_TRACE_SPECS)
+    policy = JainFairThrResize(base_threshold_s=10.0, job_specs=_TRACE_SPECS)
     policy.check_hol_blocking(100.0, [(4, 0.0)])  # only an S job waits (wait 100 s)
     # epsilon = base_threshold_s = 10 for every category; S smoothed = 100+10 = 110, others = 10; sum = 150
     # All weights remain strictly positive
@@ -225,7 +223,7 @@ def test_category_without_waiting_jobs_gets_positive_smoothed_weight() -> None:
 
 
 def test_weights_refresh_at_every_call() -> None:
-    policy = AdmissionPolicyFairGPU(base_threshold_s=10.0, categories=SML, job_specs=_TRACE_SPECS)
+    policy = JainFairThrResize(base_threshold_s=10.0, categories=SML, job_specs=_TRACE_SPECS)
     policy.check_hol_blocking(100.0, [(4, 0.0)])  # S waits 100 s
     assert policy.weights == pytest.approx([110 / 130, 10 / 130, 10 / 130])
     policy.check_hol_blocking(101.0, [(24, 0.0)])  # L waits 101 s
@@ -235,8 +233,8 @@ def test_weights_refresh_at_every_call() -> None:
 # ---------------------------------------------------------------- re-sizing
 
 
-def _on(weights: list[float], categories: Categories = SML) -> AdmissionPolicyFairGPU:
-    policy = AdmissionPolicyFairGPU(categories=categories, cluster_capacity_gpus=1 << 20, job_specs=_TRACE_SPECS)
+def _on(weights: list[float], categories: Categories = SML) -> JainFairThrResize:
+    policy = JainFairThrResize(categories=categories, cluster_capacity_gpus=1 << 20, job_specs=_TRACE_SPECS)
     policy.policy_action_enabled = True
     policy.weights = weights
     policy.check_starvation = lambda *args, **kwargs: None  # type: ignore[method-assign]
@@ -306,7 +304,7 @@ def test_shrink_limit_keeps_a_share_of_the_request() -> None:
     [(True, -1, 32, 1), (True, 4, 32, 8), (True, 4, 12, 3), (True, 4, 2, 1), (True, 1, 32, 32), (False, 4, 32, 32)],
 )
 def test_shrink_floor(allow_shrink: bool, factor: int, gpus: int, floor: int) -> None:
-    policy = AdmissionPolicyFairGPU(
+    policy = JainFairThrResize(
         categories=SML, cluster_capacity_gpus=64, job_specs=_TRACE_SPECS, allow_shrink=allow_shrink,
         max_shrink_factor=factor,
     )
@@ -316,7 +314,7 @@ def test_shrink_floor(allow_shrink: bool, factor: int, gpus: int, floor: int) ->
 @pytest.mark.parametrize("factor", [0, -2])
 def test_shrink_factor_must_be_minus_one_or_at_least_one(factor: int) -> None:
     with pytest.raises(ValueError, match="max_shrink_factor"):
-        AdmissionPolicyFairGPU(
+        JainFairThrResize(
             categories=SML, cluster_capacity_gpus=64, job_specs=_TRACE_SPECS, max_shrink_factor=factor
         )
 
@@ -337,13 +335,13 @@ def test_unchanged_job_is_not_recorded() -> None:
 
 def test_invalid_parameters() -> None:
     with pytest.raises(ValueError, match="base_threshold_s"):
-        AdmissionPolicyFairGPU(base_threshold_s=0)
+        JainFairThrResize(base_threshold_s=0)
     with pytest.raises(ValueError, match="base_threshold_s"):
-        AdmissionPolicyJobHalt(base_threshold_s=0)
+        JainFairHold(base_threshold_s=0)
 
 
 def test_queue_snapshot_includes_job_id_hash() -> None:
-    policy = AdmissionPolicyFairGPU(
+    policy = JainFairThrResize(
         categories=SML,
         job_specs={
             10: {"job_id": "job-hash-123", "gpus": 8},
@@ -360,7 +358,7 @@ def test_queue_snapshot_includes_job_id_hash() -> None:
 
 
 def test_queue_snapshot_under_fcfs_counts_hol_blocked_jobs() -> None:
-    policy = AdmissionPolicyFairGPU(categories=SML, job_specs=_TRACE_SPECS)
+    policy = JainFairThrResize(categories=SML, job_specs=_TRACE_SPECS)
     pending = [(8, 10.0, 0, 10), (16, 20.0, 0, 20), (4, 30.0, 0, 30)]
     snapshot = policy._queue_snapshot(100.0, pending, is_backfill=False)
     assert [entry[3] for entry in snapshot] == [2, 1, 0]  # jobs queued behind each one
@@ -369,7 +367,7 @@ def test_queue_snapshot_under_fcfs_counts_hol_blocked_jobs() -> None:
 
 
 def test_halt_admission_dormant_and_tracking() -> None:
-    policy = AdmissionPolicyHold(
+    policy = JainFairHold(
         base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=64, job_specs=_TRACE_SPECS
     )
     assert not policy.should_halt(2, 4)  # dormant: nothing is held before the starvation check
@@ -622,7 +620,7 @@ def test_vc_quota_bounds_resized_jobs(policy: str) -> None:
     assert not result.dropped
 
 
-@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-thr-resize-v2"])
+@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty"])
 @pytest.mark.parametrize("vc_queues", [False, True])
 @pytest.mark.parametrize("policy", POLICIES)
 def test_resized_job_stays_within_its_vc_quota(policy: str, vc_queues: bool, admission: str) -> None:
@@ -643,13 +641,13 @@ def test_resized_job_stays_within_its_vc_quota(policy: str, vc_queues: bool, adm
 @pytest.mark.parametrize(
     "policy_class",
     [
-        AdmissionPolicyFairGPU,
-        AdmissionPolicyFairGPUJobCount,
-        AdmissionPolicyFairGPUOOMOnly,
-        AdmissionPolicyFairGPUJobCountOOMOnly,
+        JainFairThrResize,
+        JainFairThrResizeCountPenalty,
+        JainFairOomResize,
+        JainFairOomResizeCountPenalty,
     ],
 )
-def test_admit_never_picks_a_size_the_engine_cannot_place(policy_class: type[AdmissionPolicyFairGPU]) -> None:
+def test_admit_never_picks_a_size_the_engine_cannot_place(policy_class: type[JainFairThrResize]) -> None:
     # Same queue as test_sizes_job_to_balance_pending_queue_shares, where 8 GPUs is the fairest size. When the engine
     # says 8 GPUs can never start (e.g. above the VC quota), the job keeps its 12 GPUs, the next fairest size.
     policy = policy_class(categories=SML, cluster_capacity_gpus=1 << 20, job_specs=_TRACE_SPECS)
@@ -772,7 +770,7 @@ def _random_vc_jobs(seed: int, n: int = 150) -> list[dict]:
 
 
 @pytest.mark.parametrize("policy", POLICIES)
-@pytest.mark.parametrize("admission", ["none", "jain-fair-hold", "jain-fair-thr-resize", "jain-fair-thr-resize-v2"])
+@pytest.mark.parametrize("admission", ["none", "jain-fair-hold", "jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty"])
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_vc_queues_kept_between_ticks_match_a_fresh_split(policy: str, admission: str, seed: int) -> None:
     # The autouse fixture turns on CHECK_KEPT_VC_QUEUES, so every tick compares the kept per-VC queues with a fresh
@@ -794,7 +792,7 @@ def test_kept_vc_queues_check_catches_a_difference() -> None:
 
 
 def test_for_queue_copies_share_the_per_job_records_but_not_the_starvation_state() -> None:
-    parent = AdmissionPolicyFairGPU(cluster_capacity_gpus=16, job_specs=_TRACE_SPECS)
+    parent = JainFairThrResize(cluster_capacity_gpus=16, job_specs=_TRACE_SPECS)
     copy_a, copy_b = parent.for_queue("vc_a"), parent.for_queue("vc_b")
     assert copy_a.resizes is parent.resizes is copy_b.resizes
     assert copy_a.jain_index is parent.jain_index and copy_a.best_gpus is parent.best_gpus
@@ -804,7 +802,7 @@ def test_for_queue_copies_share_the_per_job_records_but_not_the_starvation_state
 
 
 def test_for_queue_hold_copies_share_halted_records_and_keep_their_own_halted_queue() -> None:
-    parent = AdmissionPolicyHold(job_specs=_TRACE_SPECS)
+    parent = JainFairHold(job_specs=_TRACE_SPECS)
     copy = parent.for_queue("vc_a")
     assert copy.halted_indices is parent.halted_indices and copy.halted_at_s is parent.halted_at_s
     assert copy.halted_by is parent.halted_by and copy.released_at_s is parent.released_at_s
@@ -1034,7 +1032,7 @@ def test_cli_rejects_bad_categories_and_policy(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- recommendation service integration helpers
 
 
-def _admit_job0(policy: AdmissionPolicyFairGPU) -> tuple[int, float]:
+def _admit_job0(policy: JainFairThrResize) -> tuple[int, float]:
     return policy.admit(1.0, 0, 20, 100.0, [(8, 0.0)], [12, 20], _anything)
 
 
@@ -1094,7 +1092,7 @@ def _valid_job_spec(job_id: str = "j0", orig_gpus: int = 20, orig_nodes: int = 1
 
 
 def test_service_recommendation_applied() -> None:
-    from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+    from kavier.sdk.cluster.core.admission.recommender import Recommendation as ServiceRecommendation
 
     calls = []
 
@@ -1119,7 +1117,7 @@ def test_service_recommendation_applied() -> None:
 
 
 def test_service_answer_that_can_never_start_keeps_the_job_size() -> None:
-    from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+    from kavier.sdk.cluster.core.admission.recommender import Recommendation as ServiceRecommendation
 
     def mock_recommend(_req):
         return ServiceRecommendation(gpus=4, nodes=1, duration_s=321.0, est_duration_linear_s=500.0)
@@ -1156,28 +1154,29 @@ def test_service_recommendation_none_skips_resize() -> None:
 
 
 class _SizingClient:
-    """A recommendation client without HTTP: /recommend answers ``best`` (None: no valid size), /duration a duration."""
+    """A recommendation client without HTTP: /policies/jain-fair answers ``best`` (None: no valid size),
+    /predictions/duration a duration."""
 
     def __init__(self, best: object | None) -> None:
         self.best = best
         self.last_fallback_reason: str | None = None
         self.duration_requests: list = []
 
-    def best_candidate(self, request: object) -> object | None:
+    def recommend_jain_fair(self, request: object) -> object | None:
         self.last_fallback_reason = None if self.best is not None else "no-valid-size"
         return self.best
 
-    def recommend(self, request):  # noqa: ANN001, ANN201
-        from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+    def predict_duration(self, request):  # noqa: ANN001, ANN201
+        from kavier.sdk.cluster.core.admission.recommender import Recommendation as ServiceRecommendation
 
         self.duration_requests.append(request)
         return ServiceRecommendation(gpus=request.target_gpus, nodes=1, duration_s=321.0)
 
 
-def _policy_with_sizing_client(client: _SizingClient) -> AdmissionPolicyFairGPU:
+def _policy_with_sizing_client(client: _SizingClient) -> JainFairThrResize:
     policy = _on([1 / 3, 1 / 3, 1 / 3])
     policy.cluster_capacity_gpus = 64
-    policy.service_recommend_fn = client.recommend
+    policy.service_recommend_fn = client.predict_duration
     policy.job_specs = {0: _valid_job_spec("j0", 20, 1, 100.0)}
     return policy
 
@@ -1185,15 +1184,16 @@ def _policy_with_sizing_client(client: _SizingClient) -> AdmissionPolicyFairGPU:
 @pytest.mark.parametrize(
     ("throughput", "orig_throughput", "sent"),
     [
-        (12.5, 40.0, 40.0),  # both known: both go to /duration
-        (12.5, None, None),  # the original's is unknown: /duration looks it up
-        (None, 40.0, None),  # the new size's is unknown: /duration looks up both, so they come from the same values
+        (12.5, 40.0, 40.0),  # both known: both go to /predictions/duration
+        (12.5, None, None),  # the original's is unknown: /predictions/duration looks it up
+        # the new size's is unknown: /predictions/duration looks up both, so they come from the same values
+        (None, 40.0, None),
     ],
 )
 def test_duration_request_carries_the_original_throughput_from_the_same_recommend_answer(
     throughput: float | None, orig_throughput: float | None, sent: float | None
 ) -> None:
-    from kavier.sdk.cluster.core.recommender import BestCandidate
+    from kavier.sdk.cluster.core.admission.recommender import BestCandidate
 
     client = _SizingClient(BestCandidate(4, 1, throughput, 0.9, 0.0, orig_throughput=orig_throughput))
     policy = _policy_with_sizing_client(client)
@@ -1203,10 +1203,10 @@ def test_duration_request_carries_the_original_throughput_from_the_same_recommen
 
 
 def test_no_valid_size_from_recommend_keeps_the_job_and_records_the_skip() -> None:
-    from kavier.sdk.cluster.core.recommender import BestCandidate
+    from kavier.sdk.cluster.core.admission.recommender import BestCandidate
 
     # The service checks the sizes (e.g. against the job's minimum GPUs) and finds none valid: the job keeps its 20 GPUs
-    # instead of the fairest size, and /duration is never asked.
+    # instead of the fairest size, and /predictions/duration is never asked.
     client = _SizingClient(None)
     policy = _policy_with_sizing_client(client)
     policy.queue_snapshots = []  # what enable_queue_snapshots does
@@ -1225,8 +1225,8 @@ def test_no_valid_size_from_recommend_keeps_the_job_and_records_the_skip() -> No
 
 def test_hold_does_not_hold_a_job_the_service_has_no_size_for() -> None:
     client = _SizingClient(None)
-    policy = AdmissionPolicyHold(
-        base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=64, service_recommend_fn=client.recommend,
+    policy = JainFairHold(
+        base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=64, service_recommend_fn=client.predict_duration,
         job_specs=_TRACE_SPECS,
     )
     policy.job_specs = {0: _valid_job_spec("j0", 20, 1, 100.0)}
@@ -1237,14 +1237,14 @@ def test_hold_does_not_hold_a_job_the_service_has_no_size_for() -> None:
     assert client.duration_requests == []
 
 
-def _hold_policy_with_service(answer_gpus: int | None, calls: list) -> AdmissionPolicyHold:
-    from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+def _hold_policy_with_service(answer_gpus: int | None, calls: list) -> JainFairHold:
+    from kavier.sdk.cluster.core.admission.recommender import Recommendation as ServiceRecommendation
 
     def mock_recommend(req):
         calls.append(req)
         return None if answer_gpus is None else ServiceRecommendation(gpus=answer_gpus, nodes=1, duration_s=321.0)
 
-    policy = AdmissionPolicyHold(
+    policy = JainFairHold(
         base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=64, service_recommend_fn=mock_recommend,
         job_specs=_TRACE_SPECS,
     )
@@ -1268,7 +1268,7 @@ def test_hold_asks_the_recommender_and_holds_a_job_whose_size_would_change(answe
 
 
 def test_memoization_same_request_calls_once() -> None:
-    from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+    from kavier.sdk.cluster.core.admission.recommender import Recommendation as ServiceRecommendation
 
     calls = []
 
@@ -1290,7 +1290,7 @@ def test_memoization_same_request_calls_once() -> None:
 
 
 def test_changed_target_triggers_new_request() -> None:
-    from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+    from kavier.sdk.cluster.core.admission.recommender import Recommendation as ServiceRecommendation
 
     calls = []
 
@@ -1300,7 +1300,7 @@ def test_changed_target_triggers_new_request() -> None:
             return ServiceRecommendation(gpus=6, nodes=1, duration_s=300.0)
         return ServiceRecommendation(gpus=16, nodes=2, duration_s=150.0)
 
-    policy = AdmissionPolicyFairGPU(categories=SML, cluster_capacity_gpus=64, job_specs=_TRACE_SPECS)
+    policy = JainFairThrResize(categories=SML, cluster_capacity_gpus=64, job_specs=_TRACE_SPECS)
     policy.policy_action_enabled = True
     policy.check_starvation = lambda now, pending: None  # type: ignore[method-assign]
     policy.check_hol_blocking = lambda now, pending: None  # type: ignore[method-assign]
@@ -1326,7 +1326,7 @@ def test_changed_target_triggers_new_request() -> None:
 
 
 def test_flip_between_up_and_down_triggers_new_request() -> None:
-    from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+    from kavier.sdk.cluster.core.admission.recommender import Recommendation as ServiceRecommendation
 
     calls = []
 
@@ -1334,7 +1334,7 @@ def test_flip_between_up_and_down_triggers_new_request() -> None:
         calls.append(req)
         return ServiceRecommendation(gpus=8, nodes=1, duration_s=100.0)
 
-    policy = AdmissionPolicyFairGPU(categories=SML, cluster_capacity_gpus=64, job_specs=_TRACE_SPECS)
+    policy = JainFairThrResize(categories=SML, cluster_capacity_gpus=64, job_specs=_TRACE_SPECS)
     policy.policy_action_enabled = True
     policy.check_starvation = lambda now, pending: None  # type: ignore[method-assign]
     policy.check_hol_blocking = lambda now, pending: None  # type: ignore[method-assign]
@@ -1366,8 +1366,8 @@ def test_cli_recommender_url_requires_a_sizing_policy(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-v2"])
-def test_cli_fair_gpu_oom_only_requires_the_recommender_url(tmp_path: Path, admission: str) -> None:
+    "admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-count-penalty"])
+def test_cli_jain_fair_oom_resize_requires_the_recommender_url(tmp_path: Path, admission: str) -> None:
     jobs = tmp_path / "jobs.csv"
     jobs.write_text("job_id,submit_s,gpus,duration_s,nodes\nj1,0,4,100,1\n")
     proc = _run_cli(["--jobs", str(jobs), *_COMMON, "--admission-policy", admission])
@@ -1382,7 +1382,7 @@ def test_cli_fair_gpu_oom_only_requires_the_recommender_url(tmp_path: Path, admi
         (32, {"min_gpus": 32, "skipped": True}),  # above the largest candidate (16, the largest request): kept
     ],
 )
-def test_cli_fair_gpu_oom_only_with_the_min_gpus_service(tmp_path: Path, minimum: int | None, expected: dict) -> None:
+def test_cli_jain_fair_oom_resize_with_the_min_gpus_service(tmp_path: Path, minimum: int | None, expected: dict) -> None:
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -1403,7 +1403,7 @@ def test_cli_fair_gpu_oom_only_with_the_min_gpus_service(tmp_path: Path, minimum
         def do_POST(self) -> None:  # noqa: N802
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             paths.append(self.path)
-            if self.path == "/duration":  # 1.5 times the linear duration, so the test tells them apart
+            if self.path == "/predictions/duration":  # 1.5 times the linear duration, so the test tells them apart
                 new = req["admission_policy"]
                 linear = req["output"]["duration_s"] * req["resources"]["gpus"] / new["new_gpus"]
                 self._answer({
@@ -1434,10 +1434,11 @@ def test_cli_fair_gpu_oom_only_with_the_min_gpus_service(tmp_path: Path, minimum
         policy = late["admission_policy"]
         assert late["job_id"] == "late" and policy["min_gpus"] == expected["min_gpus"]
         if expected.get("skipped"):
-            assert paths == ["/min-gpus"]  # no size is left, so there is no duration to ask for
+            assert paths == ["/predictions/min-gpus"]  # no size is left, so there is no duration to ask for
             assert policy["skipped"] is True and policy["recommendation_fallback_reason"] == "no-valid-size"
         else:
-            assert paths == ["/min-gpus", "/duration"]  # one training setup, and never /recommend
+            # one training setup, and never /policies/jain-fair
+            assert paths == ["/predictions/min-gpus", "/predictions/duration"]
             assert policy["resources"]["new_gpus"] == expected["new_gpus"]
             assert policy["duration"]["new_duration_s"] == 1.5 * 100 * 4 / expected["new_gpus"]  # the service's
     finally:
@@ -1472,7 +1473,7 @@ def test_cli_with_recommender_service(
             else:
                 self.send_response(404); self.end_headers()
         def do_POST(self):
-            if self.path == "/recommend":
+            if self.path == "/policies/jain-fair":
                 length = int(self.headers.get("Content-Length", 0))
                 req = json.loads(self.rfile.read(length))
                 candidates.append(req)
@@ -1483,7 +1484,7 @@ def test_cli_with_recommender_service(
                 resp = {"job_id": req["job_id"], "recommended": True, "gpus": best["gpus"], "nodes": 1,
                         "throughput": 12.5, "jain_index": best["jain_index"], "throughput_gain": 1.0}
                 self.wfile.write(json.dumps(resp).encode("utf-8"))
-            elif self.path == "/duration":
+            elif self.path == "/predictions/duration":
                 length = int(self.headers.get("Content-Length", 0))
                 req = json.loads(self.rfile.read(length))
                 received.append(req)
@@ -1527,7 +1528,8 @@ def test_cli_with_recommender_service(
         assert summary["admission"] == "jain-fair-thr-resize"
         assert summary["recommender"] == "service"
         assert summary["recommender_url"] == f"http://127.0.0.1:{port}"
-        assert summary["recommender_requests"] == 2  # POST /recommend (size) + POST /duration (duration)
+        # POST /policies/jain-fair (size) + POST /predictions/duration (duration)
+        assert summary["recommender_requests"] == 2
         assert summary["recommender_answered"] == 2
         assert summary["recommender_no_recommendation"] == 0
 
@@ -1544,7 +1546,8 @@ def test_cli_with_recommender_service(
         assert len(candidates) >= 1  # the service chose the size among the candidates
         assert all(set(c) == {"gpus", "jain_index"} for c in candidates[0]["candidates"])
         assert len(received) == 1
-        assert received[0]["new_throughput"] == 12.5  # the throughput of the chosen size goes on to /duration
+        # the throughput of the chosen size goes on to /predictions/duration
+        assert received[0]["new_throughput"] == 12.5
         assert received[0]["output"] == {
             "train_runtime": 50.0,
             "duration_s": 100.0,
@@ -1577,7 +1580,7 @@ def test_cli_sends_selection_rule_fraction_and_scheduling_policy(tmp_path: Path)
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             bodies[self.path] = req
-            if self.path == "/recommend":
+            if self.path == "/policies/jain-fair":
                 best = min(req["candidates"], key=lambda c: abs(c["gpus"] - 2))
                 self._reply({"job_id": req["job_id"], "recommended": True, "gpus": best["gpus"], "nodes": 1,
                              "throughput": 12.5, "jain_index": best["jain_index"], "throughput_gain": 1.0})
@@ -1605,11 +1608,11 @@ def test_cli_sends_selection_rule_fraction_and_scheduling_policy(tmp_path: Path)
             "--out", str(tmp_path / "out.csv"),
         ])
         assert proc.returncode == 0, proc.stderr
-        assert bodies["/recommend"]["selection_rule"] == "pick_most_efficient_among_fairest"
-        assert bodies["/recommend"]["min_efficiency_ratio"] == 0.2
-        assert bodies["/recommend"]["scheduling_policy"] == "backfill"  # _COMMON uses consolidated-backfill
-        assert bodies["/duration"]["scheduling_policy"] == "backfill"
-        assert "selection_rule" not in bodies["/duration"]
+        assert bodies["/policies/jain-fair"]["selection_rule"] == "pick_most_efficient_among_fairest"
+        assert bodies["/policies/jain-fair"]["min_efficiency_ratio"] == 0.2
+        assert bodies["/policies/jain-fair"]["scheduling_policy"] == "backfill"  # _COMMON uses consolidated-backfill
+        assert bodies["/predictions/duration"]["scheduling_policy"] == "backfill"
+        assert "selection_rule" not in bodies["/predictions/duration"]
     finally:
         server.shutdown()
         server.server_close()
@@ -1635,7 +1638,7 @@ def test_cli_recommender_flags_are_forwarded_as_a_list(tmp_path: Path) -> None:
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             bodies[self.path] = req
-            if self.path == "/recommend":
+            if self.path == "/policies/jain-fair":
                 best = min(req["candidates"], key=lambda c: abs(c["gpus"] - 2))
                 self._reply({"job_id": req["job_id"], "recommended": True, "gpus": best["gpus"], "nodes": 1,
                              "throughput": 12.5, "jain_index": best["jain_index"], "throughput_gain": 1.0})
@@ -1662,8 +1665,8 @@ def test_cli_recommender_flags_are_forwarded_as_a_list(tmp_path: Path) -> None:
             "--out", str(tmp_path / "out.csv"),
         ])
         assert proc.returncode == 0, proc.stderr
-        assert bodies["/recommend"]["flags"] == ["--max-shrink-slowdown", "1.5", "--x", "a b"]
-        assert "flags" not in bodies["/duration"]
+        assert bodies["/policies/jain-fair"]["flags"] == ["--max-shrink-slowdown", "1.5", "--x", "a b"]
+        assert "flags" not in bodies["/predictions/duration"]
     finally:
         server.shutdown()
         server.server_close()
@@ -1688,8 +1691,8 @@ def test_cli_selection_rule_needs_the_recommender_url(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("recommend_answer", "on_error", "reason"),
     [
-        (None, "fallback", "service-error"),  # POST /recommend fails (HTTP 500)
-        ({"recommended": False}, "fail", "no-valid-size"),  # POST /recommend has no valid size for the job
+        (None, "fallback", "service-error"),  # POST /policies/jain-fair fails (HTTP 500)
+        ({"recommended": False}, "fail", "no-valid-size"),  # POST /policies/jain-fair has no valid size for the job
     ],
 )
 def test_cli_with_recommender_service_fallback(
@@ -1709,13 +1712,13 @@ def test_cli_with_recommender_service_fallback(
             else:
                 self.send_response(404); self.end_headers()
         def do_POST(self):
-            if self.path == "/recommend" and recommend_answer is not None:
+            if self.path == "/policies/jain-fair" and recommend_answer is not None:
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(json.dumps({"job_id": req["job_id"], **recommend_answer}).encode("utf-8"))
-            elif self.path in ("/recommend", "/duration"):
+            elif self.path in ("/policies/jain-fair", "/predictions/duration"):
                 self.send_response(500)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -1747,7 +1750,8 @@ def test_cli_with_recommender_service_fallback(
         summary = json.loads(proc.stdout[proc.stdout.index("{") :])
         assert summary["admission"] == "jain-fair-thr-resize"
         assert summary["recommender"] == "service"
-        # Only POST /recommend: with no size from it, the job keeps its size and /duration is never asked
+        # Only POST /policies/jain-fair: with no size from it, the job keeps its size and /predictions/duration is never
+        # asked
         assert summary["recommender_requests"] == 1
         assert summary["recommender_answered"] == 0
         assert summary["recommender_fallbacks"]["service-error"] == (1 if recommend_answer is None else 0)
@@ -1928,7 +1932,7 @@ def test_max_shrink_factor_reaches_the_policy(policy: str) -> None:
 def test_action_on_continuous_resizes_without_queue_contention(admission: str, policy: str) -> None:
     # The threshold is never reached, so only continuous resizes jobs
     def run(**kw: str) -> list[bool]:
-        recommend = _MinGpusClient(1).recommend if "oom" in admission else None
+        recommend = _MinGpusClient(1).predict_duration if "oom" in admission else None
         result = schedule(_starvation_jobs(), policy=policy, num_nodes=2, node_gpus=8, admission=admission,
                           admission_base_threshold_s=1e9, admission_recommend=recommend, **kw)
         return [r.resized for r in result.jobs]
@@ -1956,7 +1960,7 @@ def test_an_unknown_action_on_is_refused() -> None:
 def test_continuous_is_refused_with_the_hold_policy() -> None:
     # Hold releases its held jobs only when the action turns off, which never happens with continuous
     with pytest.raises(ValueError, match="jain-fair-hold"):
-        AdmissionPolicyHold(job_specs=_TRACE_SPECS, continuous=True)
+        JainFairHold(job_specs=_TRACE_SPECS, continuous=True)
     with pytest.raises(ValueError, match="jain-fair-hold"):
         schedule(
             _starvation_jobs(), num_nodes=2, node_gpus=8, admission="jain-fair-hold",
@@ -1965,9 +1969,9 @@ def test_continuous_is_refused_with_the_hold_policy() -> None:
 
 
 class _MinGpusClient:
-    """A recommendation client without HTTP: /min-gpus answers ``minimum`` (None: no answer), or fails.
+    """A recommendation client without HTTP: /predictions/min-gpus answers ``minimum`` (None: no answer), or fails.
 
-    /duration answers ``duration_s`` (None: no estimate, so the policy rescales linearly), or fails with
+    /predictions/duration answers ``duration_s`` (None: no estimate, so the policy rescales linearly), or fails with
     ``duration_fails``."""
 
     def __init__(
@@ -1975,12 +1979,12 @@ class _MinGpusClient:
     ) -> None:
         self.minimum, self.fails = minimum, fails
         self.duration_s, self.duration_fails = duration_s, duration_fails
-        self.requests: list = []  # /min-gpus
+        self.requests: list = []  # /predictions/min-gpus
         self.duration_requests: list = []
         self.last_fallback_reason: str | None = None
 
-    def min_gpus(self, request):  # noqa: ANN001, ANN201
-        from kavier.sdk.cluster.core.recommender import MinGpus
+    def predict_min_gpus(self, request):  # noqa: ANN001, ANN201
+        from kavier.sdk.cluster.core.admission.recommender import MinGpus
 
         self.requests.append(request)
         if self.fails:  # what the client does after an error with on_error="fallback"
@@ -1988,11 +1992,11 @@ class _MinGpusClient:
             return None
         return MinGpus(self.minimum)
 
-    def best_candidate(self, request: object) -> None:
-        raise AssertionError("jain-fair-oom-resize must never call /recommend")
+    def recommend_jain_fair(self, request: object) -> None:
+        raise AssertionError("jain-fair-oom-resize must never call /policies/jain-fair")
 
-    def recommend(self, request):  # noqa: ANN001, ANN201
-        from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+    def predict_duration(self, request):  # noqa: ANN001, ANN201
+        from kavier.sdk.cluster.core.admission.recommender import Recommendation as ServiceRecommendation
 
         self.duration_requests.append(request)
         if self.duration_fails:
@@ -2002,12 +2006,12 @@ class _MinGpusClient:
 
 
 def _oom_only_policy(
-    client: object | None, job_specs: dict | None = None, cls: type[AdmissionPolicyFairGPU] | None = None
-) -> AdmissionPolicyFairGPU:
-    from kavier.sdk.cluster.core.admission import AdmissionPolicyFairGPUOOMOnly
+    client: object | None, job_specs: dict | None = None, cls: type[JainFairThrResize] | None = None
+) -> JainFairThrResize:
+    from kavier.sdk.cluster.core.admission import JainFairOomResize
 
-    policy = (cls or AdmissionPolicyFairGPUOOMOnly)(
-        categories=SML, cluster_capacity_gpus=1 << 20, recommend=getattr(client, "recommend", None),
+    policy = (cls or JainFairOomResize)(
+        categories=SML, cluster_capacity_gpus=1 << 20, recommend=getattr(client, "predict_duration", None),
         job_specs=job_specs or {**_TRACE_SPECS, 0: _valid_job_spec("j0"), 1: _valid_job_spec("j1")},
     )
     policy.policy_action_enabled = True
@@ -2019,25 +2023,25 @@ def _oom_only_policy(
 
 # A 20-GPU job with 8 GPUs pending and equal weights. By fairness alone it gets 8 GPUs (Jain 1.0), then 16 (0.9),
 # 20 (0.84) and 32 (0.74). The growth limit (2x) caps it at 40 GPUs.
-def test_fair_gpu_oom_only_without_a_minimum_sizes_by_fairness_alone() -> None:
+def test_jain_fair_oom_resize_without_a_minimum_sizes_by_fairness_alone() -> None:
     assert _admit_job0(_oom_only_policy(None)) == (8, 250.0)  # no service
     client = _MinGpusClient(None)  # the min-GPU recommender has no answer
     policy = _oom_only_policy(client)
-    assert _admit_job0(policy) == (8, 250.0)  # /duration has no estimate either: rescaled linearly
+    assert _admit_job0(policy) == (8, 250.0)  # /predictions/duration has no estimate either: rescaled linearly
     assert policy.min_gpus == {0: None} and policy.recommendation_source[0] == "service"
     assert [r.target_gpus for r in client.duration_requests] == [8]
 
 
-@pytest.mark.parametrize("cls", [AdmissionPolicyFairGPUOOMOnly, AdmissionPolicyFairGPUJobCountOOMOnly])
-def test_fair_gpu_oom_only_drops_the_sizes_below_the_minimum_and_takes_the_duration_from_the_service(
-    cls: type[AdmissionPolicyFairGPU],
+@pytest.mark.parametrize("cls", [JainFairOomResize, JainFairOomResizeCountPenalty])
+def test_jain_fair_oom_resize_drops_the_sizes_below_the_minimum_and_takes_the_duration_from_the_service(
+    cls: type[JainFairThrResize],
 ) -> None:
     client = _MinGpusClient(16, duration_s=150.0)
     policy = _oom_only_policy(client, cls=cls)
-    assert _admit_job0(policy) == (16, 150.0)  # the fairest size at or above 16 GPUs, never /recommend
+    assert _admit_job0(policy) == (16, 150.0)  # the fairest size at or above 16 GPUs, never /policies/jain-fair
     assert [r.training["model_name"] for r in client.requests] == ["granite-3.1-8b-instruct"]
     (request,) = client.duration_requests
-    # No throughputs are sent, since /recommend never ran: /duration looks them up for both sizes
+    # No throughputs are sent, since /policies/jain-fair never ran: /predictions/duration looks them up for both sizes
     assert (request.orig_gpus, request.target_gpus) == (20, 16)
     assert (request.new_throughput, request.orig_throughput) == (None, None)
     assert policy.min_gpus == {0: 16}
@@ -2045,21 +2049,21 @@ def test_fair_gpu_oom_only_drops_the_sizes_below_the_minimum_and_takes_the_durat
     assert policy.recommendation_source[0] == "service" and policy.recommendation_used == {0}
 
 
-def test_fair_gpu_oom_only_rescales_linearly_when_the_service_has_no_duration() -> None:
+def test_jain_fair_oom_resize_rescales_linearly_when_the_service_has_no_duration() -> None:
     assert _admit_job0(_oom_only_policy(_MinGpusClient(16))) == (16, 125.0)  # 100 s * 20 / 16
 
 
-def test_fair_gpu_oom_only_drops_the_jobs_own_size_below_the_minimum() -> None:
-    # 20 GPUs is fairer than 32, but below the minimum: the job grows to 32 GPUs (as /recommend drops it too)
+def test_jain_fair_oom_resize_drops_the_jobs_own_size_below_the_minimum() -> None:
+    # 20 GPUs is fairer than 32, but below the minimum: the job grows to 32 GPUs (as /policies/jain-fair drops it too)
     assert _admit_job0(_oom_only_policy(_MinGpusClient(32))) == (32, 62.5)
 
 
 @pytest.mark.parametrize(("client", "reason"), [
     (_MinGpusClient(64), "no-valid-size"),  # no size between the minimum and the growth limit (40 GPUs)
     (_MinGpusClient(4, fails=True), "unavailable"),  # the request failed: no size is used without the check
-    (_MinGpusClient(4, duration_fails=True), "unavailable"),  # /duration failed: as in jain-fair-thr-resize
+    (_MinGpusClient(4, duration_fails=True), "unavailable"),  # /predictions/duration failed: as in jain-fair-thr-resize
 ])
-def test_fair_gpu_oom_only_keeps_the_job_when_no_size_is_left_or_the_request_fails(
+def test_jain_fair_oom_resize_keeps_the_job_when_no_size_is_left_or_the_request_fails(
     client: _MinGpusClient, reason: str
 ) -> None:
     policy = _oom_only_policy(client)
@@ -2068,7 +2072,7 @@ def test_fair_gpu_oom_only_keeps_the_job_when_no_size_is_left_or_the_request_fai
     assert (policy.recommendation_source[0], policy.recommendation_fallback_reason[0]) == ("fallback", reason)
 
 
-def test_fair_gpu_oom_only_asks_once_per_training_and_not_without_the_training_fields() -> None:
+def test_jain_fair_oom_resize_asks_once_per_training_and_not_without_the_training_fields() -> None:
     client = _MinGpusClient(16)
     policy = _oom_only_policy(client)
     assert _admit_job0(policy) == (16, 125.0)
@@ -2078,12 +2082,13 @@ def test_fair_gpu_oom_only_asks_once_per_training_and_not_without_the_training_f
     del incomplete["metadata"]["metadata.batch_size"]
     client = _MinGpusClient(16)
     assert _admit_job0(_oom_only_policy(client, {**_TRACE_SPECS, 0: incomplete})) == (8, 250.0)
-    assert client.requests == []  # as jain-fair-thr-resize, which skips /recommend without all the training fields
+    # as jain-fair-thr-resize, which skips /policies/jain-fair without all the training fields
+    assert client.requests == []
 
 
 @pytest.mark.parametrize(
-    "admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-v2"])
-def test_fair_gpu_oom_only_needs_the_service(admission: str) -> None:
+    "admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-count-penalty"])
+def test_jain_fair_oom_resize_needs_the_service(admission: str) -> None:
     with pytest.raises(ValueError, match=f"{admission}.*admission_recommend"):
         schedule([{"submit_s": 0.0, "gpus": 1, "duration_s": 1.0, "nodes": 1, "job_id": "a"}],
                  num_nodes=1, node_gpus=8, admission=admission)
@@ -2091,14 +2096,14 @@ def test_fair_gpu_oom_only_needs_the_service(admission: str) -> None:
 
 def test_policy_without_the_gpus_of_any_job_is_rejected_at_the_start() -> None:
     with pytest.raises(ValueError, match="job_specs must give the GPUs of at least one job"):
-        AdmissionPolicyFairGPU(categories=SML)
+        JainFairThrResize(categories=SML)
 
 
 def test_candidates_are_powers_of_two_up_to_the_largest_request_in_the_trace() -> None:
-    from kavier.sdk.cluster.core.admission import AdmissionPolicyFairGPUOOMOnly
+    from kavier.sdk.cluster.core.admission import JainFairOomResize
 
     specs = {0: {"gpus": 2}, 1: {"gpus": 24}}
-    for cls in (AdmissionPolicyFairGPU, AdmissionPolicyFairGPUOOMOnly):
+    for cls in (JainFairThrResize, JainFairOomResize):
         policy = cls(categories=SML, cluster_capacity_gpus=1 << 20, job_specs=specs)
         assert policy._candidate_gpus(0, 4) == [1, 2, 4, 8, 16]  # 32 is above the largest request (24)
         assert policy._candidate_gpus(0, 6) == [1, 2, 4, 6, 8, 16]  # the job's own size is always a candidate
@@ -2106,7 +2111,7 @@ def test_candidates_are_powers_of_two_up_to_the_largest_request_in_the_trace() -
 
 def test_candidates_stop_at_the_largest_request_of_the_job_vc() -> None:
     specs = {0: {"gpus": 4, "vc": "a"}, 1: {"gpus": 32, "vc": "b"}, 2: {"gpus": 2, "vc": "a"}, 3: {"gpus": 8, "vc": ""}}
-    policy = AdmissionPolicyFairGPU(categories=SML, cluster_capacity_gpus=1 << 20, job_specs=specs)
+    policy = JainFairThrResize(categories=SML, cluster_capacity_gpus=1 << 20, job_specs=specs)
     assert policy._candidate_gpus(2, 2) == [1, 2, 4]  # VC a asks for at most 4 GPUs
     assert policy._candidate_gpus(0, 4) == [1, 2, 4]
     assert policy._candidate_gpus(1, 4) == [1, 2, 4, 8, 16, 32]
@@ -2116,29 +2121,29 @@ def test_candidates_stop_at_the_largest_request_of_the_job_vc() -> None:
 
 def test_candidates_ignore_the_requests_of_jobs_without_training_metadata() -> None:
     """Such a job is never resized (e.g. an external job without an IBM match), so its size must not widen the candidates."""
-    from kavier.sdk.cluster.core.admission import AdmissionPolicyFairGPUOOMOnly
+    from kavier.sdk.cluster.core.admission import JainFairOomResize
 
-    no_training = {"gpus": 928, "metadata": {column: "" for column in _admission_fair_gpu.TRAINING_COLUMNS}}
+    no_training = {"gpus": 928, "metadata": {f"metadata.{field}": "" for field in TRAINING_FIELDS}}
     specs = {0: _valid_job_spec("a", orig_gpus=8), 1: _valid_job_spec("b", orig_gpus=64), 2: no_training}
-    for cls in (AdmissionPolicyFairGPU, AdmissionPolicyFairGPUOOMOnly):
+    for cls in (JainFairThrResize, JainFairOomResize):
         policy = cls(categories=SML, cluster_capacity_gpus=1 << 20, job_specs=specs)
         assert policy.max_requested_gpus == 64
         assert policy._candidate_gpus(0, 8) == [1, 2, 4, 8, 16, 32, 64]
 
     # No job has training metadata, so none is resized: the largest request of all is kept
-    policy = AdmissionPolicyFairGPU(categories=SML, cluster_capacity_gpus=1 << 20, job_specs={0: no_training})
+    policy = JainFairThrResize(categories=SML, cluster_capacity_gpus=1 << 20, job_specs={0: no_training})
     assert policy.max_requested_gpus == 928
 
 
 @pytest.mark.parametrize(
     ("cls_name", "power"),
     [
-        ("AdmissionPolicyFairGPUJobCount", 1),
-        ("AdmissionPolicyFairGPUJobCountSquare", 2),
-        ("AdmissionPolicyFairGPUJobCountOOMOnly", 1),  # jain-fair-oom-resize-v2: the perjobs weights
+        ("JainFairThrResizeCountPenalty", 1),
+        ("JainFairThrResizeCountPenaltySquare", 2),
+        ("JainFairOomResizeCountPenalty", 1),  # jain-fair-oom-resize-count-penalty: the count penalty weights
     ],
 )
-def test_fair_gpu_jobcount_weight_is_wait_share_over_count_share(cls_name: str, power: int) -> None:
+def test_count_penalty_weight_is_wait_share_over_count_share(cls_name: str, power: int) -> None:
     cls = getattr(admission_module, cls_name)
     policy = cls(base_threshold_s=10.0, categories=SML, cluster_capacity_gpus=1 << 20, job_specs=_TRACE_SPECS)
     # 3 S jobs and 1 L job pending, all waiting 100 s: the percentile waits are [100, 0, 100] (M is empty)
@@ -2150,15 +2155,15 @@ def test_fair_gpu_jobcount_weight_is_wait_share_over_count_share(cls_name: str, 
     )
 
 
-def test_cli_fair_gpu_jobcount_square_writes_its_own_details_file(tmp_path: Path) -> None:
+def test_cli_jain_fair_thr_resize_count_penalty_square_writes_its_own_details_file(tmp_path: Path) -> None:
     jobs, out = _jobs_file(tmp_path), tmp_path / "square.csv"
     proc = _run_cli(
-        ["--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-thr-resize-v2-square",
+        ["--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-thr-resize-count-penalty-square",
          "--admission-base-threshold-s", "10", "--out", str(out)]
     )
     assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout[proc.stdout.index("{") :])["admission"] == "jain-fair-thr-resize-v2-square"
-    assert (tmp_path / "square-summary-jain-fair-thr-resize-v2-square-details.json").exists()
+    assert json.loads(proc.stdout[proc.stdout.index("{") :])["admission"] == "jain-fair-thr-resize-count-penalty-square"
+    assert (tmp_path / "square-summary-jain-fair-thr-resize-count-penalty-square-details.json").exists()
 
 
 # ---------------------------------------------------------------- jobs with empty training metadata
@@ -2173,13 +2178,13 @@ _EMPTY_TRAINING = {
 
 
 def _unreachable_service():
-    """The bound ``recommend`` of a client whose service does not exist: any request to it raises an error."""
-    from kavier.sdk.cluster.core.recommender import RecommendationClient
+    """The bound ``predict_duration`` of a client whose service does not exist: any request to it raises an error."""
+    from kavier.sdk.cluster.core.admission.recommender import RecommendationClient
 
-    return RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fail").recommend
+    return RecommendationClient("http://127.0.0.1:1", timeout_s=0.5, on_error="fail").predict_duration
 
 
-@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-thr-resize-v2", "jain-fair-thr-resize-v2-square"])
+@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty", "jain-fair-thr-resize-count-penalty-square"])
 @pytest.mark.parametrize("policy", POLICIES)
 @pytest.mark.parametrize("with_service", [True, False])
 def test_fair_gpu_lets_jobs_with_empty_training_metadata_pass(admission: str, policy: str, with_service: bool) -> None:
@@ -2206,7 +2211,7 @@ def test_hold_holds_jobs_with_empty_training_metadata_without_asking_the_service
     assert not any(r.resized for r in result.jobs)
 
 
-@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-thr-resize-v2", "jain-fair-thr-resize-v2-square", "jain-fair-hold"])
+@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty", "jain-fair-thr-resize-count-penalty-square", "jain-fair-hold"])
 @pytest.mark.parametrize("policy", POLICIES)
 def test_zero_gpu_jobs_with_empty_training_metadata_do_not_fail(admission: str, policy: str) -> None:
     cpu = {"submit_s": 100.0, "gpus": 0, "duration_s": 50.0, "nodes": 1, "job_id": "cpu"}
@@ -2224,7 +2229,7 @@ def test_zero_gpu_jobs_with_empty_training_metadata_do_not_fail(admission: str, 
     assert rec["cpu"].gpus == 0 and not rec["cpu"].resized and not rec["cpu"].halted
 
 
-@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-thr-resize-v2", "jain-fair-thr-resize-v2-square", "jain-fair-hold"])
+@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty", "jain-fair-thr-resize-count-penalty-square", "jain-fair-hold"])
 @pytest.mark.parametrize("policy", POLICIES)
 def test_zero_gpu_jobs_with_training_metadata_skip_the_service(admission: str, policy: str) -> None:
     # The service rejects requests with 0 GPUs. Only the 0-GPU job has training metadata here.
@@ -2247,8 +2252,8 @@ def test_zero_gpu_jobs_with_training_metadata_skip_the_service(admission: str, p
 @pytest.mark.parametrize(
     "admission",
     [
-        "jain-fair-thr-resize", "jain-fair-thr-resize-v2", "jain-fair-thr-resize-v2-square", "jain-fair-oom-resize",
-        "jain-fair-oom-resize-v2", "jain-fair-hold",
+        "jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty", "jain-fair-thr-resize-count-penalty-square", "jain-fair-oom-resize",
+        "jain-fair-oom-resize-count-penalty", "jain-fair-hold",
     ],
 )
 @pytest.mark.parametrize("policy", POLICIES)
@@ -2288,7 +2293,7 @@ def test_hold_lets_zero_gpu_and_zero_second_jobs_pass(policy: str, gpus: int, du
 
 
 def test_only_the_jobs_with_empty_training_metadata_skip_the_service() -> None:
-    from kavier.sdk.cluster.core.recommender import Recommendation as ServiceRecommendation
+    from kavier.sdk.cluster.core.admission.recommender import Recommendation as ServiceRecommendation
 
     calls: list = []
 
