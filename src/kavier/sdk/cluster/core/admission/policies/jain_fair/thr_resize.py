@@ -17,6 +17,9 @@ class JainFairThrResize(ResizingPolicy):
     Each category is weighted by its share of the pending queue time, so the jobs that waited longest are favored.
     """
 
+    # Selection rule sent to the service. None: the rule of the client (--admission-selection-rule).
+    selection_rule: str | None = None
+
     def _pick_size(
         self, idx: int, gpus: int, pending: Sequence[Any], feasible: Callable[[int], bool] | None = None
     ) -> FairestGpus:
@@ -35,10 +38,8 @@ class JainFairThrResize(ResizingPolicy):
         if feasible is not None:
             candidates = [g for g in candidates if g == gpus or feasible(g)]
         floor, ceiling = self._floor(idx, gpus), self._ceiling(gpus)
-        allowed = [g for g in candidates if floor <= g <= ceiling]  # the job's limits (shrink and growth caps)
-        if not allowed:  # only when a subclass raises the floor above the ceiling (e.g. jain-fair-oom-resize)
-            self._no_size_reason[idx] = "no-valid-size"
-            return self._keep_requested_size(idx, gpus, pending)
+        # The job's limits (shrink and growth caps). Its own size is always within them.
+        allowed = [g for g in candidates if floor <= g <= ceiling]
         if self.max_growth_factor == -1 and self.max_shrink_factor == -1:
             target, targets = self.argmax_fairness_and_throughput(idx, gpus, allowed, pending, use_service=True)
         else:
@@ -110,6 +111,7 @@ class JainFairThrResize(ResizingPolicy):
                 candidates=tuple(jain_scores.items()),
                 max_nodes=max_nodes,
                 orig_gpus=orig_gpus,
+                selection_rule=self.selection_rule,
             )
         )
         if best is None:

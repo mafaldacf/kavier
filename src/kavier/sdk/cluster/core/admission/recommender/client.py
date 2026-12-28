@@ -151,6 +151,8 @@ class RecommendationClient:
             "invalid-answer": 0,
         }
         self.last_fallback_reason: str | None = None
+        # Fewest GPUs to avoid OOM in the last /policies/jain-fair answer, also when it has no size (None: unknown)
+        self.last_min_gpus: int | None = None
         # job_id -> the latest best candidate /policies/jain-fair answered for it (with the steps of the selection rule)
         self.selections: dict[str, BestCandidate] = {}
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
@@ -249,8 +251,9 @@ class RecommendationClient:
         }
         if request.orig_gpus is not None:
             payload["orig_gpus"] = request.orig_gpus
-        if self.selection_rule is not None:
-            payload["selection_rule"] = self.selection_rule
+        selection_rule = request.selection_rule or self.selection_rule
+        if selection_rule is not None:
+            payload["selection_rule"] = selection_rule
         if self.min_efficiency_ratio is not None:
             payload["min_efficiency_ratio"] = self.min_efficiency_ratio
         if self.flags:
@@ -309,6 +312,7 @@ class RecommendationClient:
         """POST ``payload`` to ``path``; the decoded JSON, or ``_FAILED`` after a recoverable error."""
         self.requests_count += 1
         self.last_fallback_reason = None
+        self.last_min_gpus = None
         body_bytes = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             f"{self.url}{path}",
@@ -366,6 +370,10 @@ class RecommendationClient:
         recommended = data.get("recommended")
         if not isinstance(recommended, bool):
             return self._handle_recoverable_error("invalid-answer", "'recommended' field must be a boolean", job_id)
+        min_gpus = data.get("min_gpus")
+        if min_gpus is not None and (isinstance(min_gpus, bool) or not isinstance(min_gpus, int) or min_gpus < 1):
+            return self._handle_recoverable_error("invalid-answer", f"invalid 'min_gpus': {min_gpus!r}", job_id)
+        self.last_min_gpus = min_gpus
         if not recommended:
             # No candidate size is valid for the job (e.g. all are below its minimum GPUs)
             self.no_recommendation_count += 1

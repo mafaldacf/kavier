@@ -169,8 +169,7 @@ class JobRecord:
     recommendation_source: str = "none"  # "none" | "file" | "service" | "fallback"
     # "timeout" | "unavailable" | "service-error" | "invalid-answer"
     # | "no-recommendation" (no duration from /predictions/duration)
-    # | "no-valid-size" (no size from /policies/jain-fair, or none at or above the minimum GPUs in the oom-resize
-    #   policies)
+    # | "no-valid-size" (no size from /policies/jain-fair, e.g. all are below the minimum GPUs)
     recommendation_fallback_reason: str = ""
     recommendation_linear_estimate: float | None = None  # the service's linear estimate (est_duration_linear_s)
     jain_index_before: float = 0.0  # resized jobs: weighted Jain index with the job at its original GPU count
@@ -494,8 +493,8 @@ def schedule(
     the queue. ``admission="jain-fair-thr-resize-count-penalty-square"`` divides by the squared share instead,
     penalizing them more strongly.
     ``admission="jain-fair-oom-resize"`` is jain-fair-thr-resize where the service (``admission_recommend``, required)
-    only gives the fewest GPUs a job needs to avoid OOM and the duration of the chosen size: the job gets the fairest
-    size at or above that minimum. ``admission="jain-fair-oom-resize-count-penalty"`` is the same with the weights
+    ignores the throughputs: the job gets the fairest size at or above the fewest GPUs it needs to avoid OOM.
+    ``admission="jain-fair-oom-resize-count-penalty"`` is the same with the weights
     of jain-fair-thr-resize-count-penalty.
     ``admission_categories`` is an ordered ``{name: min_gpus}``
     mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is

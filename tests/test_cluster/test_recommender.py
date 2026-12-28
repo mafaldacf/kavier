@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
 import threading
 import time
@@ -532,6 +533,42 @@ def test_best_candidate_reads_the_original_throughput_and_reports_no_valid_size(
     assert client.no_recommendation_count == 1
 
 
+def test_the_rule_of_a_request_replaces_the_rule_of_the_client(monkeypatch) -> None:
+    from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
+
+    training = {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 1}
+    client = RecommendationClient("http://127.0.0.1:8765", selection_rule="of-the-client")
+    sent: list[Any] = []
+    monkeypatch.setattr(
+        client, "_post_json",
+        lambda path, payload, job_id: sent.append(payload["selection_rule"]) or {"recommended": False})
+    for rule in ("fairest", None):
+        client.recommend_jain_fair(CandidatesRequest("a.yaml", training, ((1, 0.5),), 1, 1, selection_rule=rule))
+    assert sent == ["fairest", "of-the-client"]  # only for that request
+
+
+def test_the_minimum_gpus_are_read_from_the_answer_also_without_a_size(monkeypatch) -> None:
+    from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
+
+    training = {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 1}
+    request = CandidatesRequest("a.yaml", training, ((1, 0.5), (2, 0.7)), 1, 1)
+    client = RecommendationClient("http://127.0.0.1:8765", on_error="fallback")
+    best = {"recommended": True, "gpus": 2, "nodes": 1, "throughput": None, "jain_index": 0.7, "throughput_gain": 0.0}
+
+    class _Response(io.BytesIO):
+        status = 200
+
+    def ask(body: Any) -> tuple[bool, int | None, str | None]:
+        monkeypatch.setattr(client._opener, "open", lambda req, timeout: _Response(json.dumps(body).encode()))
+        return client.recommend_jain_fair(request) is not None, client.last_min_gpus, client.last_fallback_reason
+
+    assert ask({**best, "min_gpus": 2}) == (True, 2, None)
+    assert ask({"recommended": False, "min_gpus": 4}) == (False, 4, "no-valid-size")
+    assert ask([]) == (False, None, "invalid-answer")  # the minimum of the earlier answer is not kept
+    assert ask({**best, "min_gpus": None}) == (True, None, None)
+    assert ask({**best, "min_gpus": 0}) == (False, None, "invalid-answer")
+
+
 @pytest.mark.parametrize("record", [True, False])
 def test_selections_are_kept_only_when_recorded(monkeypatch, record: bool) -> None:
     # Only the details JSON reads the selections, so they are not kept without it
@@ -576,7 +613,7 @@ def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) ->
 
 
 
-# ---------------------------------------------------------------- POST /predictions/min-gpus (jain-fair-oom-resize)
+# ---------------------------------------------------------------- POST /predictions/min-gpus
 
 
 def _min_gpus_request(**training: Any):  # noqa: ANN202

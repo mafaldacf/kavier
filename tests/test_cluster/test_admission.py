@@ -1382,7 +1382,7 @@ def test_cli_jain_fair_oom_resize_requires_the_recommender_url(tmp_path: Path, a
         (32, {"min_gpus": 32, "skipped": True}),  # above the largest candidate (16, the largest request): kept
     ],
 )
-def test_cli_jain_fair_oom_resize_with_the_min_gpus_service(tmp_path: Path, minimum: int | None, expected: dict) -> None:
+def test_cli_jain_fair_oom_resize_with_the_service(tmp_path: Path, minimum: int | None, expected: dict) -> None:
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -1411,7 +1411,13 @@ def test_cli_jain_fair_oom_resize_with_the_min_gpus_service(tmp_path: Path, mini
                     "est_duration_s": 1.5 * linear, "est_duration_linear_s": linear,
                 })
                 return
-            self._answer({"job_id": req["job_id"], "recommended": minimum is not None, "min_gpus": minimum})
+            assert req["selection_rule"] == "fairest"  # not the --admission-selection-rule
+            kept = [c for c in req["candidates"] if c["gpus"] >= (minimum or 1)]
+            best = max(kept, key=lambda c: c["jain_index"], default=None)
+            answer = {"job_id": req["job_id"], "recommended": best is not None, "min_gpus": minimum}
+            if best is not None:
+                answer |= {**best, "nodes": 1, "throughput": None, "throughput_gain": 0.0}
+            self._answer(answer)
 
     server = HTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1427,18 +1433,17 @@ def test_cli_jain_fair_oom_resize_with_the_min_gpus_service(tmp_path: Path, mini
         proc = _run_cli([
             "--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-oom-resize",
             "--admission-base-threshold-s", "10", "--admission-recommender-url", f"http://127.0.0.1:{server.server_address[1]}",
-            "--out", str(tmp_path / "out.csv"),
+            "--admission-selection-rule", "min_based_most_efficient_among_fairest", "--out", str(tmp_path / "out.csv"),
         ])
         assert proc.returncode == 0, proc.stderr
         (late,) = json.loads((tmp_path / "out-summary-jain-fair-oom-resize-details.json").read_text())
         policy = late["admission_policy"]
         assert late["job_id"] == "late" and policy["min_gpus"] == expected["min_gpus"]
         if expected.get("skipped"):
-            assert paths == ["/predictions/min-gpus"]  # no size is left, so there is no duration to ask for
+            assert paths == ["/policies/jain-fair"]  # no size is left, so there is no duration to ask for
             assert policy["skipped"] is True and policy["recommendation_fallback_reason"] == "no-valid-size"
         else:
-            # one training setup, and never /policies/jain-fair
-            assert paths == ["/predictions/min-gpus", "/predictions/duration"]
+            assert paths == ["/policies/jain-fair", "/predictions/duration"]
             assert policy["resources"]["new_gpus"] == expected["new_gpus"]
             assert policy["duration"]["new_duration_s"] == 1.5 * 100 * 4 / expected["new_gpus"]  # the service's
     finally:
@@ -1932,7 +1937,7 @@ def test_max_shrink_factor_reaches_the_policy(policy: str) -> None:
 def test_action_on_continuous_resizes_without_queue_contention(admission: str, policy: str) -> None:
     # The threshold is never reached, so only continuous resizes jobs
     def run(**kw: str) -> list[bool]:
-        recommend = _MinGpusClient(1).predict_duration if "oom" in admission else None
+        recommend = _FairestClient(1).predict_duration if "oom" in admission else None
         result = schedule(_starvation_jobs(), policy=policy, num_nodes=2, node_gpus=8, admission=admission,
                           admission_base_threshold_s=1e9, admission_recommend=recommend, **kw)
         return [r.resized for r in result.jobs]
@@ -1968,8 +1973,9 @@ def test_continuous_is_refused_with_the_hold_policy() -> None:
         )
 
 
-class _MinGpusClient:
-    """A recommendation client without HTTP: /predictions/min-gpus answers ``minimum`` (None: no answer), or fails.
+class _FairestClient:
+    """A recommendation client without HTTP: /policies/jain-fair answers the fairest size at or above ``minimum``
+    (None: no minimum), as the service's ``fairest`` rule does, or fails.
 
     /predictions/duration answers ``duration_s`` (None: no estimate, so the policy rescales linearly), or fails with
     ``duration_fails``."""
@@ -1979,21 +1985,27 @@ class _MinGpusClient:
     ) -> None:
         self.minimum, self.fails = minimum, fails
         self.duration_s, self.duration_fails = duration_s, duration_fails
-        self.requests: list = []  # /predictions/min-gpus
+        self.requests: list = []  # /policies/jain-fair
         self.duration_requests: list = []
         self.last_fallback_reason: str | None = None
+        self.last_min_gpus: int | None = None
 
-    def predict_min_gpus(self, request):  # noqa: ANN001, ANN201
-        from kavier.sdk.cluster.core.admission.recommender import MinGpus
+    def recommend_jain_fair(self, request):  # noqa: ANN001, ANN201
+        from kavier.sdk.cluster.core.admission.recommender import BestCandidate
 
+        assert request.selection_rule == "fairest"
         self.requests.append(request)
+        self.last_fallback_reason = self.last_min_gpus = None
         if self.fails:  # what the client does after an error with on_error="fallback"
             self.last_fallback_reason = "unavailable"
             return None
-        return MinGpus(self.minimum)
-
-    def recommend_jain_fair(self, request: object) -> None:
-        raise AssertionError("jain-fair-oom-resize must never call /policies/jain-fair")
+        self.last_min_gpus = self.minimum
+        kept = [(gpus, jain) for gpus, jain in request.candidates if gpus >= (self.minimum or 1)]
+        if not kept:
+            self.last_fallback_reason = "no-valid-size"
+            return None
+        gpus, jain = min(kept, key=lambda c: (-round(c[1], 12), abs(c[0] - request.orig_gpus), c[0]))
+        return BestCandidate(gpus, 1, None, jain, 0.0)
 
     def predict_duration(self, request):  # noqa: ANN001, ANN201
         from kavier.sdk.cluster.core.admission.recommender import Recommendation as ServiceRecommendation
@@ -2025,7 +2037,7 @@ def _oom_only_policy(
 # 20 (0.84) and 32 (0.74). The growth limit (2x) caps it at 40 GPUs.
 def test_jain_fair_oom_resize_without_a_minimum_sizes_by_fairness_alone() -> None:
     assert _admit_job0(_oom_only_policy(None)) == (8, 250.0)  # no service
-    client = _MinGpusClient(None)  # the min-GPU recommender has no answer
+    client = _FairestClient(None)  # the service knows no minimum
     policy = _oom_only_policy(client)
     assert _admit_job0(policy) == (8, 250.0)  # /predictions/duration has no estimate either: rescaled linearly
     assert policy.min_gpus == {0: None} and policy.recommendation_source[0] == "service"
@@ -2036,12 +2048,15 @@ def test_jain_fair_oom_resize_without_a_minimum_sizes_by_fairness_alone() -> Non
 def test_jain_fair_oom_resize_drops_the_sizes_below_the_minimum_and_takes_the_duration_from_the_service(
     cls: type[JainFairThrResize],
 ) -> None:
-    client = _MinGpusClient(16, duration_s=150.0)
+    client = _FairestClient(16, duration_s=150.0)
     policy = _oom_only_policy(client, cls=cls)
-    assert _admit_job0(policy) == (16, 150.0)  # the fairest size at or above 16 GPUs, never /policies/jain-fair
-    assert [r.training["model_name"] for r in client.requests] == ["granite-3.1-8b-instruct"]
+    assert _admit_job0(policy) == (16, 150.0)  # the fairest size at or above 16 GPUs
+    (sizing,) = client.requests
+    assert (sizing.training["model_name"], sizing.orig_gpus) == ("granite-3.1-8b-instruct", 20)
+    # all the sizes up to the growth limit: the service drops the ones below the minimum
+    assert [gpus for gpus, _ in sizing.candidates] == [1, 2, 4, 8, 16, 20, 32]
     (request,) = client.duration_requests
-    # No throughputs are sent, since /policies/jain-fair never ran: /predictions/duration looks them up for both sizes
+    # The fairest rule gives no throughputs, so none are sent: /predictions/duration looks them up for both sizes
     assert (request.orig_gpus, request.target_gpus) == (20, 16)
     assert (request.new_throughput, request.orig_throughput) == (None, None)
     assert policy.min_gpus == {0: 16}
@@ -2050,40 +2065,38 @@ def test_jain_fair_oom_resize_drops_the_sizes_below_the_minimum_and_takes_the_du
 
 
 def test_jain_fair_oom_resize_rescales_linearly_when_the_service_has_no_duration() -> None:
-    assert _admit_job0(_oom_only_policy(_MinGpusClient(16))) == (16, 125.0)  # 100 s * 20 / 16
+    assert _admit_job0(_oom_only_policy(_FairestClient(16))) == (16, 125.0)  # 100 s * 20 / 16
 
 
 def test_jain_fair_oom_resize_drops_the_jobs_own_size_below_the_minimum() -> None:
-    # 20 GPUs is fairer than 32, but below the minimum: the job grows to 32 GPUs (as /policies/jain-fair drops it too)
-    assert _admit_job0(_oom_only_policy(_MinGpusClient(32))) == (32, 62.5)
+    # 20 GPUs is fairer than 32, but below the minimum: the job grows to 32 GPUs
+    assert _admit_job0(_oom_only_policy(_FairestClient(32))) == (32, 62.5)
 
 
 @pytest.mark.parametrize(("client", "reason"), [
-    (_MinGpusClient(64), "no-valid-size"),  # no size between the minimum and the growth limit (40 GPUs)
-    (_MinGpusClient(4, fails=True), "unavailable"),  # the request failed: no size is used without the check
-    (_MinGpusClient(4, duration_fails=True), "unavailable"),  # /predictions/duration failed: as in jain-fair-thr-resize
+    (_FairestClient(64), "no-valid-size"),  # no size between the minimum and the growth limit (40 GPUs)
+    (_FairestClient(4, fails=True), "unavailable"),  # the request failed: no size is used without the check
+    (_FairestClient(4, duration_fails=True), "unavailable"),  # /predictions/duration failed: as in jain-fair-thr-resize
 ])
 def test_jain_fair_oom_resize_keeps_the_job_when_no_size_is_left_or_the_request_fails(
-    client: _MinGpusClient, reason: str
+    client: _FairestClient, reason: str
 ) -> None:
     policy = _oom_only_policy(client)
     assert _admit_job0(policy) == (20, 100.0)
     assert policy.resizes == {} and policy.resize_skipped == {0}
     assert (policy.recommendation_source[0], policy.recommendation_fallback_reason[0]) == ("fallback", reason)
+    # the minimum is kept for the details JSON, also when no size is left
+    assert policy.min_gpus == {0: None if client.fails else client.minimum}
 
 
-def test_jain_fair_oom_resize_asks_once_per_training_and_not_without_the_training_fields() -> None:
-    client = _MinGpusClient(16)
-    policy = _oom_only_policy(client)
-    assert _admit_job0(policy) == (16, 125.0)
-    assert policy.admit(2.0, 1, 20, 100.0, [(8, 0.0)], [12, 20], _anything) == (16, 125.0)
-    assert len(client.requests) == 1  # same training: the minimum is reused
+def test_jain_fair_oom_resize_does_not_ask_without_the_training_fields() -> None:
     incomplete = _valid_job_spec("j0")
     del incomplete["metadata"]["metadata.batch_size"]
-    client = _MinGpusClient(16)
-    assert _admit_job0(_oom_only_policy(client, {**_TRACE_SPECS, 0: incomplete})) == (8, 250.0)
-    # as jain-fair-thr-resize, which skips /policies/jain-fair without all the training fields
-    assert client.requests == []
+    client = _FairestClient(16)
+    client.last_min_gpus = 16  # left by an earlier job
+    policy = _oom_only_policy(client, {**_TRACE_SPECS, 0: incomplete})
+    assert _admit_job0(policy) == (8, 250.0)
+    assert client.requests == [] and policy.min_gpus == {0: None}
 
 
 @pytest.mark.parametrize(

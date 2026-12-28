@@ -45,7 +45,7 @@ _RESIZING_ADMISSIONS = (
 )
 # Alpha-fair policies, which get each size from the recommendation service (they need it)
 _ALPHA_ADMISSIONS = (Admission.ALPHA_FAIR_THR_RESIZE,)
-# Policies that ask the recommendation service only for the minimum GPUs of a job (they need the service)
+# Policies that resize to the fairest size at or above the minimum GPUs of a job (they need the service)
 _OOM_FLOOR_ADMISSIONS = (
     Admission.JAIN_FAIR_OOM_RESIZE,
     Admission.JAIN_FAIR_OOM_RESIZE_COUNT_PENALTY,
@@ -171,10 +171,10 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--admission-base-threshold-s); jain-fair-thr-resize-count-penalty is jain-fair-thr-resize whose category "
         "weights also penalize categories with many pending jobs (divided by their share of the pending jobs); "
         "jain-fair-thr-resize-count-penalty-square divides by the squared share instead; jain-fair-oom-resize is "
-        "jain-fair-thr-resize where the recommendation service does not pick the size: it only gives the fewest "
-        "GPUs the job "
-        "needs to avoid OOM, and the job gets the fairest size at or above it, with the duration the service "
-        "estimates for that size (needs --admission-recommender-url); jain-fair-oom-resize-count-penalty is the same "
+        "jain-fair-thr-resize where the recommendation service ignores the throughputs and "
+        "--admission-selection-rule: it picks the fairest size at or above the fewest GPUs the job "
+        "needs to avoid OOM "
+        "(needs --admission-recommender-url); jain-fair-oom-resize-count-penalty is the same "
         "with the weights of jain-fair-thr-resize-count-penalty; "
         "alpha-fair-thr-resize, with the same trigger, gives each "
         "arriving job the "

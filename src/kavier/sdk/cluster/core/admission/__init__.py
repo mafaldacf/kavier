@@ -23,7 +23,7 @@ Policies (details in each class):
 - ``jain-fair-thr-resize-count-penalty-square`` (:class:`JainFairThrResizeCountPenaltySquare`): the same with a
   stronger penalty.
 - ``jain-fair-oom-resize`` (:class:`JainFairOomResize`): resizes to the fairest size that fits in memory. The service
-  gives the minimum GPUs and the duration, not the size.
+  picks it with its ``fairest`` rule, which ignores the throughputs.
 - ``jain-fair-oom-resize-count-penalty`` (:class:`JainFairOomResizeCountPenalty`): the same with the weights of
   jain-fair-thr-resize-count-penalty.
 - ``alpha-fair-thr-resize`` (:class:`AlphaFairThrResize`): gives each new job the α-fair size of the service.

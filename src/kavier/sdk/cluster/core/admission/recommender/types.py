@@ -34,6 +34,7 @@ class CandidatesRequest:
     candidates: tuple[tuple[int, float], ...]  # (gpus, jain_index) of every size the policy weighs, distinct gpus
     max_nodes: int
     orig_gpus: int | None = None  # the job's original GPUs: the service drops the candidates with a worse Jain index than it
+    selection_rule: str | None = None  # replaces the rule of the client for this request; None = the client's
 
 
 @dataclass(frozen=True)

@@ -51,9 +51,8 @@ class Admission(StrEnum):
     ``"jain-fair-thr-resize-count-penalty"`` is ``"jain-fair-thr-resize"`` whose category weights also penalise
     the categories with many pending jobs (queue time share divided by the pending job count share);
     ``"jain-fair-thr-resize-count-penalty-square"`` divides by the squared share instead;
-    ``"jain-fair-oom-resize"`` is ``"jain-fair-thr-resize"`` where the recommendation service does not pick the
-    size: it only gives the fewest GPUs the job needs to avoid OOM, and the job is resized to the fairest size at or
-    above it. The duration comes from the service (``POST /predictions/duration``), and is rescaled linearly only when
+    ``"jain-fair-oom-resize"`` is ``"jain-fair-thr-resize"`` where the recommendation service ignores the throughputs:
+    it picks the fairest size at or above the fewest GPUs the job needs to avoid OOM. The duration comes from the service (``POST /predictions/duration``), and is rescaled linearly only when
     the service has no estimate. It needs the service. ``"jain-fair-oom-resize-count-penalty"`` is the same
     with the weights of ``"jain-fair-thr-resize-count-penalty"``.
     ``"alpha-fair-thr-resize"`` has the same trigger and gives each arriving job the prediction-aware α-fair size
