@@ -1,17 +1,28 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.13"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
     "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version < '3.14' and sys_platform == 'win32'",
     "python_full_version < '3.14' and sys_platform == 'emscripten'",
     "python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
+
+[manifest]
+members = [
+    "admission-policies",
+    "kavier",
+]
+
+[[package]]
+name = "admission-policies"
+version = "0.1.0"
+source = { editable = "packages/admission-policies" }
 
 [[package]]
 name = "annotated-types"
@@ -233,6 +244,7 @@ name = "kavier"
 version = "0.5.0.2"
 source = { editable = "." }
 dependencies = [
+    { name = "admission-policies" },
     { name = "cachetools" },
     { name = "numpy" },
     { name = "pandas" },
@@ -266,6 +278,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "admission-policies", editable = "packages/admission-policies" },
     { name = "cachetools", specifier = ">=6.1" },
     { name = "matplotlib", marker = "extra == 'plot'", specifier = ">=3.5" },
     { name = "numpy", specifier = ">=2.2.6" },

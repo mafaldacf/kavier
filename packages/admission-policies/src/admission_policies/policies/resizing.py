@@ -6,16 +6,16 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from kavier.sdk.cluster.core.admission.base import (
+from admission_policies.base import (
     DEFAULT_BASE_THRESHOLD_S,
     DEFAULT_MAX_GROWTH_FACTOR,
     DEFAULT_MAX_SHRINK_FACTOR,
     BaseAdmission,
 )
-from kavier.sdk.cluster.core.admission.categories import Categories
-from kavier.sdk.cluster.core.admission.fairness import weighted_jain_per_job
-from kavier.sdk.cluster.core.admission.recommender.training import TRAINING_FIELDS, duration_request
-from kavier.sdk.cluster.core.admission.resize import (
+from admission_policies.categories import Categories
+from admission_policies.fairness import weighted_jain_per_job
+from admission_policies.recommender.training import TRAINING_FIELDS, duration_request
+from admission_policies.resize import (
     FairestGpus,
     FairnessCandidates,
     Resize,
@@ -32,14 +32,23 @@ class ResizingPolicy(BaseAdmission):
     service, applies the resize and keeps the records.
 
     To add a policy, extend this class and write :meth:`_pick_size`.
+
+    ``simulation`` tells what the policy may know. True (default): ``job_specs`` holds the whole trace, and the service
+    estimates the duration of the new size. False, for a real scheduler:
+
+    - The largest candidate size is the largest request of the VC seen so far, the new job included.
+    - The service is never asked for a duration. ``duration_s`` may be None (unknown). A given one is rescaled linearly.
+    - The scheduler adds each job to ``job_specs`` before it calls :meth:`admit`.
     """
 
-    # Per-job records read after the run: shared by the per-VC copies (see ``BaseAdmission.for_queue``)
-    shared_across_queues = (
+    # What is known about the jobs. It grows during a run outside a simulation.
+    shared_across_queues: tuple[str, ...] = ("job_specs", "max_requested_gpus_by_vc")
+    # Read after the run
+    per_job_records: tuple[str, ...] = (
         "recommendation_used", "resize_skipped", "recommended_nodes", "recommendation_source",
         "recommendation_fallback_reason", "recommendation_linear_estimates", "resizes", "jain_index_before",
         "jain_index", "jain_weights", "queue_job_gpus", "target_gpus", "best_gpus", "best_nodes",
-        "capped_reasons", "candidate_throughput", "candidate_orig_throughput", "new_throughput",
+        "capped_reasons", "candidate_throughput", "candidate_orig_throughput", "new_throughput", "_no_size_reason",
     )
 
     def __init__(
@@ -60,6 +69,7 @@ class ResizingPolicy(BaseAdmission):
         compute_weights_for_original_sizes: bool = False,
         continuous: bool = False,
         max_shrink_factor: int | None = None,
+        simulation: bool = True,
     ) -> None:
         super().__init__(
             base_threshold_s=base_threshold_s,
@@ -70,6 +80,7 @@ class ResizingPolicy(BaseAdmission):
             trigger_hol_blocked_jobs=trigger_hol_blocked_jobs,
             continuous=continuous,
         )
+        self.simulation = simulation
         self.allow_shrink = allow_shrink  # False: a job never gets fewer GPUs than it asked for
         # True: score every candidate size with the weight of the requested size's category, so the weight does not
         # jump at category borders. False: each candidate size uses the weight of its own category.
@@ -84,7 +95,8 @@ class ResizingPolicy(BaseAdmission):
             raise ValueError(f"max_shrink_factor must be -1 (no limit) or >= 1, got {self.max_shrink_factor}")
         # Online dynamic recommendation callback (Request -> Recommendation | None)
         self.service_recommend_fn: Callable[[Any], Any] | None = service_recommend_fn or recommend
-        self.job_specs: Mapping[int, Mapping[str, Any]] = job_specs or {}
+        # Not copied: a real scheduler keeps adding jobs to it
+        self.job_specs: Mapping[int, Mapping[str, Any]] = {} if job_specs is None else job_specs
         self.node_capacities: tuple[int, ...] = tuple(node_capacities) if node_capacities else ()
         # idx of the jobs that were resized with a recommendation (for the details JSON)
         self.recommendation_used: set[int] = set()
@@ -112,22 +124,21 @@ class ResizingPolicy(BaseAdmission):
         self._request_memo: dict[Any, tuple[Any | None, str, str]] = {}
         # Most GPUs a job with training metadata asks for, the largest candidate size. The others are never resized,
         # so their size (e.g. a pretraining job of an external trace without an IBM match) must not widen the candidates.
-        requested_gpus = [int(s["gpus"]) for s in self.job_specs.values() if s.get("gpus") is not None]
-        if not requested_gpus:
-            raise ValueError("job_specs must give the GPUs of at least one job (the largest is the top candidate size)")
-        resizable_gpus = [
-            int(s["gpus"]) for idx, s in self.job_specs.items()
-            if s.get("gpus") is not None and not self._has_empty_training_metadata(idx)
-        ]
-        # No job has training metadata: no job is ever resized, so any size will do
-        self.max_requested_gpus: int = max(resizable_gpus or requested_gpus)
+        # 0 outside a simulation, where only the requests seen so far count (see :meth:`_see_job`).
+        self.max_requested_gpus = 0
         # The same per VC, so a job's candidates stop at the largest request of its own VC. Jobs without a VC form one
         # group, so a trace without VCs keeps the largest request of the whole trace.
         self.max_requested_gpus_by_vc: dict[Any, int] = {}
-        for idx, spec in self.job_specs.items():
-            if spec.get("gpus") is not None and not self._has_empty_training_metadata(idx):
-                vc = spec.get("vc") or None
-                self.max_requested_gpus_by_vc[vc] = max(self.max_requested_gpus_by_vc.get(vc, 0), int(spec["gpus"]))
+        if simulation:
+            requested_gpus = {idx: int(s["gpus"]) for idx, s in self.job_specs.items() if s.get("gpus") is not None}
+            if not requested_gpus:
+                raise ValueError(
+                    "job_specs must give the GPUs of at least one job (the largest is the top candidate size)"
+                )
+            for idx, gpus in requested_gpus.items():
+                self._count_request(idx, gpus)
+            # No job has training metadata: no job is ever resized, so any size will do
+            self.max_requested_gpus = max((self.max_requested_gpus_by_vc or requested_gpus).values())
         # job idx -> (GPU count the service chose, its throughput): sent as ``new_throughput`` to
         # ``/predictions/duration``
         self.candidate_throughput: dict[int, tuple[int, float | None]] = {}
@@ -152,17 +163,32 @@ class ResizingPolicy(BaseAdmission):
         """The client behind ``service_recommend_fn``, or the function itself when it is not a client method."""
         return getattr(self.service_recommend_fn, "__self__", self.service_recommend_fn)
 
+    def _count_request(self, idx: int, gpus: int) -> None:
+        """Count the ``gpus`` job ``idx`` asked for in the largest request of its VC."""
+        if not self._has_empty_training_metadata(idx):
+            vc = self.job_specs.get(idx, {}).get("vc") or None
+            self.max_requested_gpus_by_vc[vc] = max(self.max_requested_gpus_by_vc.get(vc, 0), gpus)
+
+    def _see_job(self, idx: int, gpus: int) -> None:
+        """Outside a simulation, count the new job ``idx``. Called for every job, even while the policy is off."""
+        if not self.simulation:
+            self._count_request(idx, gpus)
+
+    def see_other_job(self, now: float, idx: int, gpus: int) -> None:
+        """Count job ``idx``, submitted at ``now``, that another policy sizes. For a scheduler with several policies."""
+        self._see_job(idx, gpus)
+
     def admit(
         self,
         now: float,
         idx: int,
         gpus: int,
-        duration_s: float,
+        duration_s: float | None,
         pending: Sequence[tuple],
         running: Sequence[int],
         feasible: Callable[[int], bool],
         is_backfill: bool = False,
-    ) -> tuple[int, float]:
+    ) -> tuple[int, float | None]:
         """Return the ``(gpus, duration_s)`` the job ``idx`` arriving at ``now`` should run with.
 
         ``pending`` is ``(gpus, submit_s[, overtaken])`` of the jobs already queued, ``running`` the GPU count of
@@ -171,7 +197,9 @@ class ResizingPolicy(BaseAdmission):
         every later job of its VC. A changed job is recorded in :attr:`resizes`. A job may
         shrink down to 1 GPU, unless ``allow_shrink`` is off or ``max_shrink_factor`` limits it.
         A job with 0 GPUs, of 0 seconds or with empty training metadata is never resized (see :meth:`_skips_service`).
+        The returned duration is None only when ``duration_s`` is.
         """
+        self._see_job(idx, gpus)
         if is_backfill:
             self.check_starvation(now, pending)
         else:
@@ -200,7 +228,7 @@ class ResizingPolicy(BaseAdmission):
         if recommended is not None:
             best, new_duration_s, best_score = self.get_recommended_resource_config(recommended, gpus, duration_s, pending)
         elif not skipped:
-            new_duration_s = compute_scaled_duration_s(duration_s, gpus, best)
+            new_duration_s = None if duration_s is None else compute_scaled_duration_s(duration_s, gpus, best)
 
         if not skipped and best == gpus:  # the recommendation is the submitted size: nothing changes
             return gpus, duration_s
@@ -253,16 +281,23 @@ class ResizingPolicy(BaseAdmission):
         self,
         idx: int,
         orig_gpus: int,
-        duration_s: float,
+        duration_s: float | None,
         best: int,
     ) -> tuple[Any | None, str, str]:
         """Query the recommendation service and return ``(rec, source, fallback_reason)``.
 
         Returns ``("none", "")`` when no service is configured or the job skips it (see :meth:`_skips_service`),
         ``("service", "")`` on success, or ``("fallback", reason)`` when the service returns no recommendation.
+
+        Outside a simulation the real duration shows once the job runs, so the service is not asked. ``source`` then
+        tells whether the service chose the size.
         """
         if self.service_recommend_fn is None or self._skips_service(idx, orig_gpus):
             return None, "none", ""
+        if not self.simulation:
+            return None, "service" if idx in self.candidate_throughput else "none", ""
+        if duration_s is None:
+            raise ValueError(f"job {idx} has no duration_s, which a simulation needs")
 
         spec = self.job_specs.get(idx, {})
         orig_nodes = int(spec.get("nodes", 1))
@@ -340,8 +375,8 @@ class ResizingPolicy(BaseAdmission):
         """The sizes the policy weighs for job ``idx`` with ``gpus`` GPUs, with or without a recommender service.
 
         Powers of two from 1 up to the most GPUs a job with training metadata of the same VC asks for (of the whole
-        trace when it has no VCs). ``gpus`` itself is always added, so the job can keep its request even when it is not
-        a power of two.
+        trace when it has no VCs). Outside a simulation, only the jobs seen so far count. ``gpus`` itself is always
+        added, so the job can keep its request even when it is not a power of two.
         """
         vc = self.job_specs.get(idx, {}).get("vc") or None
         largest = self.max_requested_gpus_by_vc.get(vc, self.max_requested_gpus)
@@ -367,12 +402,12 @@ class ResizingPolicy(BaseAdmission):
         )
 
     def get_recommended_resource_config(
-        self, recommendation: Any, gpus: int, duration_s: float, pending: Sequence[Any]
-    ) -> tuple[int, float, float]:
+        self, recommendation: Any, gpus: int, duration_s: float | None, pending: Sequence[Any]
+    ) -> tuple[int, float | None, float]:
         """``(gpus, duration_s, Jain index)`` of a job run as recommended (blank duration: rescaled linearly)."""
         new_gpus = recommendation.gpus
         new_duration_s = recommendation.duration_s
-        if new_duration_s is None:
+        if new_duration_s is None and duration_s is not None:
             new_duration_s = compute_scaled_duration_s(duration_s, gpus, new_gpus)
         return new_gpus, new_duration_s, self._jain_with(pending, new_gpus, gpus)
 

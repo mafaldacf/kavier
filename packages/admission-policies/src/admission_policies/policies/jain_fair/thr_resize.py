@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from kavier.sdk.cluster.core.admission.fairness import jain_with_candidate, queue_shares
-from kavier.sdk.cluster.core.admission.policies.resizing import ResizingPolicy
-from kavier.sdk.cluster.core.admission.recommender.training import TRAINING_FIELDS, training_meta
-from kavier.sdk.cluster.core.admission.resize import FairestGpus, FairnessCandidates
+from admission_policies.fairness import jain_with_candidate, queue_shares
+from admission_policies.policies.resizing import ResizingPolicy
+from admission_policies.recommender.training import TRAINING_FIELDS, training_meta
+from admission_policies.resize import FairestGpus, FairnessCandidates
 
 
 class JainFairThrResize(ResizingPolicy):
@@ -97,7 +97,7 @@ class JainFairThrResize(ResizingPolicy):
         When the service is asked but gives no size (no valid one, or no answer), the job keeps ``orig_gpus``, never a
         size the service did not check (e.g. one below the job's minimum GPUs). The reason goes to ``_no_size_reason``.
         """
-        from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
+        from admission_policies.recommender import CandidatesRequest
 
         client = self._service_client()
         spec = self.job_specs.get(idx, {})

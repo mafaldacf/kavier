@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from kavier.sdk.cluster.core.admission.recommender.types import RecommendationRequest
+    from admission_policies.recommender.types import RecommendationRequest
 
 # The service needs all of them to estimate the throughput or the minimum GPUs of a job.
 # The trace has one ``metadata.<field>`` column for each.
@@ -39,7 +39,7 @@ def duration_request(
 ) -> RecommendationRequest:
     """The ``POST /predictions/duration`` request of a job, with the run times from its ``metadata.*`` columns."""
     # Imported here so runs without a service do not load the HTTP client
-    from kavier.sdk.cluster.core.admission.recommender import RecommendationRequest
+    from admission_policies.recommender import RecommendationRequest
 
     train_runtime_raw = meta.get("metadata.train_runtime")
     train_runtime_s: float | None = None

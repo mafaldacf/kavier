@@ -11,9 +11,9 @@ import bisect
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from kavier.sdk.cluster.core.admission.policies.resizing import ResizingPolicy
-from kavier.sdk.cluster.core.admission.recommender.training import TRAINING_FIELDS, training_meta
-from kavier.sdk.cluster.core.admission.resize import FairestGpus
+from admission_policies.policies.resizing import ResizingPolicy
+from admission_policies.recommender.training import TRAINING_FIELDS, training_meta
+from admission_policies.resize import FairestGpus
 
 # Submit times sent with each request, for the arrival rate. When all of them fall in the service's window, another
 # arrival is already near certain, so sending more would not change the size.
@@ -39,9 +39,10 @@ class AlphaFairThrResize(ResizingPolicy):
 
     The job grows from its minimum GPUs, one candidate size at a time (powers of two up to the largest request of its
     VC, and its own request), while the step gains at least as much log throughput per GPU as the largest gain of a
-    queued job. If another arrival is likely within the mean job duration (Poisson arrivals), it keeps that size. If
-    not, it takes the largest candidate within the free GPUs, up to the service's growth limit. See
-    ``recommender/policies/alpha_fair/rule.py`` in the experiments repository.
+    queued job. If another arrival is likely within the mean duration of the finished jobs (Poisson arrivals, always
+    likely before any job has finished), it keeps that size. If not, it takes the largest candidate within the free
+    GPUs, up to the service's growth limit. See ``recommender/policies/alpha_fair/rule.py`` in the experiments
+    repository.
 
     It sizes the arriving jobs only while the queue contention trigger is on, or every
     arriving job with ``continuous``. The request asks for no size limit. A job keeps its size when it has no
@@ -55,11 +56,14 @@ class AlphaFairThrResize(ResizingPolicy):
     - ``pending_jobs_resized``: the queued jobs this policy sized.
     - ``pending_and_running_jobs_all``: every queued and running job with a known gain.
     - ``pending_and_running_jobs_resized``: the queued and running jobs this policy sized.
+
+    The scheduler reports each job that ends with :meth:`job_finished`, in a simulation too.
     """
 
     wants_running_idx = True  # the engine passes ``running_idx``: the VC quota needs to know which jobs run
     # Added to the parents'
-    shared_across_queues = ("gains", "unsized_gains", "alpha_details", "_durations", "_submits")
+    shared_across_queues: tuple[str, ...] = ("unsized_gains", "_durations", "_submits")
+    per_job_records: tuple[str, ...] = ("gains", "alpha_details")
 
     def __init__(self, *args: Any, ceiling_set_by: str = CEILING_PENDING, **kwargs: Any) -> None:
         if ceiling_set_by not in CEILING_SET_BY:
@@ -70,10 +74,14 @@ class AlphaFairThrResize(ResizingPolicy):
         # (job idx, gpus) -> gain of a job this policy did not size, None when unknown (CEILING_WITH_UNSIZED)
         self.unsized_gains: dict[tuple[int, int], float | None] = {}
         self.alpha_details: dict[int, dict[str, Any]] = {}  # job idx -> the service's answer (sized jobs)
-        self._durations = [0.0, 0.0]  # sum and count of the admitted durations, for the mean
-        self._submits = sorted(float(s["submit_s"]) for s in self.job_specs.values() if s.get("submit_s") is not None)
+        self._durations = [0.0, 0.0]  # sum and count of the durations of the finished jobs, for the mean
+        # Submit times in order: of the whole trace, or of the jobs seen so far outside a simulation
+        self._submits: list[float] = []
+        if self.simulation:
+            submits = [s["submit_s"] for s in self.job_specs.values() if s.get("submit_s") is not None]
+            self._submits = sorted(float(submit_s) for submit_s in submits)
         self._quotas: dict[Any, int] = {}  # VC -> largest feasible size
-        self._now, self._duration_s = 0.0, 0.0
+        self._now = 0.0
         self._running: Sequence[int] = ()
         self._running_idx: Sequence[int] = ()
         self._answer: Any | None = None  # the latest answer, until admit knows the size the job got
@@ -83,24 +91,43 @@ class AlphaFairThrResize(ResizingPolicy):
         now: float,
         idx: int,
         gpus: int,
-        duration_s: float,
+        duration_s: float | None,
         pending: Sequence[tuple[Any, ...]],
         running: Sequence[int],
         feasible: Callable[[int], bool],
         is_backfill: bool = False,
         running_idx: Sequence[int] = (),
-    ) -> tuple[int, float]:
+    ) -> tuple[int, float | None]:
         """The shared admit, with the state ``_pick_size`` needs kept aside."""
-        self._now, self._duration_s, self._running, self._running_idx = now, duration_s, running, running_idx
+        self._count_submit(now)
+        self._now, self._running, self._running_idx = now, running, running_idx
         self._answer = None
         new_gpus, new_duration_s = super().admit(now, idx, gpus, duration_s, pending, running, feasible, is_backfill)
         answer = self._answer
         if answer is not None and answer.gpus == new_gpus and answer.gain is not None:
             self.gains[idx] = answer.gain  # kept only for the size the job really got
-        if new_duration_s > 0:  # a job that takes no time (e.g. failed at start) would shorten the horizon
-            self._durations[0] += new_duration_s
-            self._durations[1] += 1
         return new_gpus, new_duration_s
+
+    def _count_submit(self, now: float) -> None:
+        if not self.simulation:
+            bisect.insort(self._submits, now)
+            if len(self._submits) > 4 * RECENT_SUBMITS:  # keep the first one and enough recent ones for a request
+                del self._submits[1 : -2 * RECENT_SUBMITS]
+
+    def see_other_job(self, now: float, idx: int, gpus: int) -> None:
+        self._count_submit(now)
+        super().see_other_job(now, idx, gpus)
+
+    def job_finished(self, duration_s: float) -> None:
+        """Count the duration in the mean. A job that took no time (e.g. it failed at start) would only lower it."""
+        if duration_s > 0:
+            self._durations[0] += duration_s
+            self._durations[1] += 1
+
+    def forget_job(self, idx: int) -> None:
+        super().forget_job(idx)
+        for key in [key for key in self.unsized_gains if key[0] == idx]:
+            del self.unsized_gains[key]
 
     def _pick_size(
         self, idx: int, gpus: int, pending: Sequence[Any], feasible: Callable[[int], bool] | None = None
@@ -144,10 +171,10 @@ class AlphaFairThrResize(ResizingPolicy):
     ) -> Any:
         """The ``POST /policies/alpha-fair`` request of job ``idx`` with ``gpus`` GPUs, at the time of the current
         arrival."""
-        from kavier.sdk.cluster.core.admission.recommender import AlphaSizeRequest
+        from admission_policies.recommender import AlphaSizeRequest
 
         end = bisect.bisect_left(self._submits, self._now)  # only the jobs submitted before now
-        mean_s = self._durations[0] / self._durations[1] if self._durations[1] else self._duration_s
+        mean_s = self._durations[0] / self._durations[1] if self._durations[1] else None
         return AlphaSizeRequest(
             job_id=str(self.job_specs.get(idx, {}).get("job_id", idx)),
             training=training,
@@ -187,7 +214,7 @@ class AlphaFairThrResize(ResizingPolicy):
         capacity = self.cluster_capacity_gpus or sum(self.node_capacities)
         free = capacity - sum(self._running) - sum(int(p[0]) for p in pending)
         vc = self._vc(idx)
-        if vc not in self._quotas:
+        if vc not in self._quotas or not self.simulation:  # a real quota can change
             size = capacity
             while size > 0 and feasible is not None and not feasible(size):
                 size -= 1

@@ -1,4 +1,4 @@
-"""Recommendation client and data classes for kavier's admission policy.
+"""Recommendation client and data classes of the admission policies.
 
 Stdlib-only HTTP client that communicates with an external recommendation service.
 
@@ -7,42 +7,41 @@ The names are loaded on first use, so a run without a service does not load the 
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-from kavier._lazy import lazy_getattr
+import importlib
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # type-checkers only; never imported at runtime
-    from kavier.sdk.cluster.core.admission.recommender.client import (
+    from admission_policies.recommender.client import (
         MAX_BODY_BYTES as MAX_BODY_BYTES,
     )
-    from kavier.sdk.cluster.core.admission.recommender.client import (
+    from admission_policies.recommender.client import (
         RecommendationClient as RecommendationClient,
     )
-    from kavier.sdk.cluster.core.admission.recommender.client import (
+    from admission_policies.recommender.client import (
         _validate_loopback_url as _validate_loopback_url,
     )
-    from kavier.sdk.cluster.core.admission.recommender.types import (
+    from admission_policies.recommender.types import (
         AlphaSize as AlphaSize,
     )
-    from kavier.sdk.cluster.core.admission.recommender.types import (
+    from admission_policies.recommender.types import (
         AlphaSizeRequest as AlphaSizeRequest,
     )
-    from kavier.sdk.cluster.core.admission.recommender.types import (
+    from admission_policies.recommender.types import (
         BestCandidate as BestCandidate,
     )
-    from kavier.sdk.cluster.core.admission.recommender.types import (
+    from admission_policies.recommender.types import (
         CandidatesRequest as CandidatesRequest,
     )
-    from kavier.sdk.cluster.core.admission.recommender.types import (
+    from admission_policies.recommender.types import (
         MinGpus as MinGpus,
     )
-    from kavier.sdk.cluster.core.admission.recommender.types import (
+    from admission_policies.recommender.types import (
         MinGpusRequest as MinGpusRequest,
     )
-    from kavier.sdk.cluster.core.admission.recommender.types import (
+    from admission_policies.recommender.types import (
         Recommendation as Recommendation,
     )
-    from kavier.sdk.cluster.core.admission.recommender.types import (
+    from admission_policies.recommender.types import (
         RecommendationRequest as RecommendationRequest,
     )
 
@@ -60,7 +59,14 @@ _LAZY_EXPORTS = {
     "RecommendationRequest": "types",
 }
 
-__getattr__ = lazy_getattr(globals(), attrs=_LAZY_EXPORTS)
+
+def __getattr__(name: str) -> Any:
+    if name not in _LAZY_EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(f"{__name__}.{_LAZY_EXPORTS[name]}"), name)
+    globals()[name] = value  # kept, so the next access skips this function
+    return value
+
 
 __all__ = [
     "MAX_BODY_BYTES",

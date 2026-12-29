@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from kavier.sdk.cluster.core.admission.base import DEFAULT_BASE_THRESHOLD_S, BaseAdmission
-from kavier.sdk.cluster.core.admission.categories import Categories
-from kavier.sdk.cluster.core.admission.policies.jain_fair.thr_resize import JainFairThrResize
+from admission_policies.base import DEFAULT_BASE_THRESHOLD_S, BaseAdmission
+from admission_policies.categories import Categories
+from admission_policies.policies.jain_fair.thr_resize import JainFairThrResize
 
 
 class HoldBase(BaseAdmission):
@@ -16,8 +16,8 @@ class HoldBase(BaseAdmission):
     Subclasses decide which arrivals are held (:meth:`should_halt`) and what the others run with (``admit``).
     """
 
-    # Per-job records read after the run: shared by the per-VC copies (see ``BaseAdmission.for_queue``)
-    shared_across_queues = ("halted_indices", "halted_at_s", "halted_by", "released_at_s")
+    # Read after the run
+    per_job_records: tuple[str, ...] = ("halted_indices", "halted_at_s", "halted_by", "released_at_s")
 
     def __init__(
         self,
@@ -102,9 +102,10 @@ class JainFairHold(JainFairThrResize, HoldBase):
 
         Judged against the queue of the last :meth:`check_starvation` / :meth:`check_hol_blocking` (the jobs waiting before this arrival).
         """
+        self._see_job(idx, gpus)
         if not self.policy_action_enabled or self._is_zero_sized(idx, gpus):
             return False
-        duration_s = float(self.job_specs.get(idx, {}).get("duration_s", 0.0))
+        duration_s = float(self.job_specs.get(idx, {}).get("duration_s") or 0.0)  # None: unknown
         return self._resize_target(idx, gpus, duration_s, self._queue_at_check) != gpus
 
     def _resize_target(self, idx: int, gpus: int, duration_s: float, pending: Sequence[Any]) -> int:
@@ -125,13 +126,14 @@ class JainFairHold(JainFairThrResize, HoldBase):
         now: float,
         idx: int,
         gpus: int,
-        duration_s: float,
+        duration_s: float | None,
         pending: Sequence[tuple],
         running: Sequence[int],
         feasible: Callable[[int], bool],
         is_backfill: bool = False,
-    ) -> tuple[int, float]:
+    ) -> tuple[int, float | None]:
         """Admit method for JainFairHold (jobs are not resized)."""
+        self._see_job(idx, gpus)
         if is_backfill:
             self.check_starvation(now, pending)
         else:

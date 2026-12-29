@@ -17,9 +17,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from kavier.cli._shared import FriendlyParser, apply_config
-from kavier.sdk.cluster import schedule
-from kavier.sdk.cluster.core.admission import (
+from admission_policies import (
     ACTION_ON,
     CEILING_SET_BY,
     DEFAULT_CATEGORIES,
@@ -29,6 +27,8 @@ from kavier.sdk.cluster.core.admission import (
     DEFAULT_PERCENTILE,
     DEFAULT_BASE_THRESHOLD_S,
 )
+from kavier.cli._shared import FriendlyParser, apply_config
+from kavier.sdk.cluster import schedule
 from kavier.sdk.cluster.facade import ClusterSimResult
 from kavier.sdk.cluster.vocab import Admission, Oversized, PlacementStrategy, Policy
 
@@ -891,7 +891,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         recommender_client = None
         recommender_kind = "none"
         if args.admission_recommender_url:
-            from kavier.sdk.cluster.core.admission.recommender import RecommendationClient
+            from admission_policies.recommender import RecommendationClient
 
             required_meta = {"metadata.model_name", "metadata.method", "metadata.tokens_per_sample", "metadata.batch_size"}
             has_any_required_meta = any(

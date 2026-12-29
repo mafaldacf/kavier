@@ -56,6 +56,9 @@ for `kavier.sdk.inference` / `kavier.sdk.training`. `kavier/__init__.py` is **la
   `calibration/` correction layer; verbs in `facade.py`.
 - `sdk/energy/` — `kavier energy` subcommand + the shared GPU power model (`engine.py::mse_power`).
 - `sdk/co2/` — carbon (`kavier carbon`): `Fragment` (power×time) integrated over a `CarbonTrace` (grid intensity).
+- `sdk/cluster/` — GPU cluster scheduling simulator (`kavier cluster`); kernels in `core/engine.py`, verb in `facade.py`.
+  Its admission policies live in their own package, `packages/admission-policies/` (import `admission_policies`,
+  a uv workspace member). It must stay stdlib-only and must not import `kavier`.
 - `sdk/library/` — shared **static** GPU/LLM specs (the domain entities); `lookup.py` resolves names.
 - `sdk/io/` — trace parsing (`input_spec.py`), YAML config loading (`config.py`), and OpenDC parquet
   export (`opendc/`).

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from itertools import chain
 from typing import Any, NamedTuple
 
-from kavier.sdk.cluster.core.admission.categories import Categories
+from admission_policies.categories import Categories
 
 DEFAULT_PERCENTILE = 90.0  # percentile (0-100] of the pending queue time used by the policy
 

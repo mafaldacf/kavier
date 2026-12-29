@@ -6,9 +6,9 @@ import copy
 from collections.abc import Sequence
 from typing import Any
 
-from kavier.sdk.cluster.core.admission.categories import DEFAULT_CATEGORIES, Categories
-from kavier.sdk.cluster.core.admission.fairness import DEFAULT_PERCENTILE, JainSum, percentile, weighted_jain_per_job
-from kavier.sdk.cluster.core.admission.resize import resized_nodes
+from admission_policies.categories import DEFAULT_CATEGORIES, Categories
+from admission_policies.fairness import DEFAULT_PERCENTILE, JainSum, percentile, weighted_jain_per_job
+from admission_policies.resize import resized_nodes
 
 DEFAULT_MAX_GROWTH_FACTOR = -1  # max growth factor (-1 = only cluster capacity)
 DEFAULT_MAX_SHRINK_FACTOR = -1  # max shrink factor (-1 = down to 1 GPU)
@@ -20,9 +20,12 @@ DEFAULT_OVERTAKEN = 0  # starvation threshold for number of newer jobs started a
 class BaseAdmission:
     """Base class for stateful admission policies."""
 
-    # Attribute names :meth:`for_queue` shares between the per-VC copies (and the parent) instead of copying: clients and
-    # the per-job records read after the run. A subclass lists its own; :meth:`for_queue` joins those of all base classes.
+    # Attribute names :meth:`for_queue` shares between the per-VC copies (and the parent) instead of copying, such as
+    # clients and run totals. A subclass lists its own; :meth:`for_queue` joins those of all base classes.
     shared_across_queues: tuple[str, ...] = ("jain_trace", "jain_sum", "queue_snapshots")
+    # Attribute names of the records of each job: dicts and sets keyed by job idx. They are shared like the ones above,
+    # and :meth:`forget_job` clears them. A subclass lists its own here too.
+    per_job_records: tuple[str, ...] = ()
 
     def nodes_after_admit(self, idx: int, nodes: int, gpus: int, node_capacities: Sequence[int]) -> int:
         """Node count of job ``idx`` that asked for ``nodes`` and now runs with ``gpus`` GPUs."""
@@ -106,6 +109,23 @@ class BaseAdmission:
                 "new_jain": jain,
             })
 
+    def job_finished(self, duration_s: float) -> None:
+        """Tell the policy that a job ended after running for ``duration_s``. Only the alpha-fair policies use it."""
+
+    def forget_job(self, idx: int) -> None:
+        """Drop the records of job ``idx``. A scheduler that runs for long calls it for each job that ended."""
+        for name in self._names_in_all_classes("per_job_records"):
+            records = getattr(self, name)
+            if isinstance(records, set):
+                records.discard(idx)
+            else:
+                records.pop(idx, None)
+
+    @classmethod
+    def _names_in_all_classes(cls, attribute: str) -> set[str]:
+        """The names ``attribute`` lists in this class and in all its base classes."""
+        return {name for base in cls.__mro__ for name in vars(base).get(attribute, ())}
+
     def for_queue(self, key: str) -> BaseAdmission:
         """A fresh policy for one queue (VC) of a multi-queue run: a deep copy with its own state.
 
@@ -113,12 +133,12 @@ class BaseAdmission:
         queue, so one VC's starvation never halts or re-sizes another VC's jobs. ``queue_policies`` is not
         copied (the copy starts with none). Attributes that cannot be deep-copied (e.g. an HTTP client
         holding an ``SSLContext``) and those named in ``shared_across_queues`` are shared with this policy,
-        not copied, so they must not hold per-queue state. The per-job records a subclass keeps for the results
-        (e.g. ``resizes``) are listed there: every job belongs to exactly one queue, so all copies write
-        into the one object the parent exposes.
+        not copied, so they must not hold per-queue state. So are the ``per_job_records`` (e.g. ``resizes``):
+        every job belongs to exactly one queue, so all copies write into the one object the parent exposes.
         """
         memo: dict[int, Any] = {id(self.queue_policies): {}}
-        shared_names = {name for cls in type(self).__mro__ for name in vars(cls).get("shared_across_queues", ())}
+        shared_names = self._names_in_all_classes("shared_across_queues")
+        shared_names |= self._names_in_all_classes("per_job_records")
         for name, value in vars(self).items():
             if name == "queue_policies":
                 continue

@@ -38,7 +38,7 @@ jobs:
       - name: Mypy (strict gate — clean packages)
         run: |
           uv run mypy --strict --show-error-codes \
-            -p kavier.cli -p kavier.ui -p kavier.sdk.co2 -p kavier.sdk.cluster
+            -p kavier.cli -p kavier.ui -p kavier.sdk.co2 -p kavier.sdk.cluster -p admission_policies
       - name: Mypy (strict gate — top-level + training engine)
         run: |
           uv run mypy --strict --follow-imports=skip --show-error-codes \
@@ -103,8 +103,9 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Build sdist + wheel
-        run: uv build
+      # Kavier depends on packages/admission-policies, which is not on PyPI
+      - name: Build sdist + wheel (all packages)
+        run: uv build --all-packages
 
       - name: Install wheel into a fresh venv and smoke it
         run: |

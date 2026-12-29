@@ -1,6 +1,7 @@
-"""Admission policies for cluster job scheduling.
+"""Admission policies for cluster job scheduling. Uses only the standard library.
 
-Stdlib-only (the kernels in :mod:`kavier.sdk.cluster.core.engine` import it).
+A scheduler asks a policy for the size of each new job (``admit``). In a simulation the policy knows the whole trace.
+With ``simulation=False`` it uses only the jobs seen so far (see :class:`ResizingPolicy`).
 
 Layout:
 
@@ -30,7 +31,7 @@ Policies (details in each class):
 - ``jain-fair-hold`` (:class:`JainFairHold`, alias ``job-halt``): holds back the jobs jain-fair-thr-resize would resize.
 """
 
-from kavier.sdk.cluster.core.admission.base import (
+from admission_policies.base import (
     DEFAULT_BASE_THRESHOLD_S,
     DEFAULT_DOMINANT_SHARE,
     DEFAULT_MAX_GROWTH_FACTOR,
@@ -38,32 +39,31 @@ from kavier.sdk.cluster.core.admission.base import (
     DEFAULT_OVERTAKEN,
     BaseAdmission,
 )
-from kavier.sdk.cluster.core.admission.categories import DEFAULT_CATEGORIES, Categories
-from kavier.sdk.cluster.core.admission.fairness import (
+from admission_policies.categories import DEFAULT_CATEGORIES, Categories
+from admission_policies.fairness import (
     DEFAULT_PERCENTILE,
     p90,
     percentile,
     weighted_jain,
     weighted_jain_per_job,
 )
-from kavier.sdk.cluster.core.admission.policies.alpha_fair.thr_resize import CEILING_SET_BY, AlphaFairThrResize
-from kavier.sdk.cluster.core.admission.policies.jain_fair.hold import JainFairHold
-from kavier.sdk.cluster.core.admission.policies.jain_fair.oom_resize import (
+from admission_policies.policies.alpha_fair.thr_resize import CEILING_SET_BY, AlphaFairThrResize
+from admission_policies.policies.jain_fair.hold import JainFairHold
+from admission_policies.policies.jain_fair.oom_resize import (
     JainFairOomResize,
     JainFairOomResizeCountPenalty,
 )
-from kavier.sdk.cluster.core.admission.policies.jain_fair.thr_resize import JainFairThrResize
-from kavier.sdk.cluster.core.admission.policies.jain_fair.thr_resize_count_penalty import (
+from admission_policies.policies.jain_fair.thr_resize import JainFairThrResize
+from admission_policies.policies.jain_fair.thr_resize_count_penalty import (
     JainFairThrResizeCountPenalty,
     JainFairThrResizeCountPenaltySquare,
 )
-from kavier.sdk.cluster.core.admission.policies.observe import Observe
-from kavier.sdk.cluster.core.admission.policies.resizing import ResizingPolicy
-from kavier.sdk.cluster.core.admission.resize import (
+from admission_policies.policies.observe import Observe
+from admission_policies.policies.resizing import ResizingPolicy
+from admission_policies.resize import (
     FairestGpus,
     FairnessCandidates,
     Resize,
-    _fits_evenly,
     compute_scaled_duration_s,
     resized_nodes,
 )

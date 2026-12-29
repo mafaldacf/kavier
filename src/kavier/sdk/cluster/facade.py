@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from kavier.sdk.cluster.core import admission as _admission
+import admission_policies as _admission
 from kavier.sdk.cluster.core import engine
 from kavier.sdk.cluster.core import metrics as _metrics
 from kavier.sdk.cluster.vocab import Admission, Oversized, PlacementStrategy, Policy
@@ -485,7 +485,7 @@ def schedule(
     **Admission policy.** ``admission="none"`` (default) runs every job as submitted.
     ``admission="jain-fair-thr-resize"`` re-sizes each job's GPU count on submission to balance
     per-job queue fairness and normalized throughput gain, weighting each category by its share of the queue time
-    (see :mod:`kavier.sdk.cluster.core.admission`). ``admission="jain-fair-hold"`` (alias ``"job-halt"``) sizes each job like
+    (see :mod:`admission_policies`). ``admission="jain-fair-hold"`` (alias ``"job-halt"``) sizes each job like
     jain-fair-thr-resize (asking ``admission_recommend`` if given) but never resizes it: a job whose size would change
     (grow or shrink) is held back, with its original size, until policy_action_enabled turns False again.
     ``admission="jain-fair-thr-resize-count-penalty"`` is jain-fair-thr-resize whose category weights are the
@@ -688,7 +688,7 @@ def schedule(
         else:
             fair_gpu_class = _admission.JainFairThrResize
         # Only the alpha-fair policies take this argument
-        alpha_kwargs = (
+        alpha_kwargs: dict[str, Any] = (
             {"ceiling_set_by": admission_alpha_ceiling_set_by}
             if issubclass(fair_gpu_class, _admission.AlphaFairThrResize)
             else {}
@@ -836,7 +836,7 @@ def schedule(
 
         resize = resizes.get(job["index"])
         orig_gpus = resize.orig_gpus if resize else gpus
-        orig_duration_s = resize.orig_duration_s if resize else runtime_s
+        orig_duration_s = resize.orig_duration_s if resize and resize.orig_duration_s is not None else runtime_s
         categories = admission_policy.categories if admission != Admission.NONE else None  # none: passive policy, no categories
 
         records.append(

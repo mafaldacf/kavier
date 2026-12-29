@@ -9,11 +9,10 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
-from urllib.parse import urlparse
 
 import pytest
 
-from kavier.sdk.cluster.core.admission.recommender import (
+from admission_policies.recommender import (
     MAX_BODY_BYTES,
     Recommendation,
     RecommendationClient,
@@ -476,7 +475,7 @@ def test_duration_request_carries_the_scheduling_policy_only_when_set(fake_servi
 
 
 def test_recommend_request_carries_rule_efficiency_floor_and_scheduling_policy_only_when_set(monkeypatch) -> None:
-    from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
+    from admission_policies.recommender import CandidatesRequest
 
     request = CandidatesRequest(
         job_id="a.yaml",
@@ -506,7 +505,7 @@ def test_recommend_request_carries_rule_efficiency_floor_and_scheduling_policy_o
 
 
 def test_best_candidate_reads_the_original_throughput_and_reports_no_valid_size(monkeypatch) -> None:
-    from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
+    from admission_policies.recommender import CandidatesRequest
 
     request = CandidatesRequest(
         job_id="a.yaml",
@@ -534,7 +533,7 @@ def test_best_candidate_reads_the_original_throughput_and_reports_no_valid_size(
 
 
 def test_the_rule_of_a_request_replaces_the_rule_of_the_client(monkeypatch) -> None:
-    from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
+    from admission_policies.recommender import CandidatesRequest
 
     training = {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 1}
     client = RecommendationClient("http://127.0.0.1:8765", selection_rule="of-the-client")
@@ -548,7 +547,7 @@ def test_the_rule_of_a_request_replaces_the_rule_of_the_client(monkeypatch) -> N
 
 
 def test_the_minimum_gpus_are_read_from_the_answer_also_without_a_size(monkeypatch) -> None:
-    from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
+    from admission_policies.recommender import CandidatesRequest
 
     training = {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 1}
     request = CandidatesRequest("a.yaml", training, ((1, 0.5), (2, 0.7)), 1, 1)
@@ -572,7 +571,7 @@ def test_the_minimum_gpus_are_read_from_the_answer_also_without_a_size(monkeypat
 @pytest.mark.parametrize("record", [True, False])
 def test_selections_are_kept_only_when_recorded(monkeypatch, record: bool) -> None:
     # Only the details JSON reads the selections, so they are not kept without it
-    from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
+    from admission_policies.recommender import CandidatesRequest
 
     request = CandidatesRequest(
         job_id="a.yaml",
@@ -589,7 +588,7 @@ def test_selections_are_kept_only_when_recorded(monkeypatch, record: bool) -> No
 
 
 def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) -> None:
-    from kavier.sdk.cluster.core.admission.recommender import CandidatesRequest
+    from admission_policies.recommender import CandidatesRequest
 
     request = CandidatesRequest(
         job_id="a.yaml",
@@ -617,14 +616,14 @@ def test_recommend_request_carries_the_flags_as_is_only_when_set(monkeypatch) ->
 
 
 def _min_gpus_request(**training: Any):  # noqa: ANN202
-    from kavier.sdk.cluster.core.admission.recommender import MinGpusRequest
+    from admission_policies.recommender import MinGpusRequest
 
     fields = {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 8, "per_device_batch_size": 1}
     return MinGpusRequest(job_id="a.yaml", training={**fields, **training})
 
 
 def test_min_gpus_sends_the_job_and_reads_the_minimum_or_no_answer(monkeypatch) -> None:
-    from kavier.sdk.cluster.core.admission.recommender import MinGpus
+    from admission_policies.recommender import MinGpus
 
     client = RecommendationClient("http://127.0.0.1:8765")
     sent: list[tuple[str, dict[str, Any]]] = []
@@ -675,7 +674,7 @@ def test_min_gpus_unreachable_service() -> None:
 
 
 def _alpha_size_request(**training: Any):  # noqa: ANN202
-    from kavier.sdk.cluster.core.admission.recommender import AlphaSizeRequest
+    from admission_policies.recommender import AlphaSizeRequest
 
     fields = {"model_name": "m", "method": "full", "tokens_per_sample": 1, "batch_size": 8}
     return AlphaSizeRequest(
@@ -686,7 +685,7 @@ def _alpha_size_request(**training: Any):  # noqa: ANN202
 
 
 def test_alpha_size_sends_the_state_and_reads_the_size_or_no_answer(monkeypatch) -> None:
-    from kavier.sdk.cluster.core.admission.recommender import AlphaSize
+    from admission_policies.recommender import AlphaSize
 
     client = RecommendationClient("http://127.0.0.1:8765", flags=["--alpha-threshold", "0.7"], scheduling_policy="fcfs")
     sent: list[tuple[str, dict[str, Any]]] = []

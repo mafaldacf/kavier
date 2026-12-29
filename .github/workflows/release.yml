@@ -43,7 +43,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - run: uv build
+      # Kavier needs packages/admission-policies, so both are released
+      - run: uv build --all-packages
       - uses: actions/upload-artifact@v4
         with:
           name: dist

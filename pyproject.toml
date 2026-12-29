@@ -15,6 +15,7 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "admission-policies>=0.1.0",  # in packages/, see [tool.uv.sources]
     "pydantic>=2.9",
     "pandas>=2.2.3",
     # pyarrow>=15: floor relaxed from 23.0.1 so downstream resolvers can satisfy
@@ -98,31 +99,45 @@ wheel-exclude = ["**/data/output/**", "**/.gitignore", "**/snapshots/**"]
 source-exclude = ["**/data/output/**"]
 
 # ------------------------------------------------------------------
+#  Workspace
+# ------------------------------------------------------------------
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+admission-policies = { workspace = true }
+
+# ------------------------------------------------------------------
 #  Tooling
 # ------------------------------------------------------------------
 
 [tool.ruff]
 line-length = 120
 target-version = "py313"
+src = [".", "src", "packages/*/src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]
 ignore = []
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "packages/admission-policies/tests"]
+# The simulator tests use the fake recommendation clients of the admission tests
+pythonpath = ["packages/admission-policies/tests"]
 addopts = "-q"
 
 [tool.mypy]
 python_version = "3.13"
 strict = true
-mypy_path = "src"
+mypy_path = "src:packages/admission-policies/src"
 # Strict-clean packages (the full tree is gated incrementally — see .github/workflows/ci.yml).
 packages = [
     "kavier.cli",
     "kavier.ui",
     "kavier.sdk.co2",
     "kavier.sdk.cluster",
+    "admission_policies",
 ]
 exclude = ["tests/"]
 

@@ -9,12 +9,12 @@ from typing import NamedTuple
 
 
 class Resize(NamedTuple):
-    """One admission decision that changed a job: GPUs and duration before and after."""
+    """One admission decision that changed a job: GPUs and duration (None: unknown) before and after."""
 
     orig_gpus: int
-    orig_duration_s: float
+    orig_duration_s: float | None
     new_gpus: int
-    new_duration_s: float
+    new_duration_s: float | None
 
 
 @dataclass(frozen=True)

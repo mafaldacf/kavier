@@ -11,7 +11,7 @@ import urllib.request
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from kavier.sdk.cluster.core.admission.recommender.types import (
+from admission_policies.recommender.types import (
     AlphaSize,
     AlphaSizeRequest,
     BestCandidate,
@@ -131,7 +131,7 @@ class RecommendationClient:
         # /predictions/duration (scheduling policy) when set
         self.selection_rule = selection_rule
         self.min_efficiency_ratio = min_efficiency_ratio
-        # Opaque to kavier: sent as-is in /policies/jain-fair, the service parses and validates them
+        # Opaque to the policies: sent as-is in /policies/jain-fair, the service parses and validates them
         self.flags = list(flags) if flags else None
         self.scheduling_policy = scheduling_policy
         if timeout_s <= 0 or not math.isfinite(timeout_s):

@@ -19,7 +19,7 @@ import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
-from kavier.sdk.cluster.core.admission import BaseAdmission, resized_nodes
+from admission_policies import BaseAdmission, resized_nodes
 from kavier.sdk.cluster.vocab import Oversized
 
 # Tuning switch for ``Placement.fairshare_delay_s`` (see :class:`Placement`). Fair-share delay is the
@@ -450,6 +450,8 @@ def run_backfill(
                 free[node_id] += count
             completed.add(finished_idx)
             _vc_release(vc_quotas, vc_in_use, job_by_idx[finished_idx])
+            if admission is not None:
+                admission.job_finished(job_by_idx[finished_idx].duration_s)
         if admission is not None:
             feasible_for = lambda row: _distributed_feasible(total, job_by_idx[row[0]], vc_quotas)  # noqa: E731
             if per_vc:
@@ -584,8 +586,12 @@ def _admit_fcfs(
     ``index`` is reached every earlier job's start is known and the cluster state at ``submit`` can be
     rebuilt exactly. ``log`` holds ``(submit, start, end, gpus[, idx])`` of the jobs scheduled so far: those that
     start after ``submit`` are pending, those running at ``submit`` are in use. Entries finished by
-    ``submit`` are dropped (submissions arrive in non-decreasing order, so they never matter again).
+    ``submit`` are reported to the policy and dropped (submissions arrive in non-decreasing order, so they never
+    matter again).
     """
+    for entry in log:
+        if entry[2] <= submit:
+            admission.job_finished(entry[2] - entry[1])
     log[:] = [entry for entry in log if entry[2] > submit]
     pending = [
         (entry[3], entry[0], 0, entry[4]) if len(entry) > 4 else (entry[3], entry[0], 0)
@@ -1307,6 +1313,8 @@ def run_backfill_consolidated(
                 free[node_id] += count
             completed.add(finished_idx)
             _vc_release(vc_quotas, vc_in_use, job_by_idx[finished_idx])
+            if admission is not None:
+                admission.job_finished(job_by_idx[finished_idx].duration_s)
         if admission is not None:
             feasible_for = lambda row: _consolidated_feasible(  # noqa: E731
                 empty, row[3], node_gpus, job_by_idx[row[0]], vc_quotas

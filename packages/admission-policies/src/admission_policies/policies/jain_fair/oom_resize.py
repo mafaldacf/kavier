@@ -6,9 +6,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from kavier.sdk.cluster.core.admission.policies.jain_fair.thr_resize import JainFairThrResize
-from kavier.sdk.cluster.core.admission.policies.jain_fair.thr_resize_count_penalty import JainFairThrResizeCountPenalty
-from kavier.sdk.cluster.core.admission.resize import Resize
+from admission_policies.policies.jain_fair.thr_resize import JainFairThrResize
+from admission_policies.policies.jain_fair.thr_resize_count_penalty import JainFairThrResizeCountPenalty
+from admission_policies.resize import Resize
 
 
 class JainFairOomResize(JainFairThrResize):
@@ -22,7 +22,7 @@ class JainFairOomResize(JainFairThrResize):
     service or all the training fields, the fairest size wins with no minimum, as in jain-fair-thr-resize.
     """
 
-    shared_across_queues = ("min_gpus",)  # added to the parents' (see ``BaseAdmission.for_queue``)
+    per_job_records: tuple[str, ...] = ("min_gpus",)  # added to the parents' (see ``BaseAdmission``)
     selection_rule = "fairest"
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:

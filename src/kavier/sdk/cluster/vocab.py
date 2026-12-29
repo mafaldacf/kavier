@@ -40,7 +40,7 @@ class Oversized(StrEnum):
 
 
 class Admission(StrEnum):
-    """Admission policy applied to every newly-submitted job (see :mod:`kavier.sdk.cluster.core.admission`).
+    """Admission policy applied to every newly-submitted job (see :mod:`admission_policies`).
 
     ``"none"`` (default) leaves every job as submitted; ``"jain-fair-thr-resize"``
     re-sizes a job's GPU count to maximise fairness and throughput across pending jobs once the

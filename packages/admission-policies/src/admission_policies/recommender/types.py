@@ -68,7 +68,7 @@ class AlphaSizeRequest:
     now_s: float
     trace_start_s: float
     recent_submits_s: tuple[float, ...]  # submit times of the latest arrivals before now_s
-    mean_duration_s: float  # mean duration of the jobs admitted so far
+    mean_duration_s: float | None  # mean duration of the finished jobs (None: no job has finished)
 
 
 @dataclass(frozen=True)

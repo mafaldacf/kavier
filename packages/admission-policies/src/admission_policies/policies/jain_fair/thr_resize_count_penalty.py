@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from kavier.sdk.cluster.core.admission.policies.jain_fair.thr_resize import JainFairThrResize
+from admission_policies.policies.jain_fair.thr_resize import JainFairThrResize
 
 
 class JainFairThrResizeCountPenalty(JainFairThrResize):

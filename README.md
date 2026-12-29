@@ -121,6 +121,8 @@ admission_categories:  # fewest GPUs per category (default values)
 
 To let a recommendation service choose the GPU count, set `--admission-recommender-url`. See `kavier cluster --help` for all options.
 
+The policies are in their own package, [`packages/admission-policies`](packages/admission-policies/README.md). It does not need Kavier, so a real scheduler can use it too.
+
 ### Output
 
 `--out` writes one row per job. The main columns are:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 
-from kavier.sdk.cluster.core.admission.base import BaseAdmission
+from admission_policies.base import BaseAdmission
 
 
 class Observe(BaseAdmission):
@@ -20,12 +20,12 @@ class Observe(BaseAdmission):
         now: float,
         idx: int,
         gpus: int,
-        duration_s: float,
+        duration_s: float | None,
         pending: Sequence[tuple],
         running: Sequence[int],
         feasible: Callable[[int], bool],
         is_backfill: bool = False,
-    ) -> tuple[int, float]:
+    ) -> tuple[int, float | None]:
         """Return the job unchanged."""
         if is_backfill:
             self.check_starvation(now, pending)
