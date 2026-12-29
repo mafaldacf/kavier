@@ -1,5 +1,5 @@
 """alpha-fair-thr-resize in the simulator: ``schedule()`` and the CLI. The other tests are in
-packages/admission-policies/tests."""
+internal/admission/tests of the parent repository."""
 
 from __future__ import annotations
 
@@ -75,16 +75,27 @@ def test_mean_duration_counts_only_the_jobs_finished_at_each_arrival(policy: str
     rng = random.Random(7)
     jobs = [
         {
-            "submit_s": 20.0 * i, "gpus": rng.choice([1, 2, 4, 8]), "duration_s": float(rng.choice([0, 30, 200, 900])),
-            "nodes": 1, "job_id": f"j{i}", "metadata": METADATA, "vc": rng.choice("ab"),
+            "submit_s": 20.0 * i,
+            "gpus": rng.choice([1, 2, 4, 8]),
+            "duration_s": float(rng.choice([0, 30, 200, 900])),
+            "nodes": 1,
+            "job_id": f"j{i}",
+            "metadata": METADATA,
+            "vc": rng.choice("ab"),
         }
         for i in range(60)
     ]
     client = _SharedClient(lambda r: 4)
     result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, vc_queues=vc_queues,
-        vc_quotas={"a": 8, "b": 16} if vc_queues else None, admission="alpha-fair-thr-resize",
-        admission_recommend=client.predict_duration, admission_policy_action_on="continuous",
+        jobs,
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        vc_queues=vc_queues,
+        vc_quotas={"a": 8, "b": 16} if vc_queues else None,
+        admission="alpha-fair-thr-resize",
+        admission_recommend=client.predict_duration,
+        admission_policy_action_on="continuous",
     )
     seen: list[float | None] = []
     for request in client.requests:

@@ -50,7 +50,8 @@ class JobRecord:
     ``ready_s = max(submit_s, last_dep_end_s)``; ``admission_time_s`` is the part of
     ``[halted_at_s, released_at_s]`` that falls inside ``[ready_s, start_s]``.
 
-    ``queue_time_s`` (pure queueing time after the job became ready, excluding admission wait) is split into two complementary parts:
+    ``queue_time_s`` (pure queueing time after the job became ready, excluding admission wait) is split into two
+    complementary parts:
 
     ``wait_behind_jobs_s`` (M4)
         Time from when the job became ready (``ready_s = max(submit_s, last_dep_end_s)``) until
@@ -120,14 +121,18 @@ class JobRecord:
     wait_s: float  # start - ready_s (time queued after becoming ready)
     total_wait_s: float  # start - submit_s (submission to start: dependency wait + admission_time_s + queue)
     queue_time_s: float  # wait_s minus admission_time_s (pure time in the queue; == wait_s when the job was not halted)
-    admission_time_s: float  # time held by the halt admission policy inside [ready_s, start_s] (0 when not halted); wait_s - queue_time_s
+    # time held by the halt admission policy inside [ready_s, start_s] (0 when not halted); wait_s - queue_time_s
+    admission_time_s: float
 
-    wait_behind_jobs_s: float  # M4: ready_s -> head_of_queue_s (waiting behind other pending jobs); includes fairshare_behind_s
-    wait_gpus_s: float  # M5: head_of_queue_s -> start_s (waiting for free GPU/node resources); includes fairshare_head_s
-    fairshare_delay_s: float  # M5a: time held back by the VC quota = fairshare_behind_s + fairshare_head_s (a subset of wait_s, not subtracted from M4/M5); 0 when no quota or no quota delay
+    # M4: ready_s -> head_of_queue_s (waiting behind other pending jobs); includes fairshare_behind_s
+    wait_behind_jobs_s: float
+    # M5: head_of_queue_s -> start_s (waiting for free GPU/node resources); includes fairshare_head_s
+    wait_gpus_s: float
+    # M5a: time held back by the VC quota = fairshare_behind_s + fairshare_head_s (a subset of wait_s, not subtracted
+    # from M4/M5); 0 when no quota or no quota delay
+    fairshare_delay_s: float
     fairshare_behind_s: float  # M5a-i: part of fairshare_delay_s before the job reached the head (backfill only)
     fairshare_head_s: float  # M5a-ii: part of fairshare_delay_s from the head until the job started
-
 
     runtime_s: float  # end - start (equals the job's duration)
     turnaround_s: float  # end - ready_s (wait + runtime; ready_s = max(submit_s, max dep end_s))
@@ -141,13 +146,17 @@ class JobRecord:
     # --------------------------------------
     queue_len: int = 0  # M6: other pending jobs at submit_s
     queue_gpus: int = 0  # M7: GPUs requested by those pending jobs
-    queue_gpu_growth_rate: int = 0  # M8: GPUs submitted - GPUs started in the last window (>0 = growing)
+    queue_gpu_growth_rate: float = 0  # M8: GPUs submitted - GPUs started in the last window (>0 = growing)
     gpu_deficit: int = 0  # M9: job gpus - idle GPUs at head_of_queue_s (>0 = resource contention)
-    gpu_fit_ratio: float | None = 0.0  # M10: count(nodes where gpu_slack_per_node >= 0) / req_nodes (pack view, all cluster nodes)
-    gpu_fit_ratio_spread: float = 0.0  # M11: fit count among top-req_nodes most-free nodes / req_nodes (spread/LeastAllocated view)
+    # M10: count(nodes where gpu_slack_per_node >= 0) / req_nodes (pack view, all cluster nodes)
+    gpu_fit_ratio: float | None = 0.0
+    # M11: fit count among top-req_nodes most-free nodes / req_nodes (spread/LeastAllocated view)
+    gpu_fit_ratio_spread: float = 0.0
     queue_gputime: float = 0.0  # M12: GPU-time (gpus * duration_s) of other pending jobs at submit_s
-    queue_gputime_growth_rate: float = 0.0  # M13: GPU-time submitted - GPU-time started in the last window (>0 = growing)
-    queue_len_growth_rate: float = 0.0  # jobs submitted - jobs started in the last window, normalised by window_s (jobs/s)
+    # M13: GPU-time submitted - GPU-time started in the last window (>0 = growing)
+    queue_gputime_growth_rate: float = 0.0
+    # jobs submitted - jobs started in the last window, normalised by window_s (jobs/s)
+    queue_len_growth_rate: float = 0.0
     # --------------------------------------
     # << Contention Metrics
     # --------------------------------------
@@ -175,8 +184,11 @@ class JobRecord:
     jain_index_before: float = 0.0  # resized jobs: weighted Jain index with the job at its original GPU count
     jain_index: float = 0.0  # resized jobs: weighted Jain index with the job at its new GPU count
     jain_weights: dict[str, float] = field(default_factory=dict)  # resized jobs: {category: weight} at that moment
-    queue_job_gpus: list[tuple[str, int, float, int]] = field(default_factory=list)  # (job_id, GPUs, wait until admission, jobs overtaken) of the queued jobs (queue order, without this job; only with enable_queue_snapshots)
-    new_throughput: float | None = None  # resized jobs: throughput (samples/s) of the new GPU count, when the service gave it
+    # (job_id, GPUs, wait until admission, jobs overtaken) of the queued jobs (queue order, without this job; only with
+    # enable_queue_snapshots)
+    queue_job_gpus: list[tuple[str, int, float, int]] = field(default_factory=list)
+    # resized jobs: throughput (samples/s) of the new GPU count, when the service gave it
+    new_throughput: float | None = None
     min_gpus: int | None = None  # jobs an oom-resize policy sized: fewest GPUs to avoid OOM (None: unknown)
     # jobs alpha-fair-thr-resize sized: the /policies/alpha-fair answer
     alpha: dict[str, Any] = field(default_factory=dict)
@@ -390,7 +402,7 @@ def _normalise(jobs: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _validate_dependencies(jobs: list[dict]) -> None:
+def _validate_dependencies(jobs: list[dict[str, Any]]) -> None:
     """Raise ``ValueError`` when any dependency is unknown or not strictly before the depending job.
 
     A dependency ``dep_id`` is invalid when:
@@ -403,9 +415,7 @@ def _validate_dependencies(jobs: list[dict]) -> None:
             dep = str(dep)
 
             if dep not in id_to_submit:
-                raise ValueError(
-                    f"job {j['job_id']!r} depends on {dep!r}, which is not a known job_id"
-                )
+                raise ValueError(f"job {j['job_id']!r} depends on {dep!r}, which is not a known job_id")
             if id_to_submit[dep] >= j["submit_s"]:
                 raise ValueError(
                     f"job {j['job_id']} (submit_s={j['submit_s']}) depends on {dep} "
@@ -498,10 +508,11 @@ def schedule(
     of jain-fair-thr-resize-count-penalty.
     ``admission_categories`` is an ordered ``{name: min_gpus}``
     mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is
-    ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue time of a category's pending
-    jobs exceeds ``admission_base_threshold_s`` (default 10 s; checked at every job arrival),
-    then stays on with epsilon-smoothed category weights. ``admission_policy_action_on="continuous"`` skips that
-    trigger: the policy acts on every arriving job (not with ``jain-fair-hold``, whose held jobs would never be released).
+    ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue
+    time of a category's pending jobs exceeds ``admission_base_threshold_s`` (default 10 s; checked at every job
+    arrival), then stays on with epsilon-smoothed category weights. ``admission_policy_action_on="continuous"`` skips
+    that trigger: the policy acts on every arriving job (not with ``jain-fair-hold``, whose held jobs would never be
+    released).
     In the alpha-fair policies, ``admission_alpha_ceiling_set_by`` picks the jobs that set the bar: every queued job
     with a known gain (``pending_jobs_all``, the default), the queued jobs they sized (``pending_jobs_resized``),
     every queued and running job with a known gain (``pending_and_running_jobs_all``), or the queued and running
@@ -539,7 +550,7 @@ def schedule(
         raise ValueError("vc_queues=True requires vc_quotas")
     heterogeneous = node_capacities is not None
     capacities: list[int] = []
-    if heterogeneous:
+    if node_capacities is not None:
         if num_nodes is not None or node_gpus is not None:
             raise ValueError("pass either node_capacities or num_nodes/node_gpus, not both")
         if policy in (Policy.DISTRIBUTED_FCFS, Policy.DISTRIBUTED_BACKFILL):
@@ -551,9 +562,7 @@ def schedule(
         num_nodes = len(capacities)
         node_gpus = max(capacities)  # largest node: bounds a single replica's share
     elif num_nodes is None or node_gpus is None:
-        raise ValueError(
-            "cluster needs num_nodes and node_gpus (e.g. num_nodes=4, node_gpus=8) or node_capacities"
-        )
+        raise ValueError("cluster needs num_nodes and node_gpus (e.g. num_nodes=4, node_gpus=8) or node_capacities")
     _FCFS_POLICIES = (Policy.DISTRIBUTED_FCFS, Policy.CONSOLIDATED_FCFS)
     if enable_priorities and policy in _FCFS_POLICIES:
         raise ValueError(
@@ -581,9 +590,7 @@ def schedule(
     if enable_priorities:
         missing = [j["job_id"] for j in norm if j["priority_raw"] is None]
         if missing:
-            raise ValueError(
-                f"enable_priorities=True but the following jobs have no 'priority' value: {missing}"
-            )
+            raise ValueError(f"enable_priorities=True but the following jobs have no 'priority' value: {missing}")
     # Resolve final priority value: explicit int when present, 0 otherwise.
     for j in norm:
         j["priority"] = int(j["priority_raw"]) if j["priority_raw"] is not None else 0
@@ -600,9 +607,7 @@ def schedule(
     for j in norm:
         j["dep_indices"] = [id_to_index[d] for d in j["dependencies"]]
     # normalise quotas to ints; None/empty disables quota enforcement in every kernel
-    vc_quotas_int: dict[str, int] | None = (
-        {k: int(v) for k, v in vc_quotas.items()} if vc_quotas else None
-    )
+    vc_quotas_int: dict[str, int] | None = {k: int(v) for k, v in vc_quotas.items()} if vc_quotas else None
     if vc_quotas_int:
         # skip VCs of CPU-only jobs: a quota caps GPUs, and admission never resizes a 0-GPU job
         unlisted = sorted({j["vc"] for j in norm if j["gpus"] > 0} - vc_quotas_int.keys())
@@ -622,8 +627,14 @@ def schedule(
                 )
     ejobs = [
         engine.Job(
-            j["index"], j["submit_s"], j["gpus"], j["duration_s"], j["nodes"],
-            tuple(j["dep_indices"]), j["priority"], j["vc"],
+            j["index"],
+            j["submit_s"],
+            j["gpus"],
+            j["duration_s"],
+            j["nodes"],
+            tuple(j["dep_indices"]),
+            j["priority"],
+            j["vc"],
         )
         for j in norm
     ]
@@ -673,6 +684,7 @@ def schedule(
         raise ValueError(f"admission={admission!r} needs admission_recommend (the recommendation service)")
     admission_policy: _admission.BaseAdmission | None = None
     if admission in _all_sizing_admissions:
+        fair_gpu_class: type[_admission.ResizingPolicy]
         if admission in _count_penalty_admissions:
             fair_gpu_class = _admission.JainFairThrResizeCountPenalty
         elif admission in _count_penalty_square_admissions:
@@ -734,24 +746,50 @@ def schedule(
     spread = placement == PlacementStrategy.SPREAD
     if policy == Policy.DISTRIBUTED_FCFS:
         placements = engine.run_fcfs(
-            ejobs, num_nodes, node_gpus, oversized, vc_quotas=vc_quotas_int, vc_queues=vc_queues,
+            ejobs,
+            num_nodes,
+            node_gpus,
+            oversized,
+            vc_quotas=vc_quotas_int,
+            vc_queues=vc_queues,
             admission=admission_policy,
         )
     elif policy == Policy.DISTRIBUTED_BACKFILL:
         placements = engine.run_backfill(
-            ejobs, node_gpus, num_nodes, oversized, priorities=enable_priorities,
-            vc_quotas=vc_quotas_int, vc_queues=vc_queues, admission=admission_policy,
+            ejobs,
+            node_gpus,
+            num_nodes,
+            oversized,
+            priorities=enable_priorities,
+            vc_quotas=vc_quotas_int,
+            vc_queues=vc_queues,
+            admission=admission_policy,
         )
     elif policy == Policy.CONSOLIDATED_FCFS:
         placements = engine.run_fcfs_consolidated(
-            ejobs, num_nodes, node_gpus, oversized, spread=spread,
-            heterogeneous=heterogeneous, capacities=capacities, vc_quotas=vc_quotas_int, vc_queues=vc_queues,
+            ejobs,
+            num_nodes,
+            node_gpus,
+            oversized,
+            spread=spread,
+            heterogeneous=heterogeneous,
+            capacities=capacities,
+            vc_quotas=vc_quotas_int,
+            vc_queues=vc_queues,
             admission=admission_policy,
         )
     else:  # consolidated-backfill
         placements = engine.run_backfill_consolidated(
-            ejobs, node_gpus, num_nodes, oversized, spread=spread, priorities=enable_priorities,
-            heterogeneous=heterogeneous, capacities=capacities, vc_quotas=vc_quotas_int, vc_queues=vc_queues,
+            ejobs,
+            node_gpus,
+            num_nodes,
+            oversized,
+            spread=spread,
+            priorities=enable_priorities,
+            heterogeneous=heterogeneous,
+            capacities=capacities,
+            vc_quotas=vc_quotas_int,
+            vc_queues=vc_queues,
             admission=admission_policy,
         )
 
@@ -764,20 +802,18 @@ def schedule(
             job["duration_s"] = resizes[job["index"]].new_duration_s
     # end_s keyed by job index -- used to compute dependency-aware ready_s below.
     idx_to_end_s: dict[int, float] = {
-        job["index"]: placed[job["index"]].start_s + job["duration_s"]
-        for job in norm
-        if job["index"] in placed
+        job["index"]: placed[job["index"]].start_s + job["duration_s"] for job in norm if job["index"] in placed
     }
     records: list[JobRecord] = []
     head_times: list[float] = []  # clamped head_of_queue_s, aligned with ``records``
     requested_nodes: list[int] = []  # job's requested node count (from input spec), aligned with ``records``
     record_vcs: list[str] = []  # job's VC, aligned with ``records`` (one queue per VC when vc_queues is set)
     for job in norm:
-        placement = placed.get(job["index"])
-        if placement is None:
+        placed_job = placed.get(job["index"])
+        if placed_job is None:
             continue
-        start_s = placement.start_s
-        gpus = placement.gpus
+        start_s = placed_job.start_s
+        gpus = placed_job.gpus
         runtime_s = job["duration_s"]
         end_s = start_s + runtime_s
         # ready_s: the moment the job became schedulable -- submit time, or whenever its last
@@ -793,8 +829,16 @@ def schedule(
 
         # time held by the halt admission policy that falls inside [ready_s, start_s] (0 when not halted);
         # ``queue_time_s`` is the wait with that hold removed.
-        halted_at = admission_policy.halted_at_s.get(job["index"]) if isinstance(admission_policy, _admission.JainFairHold) else None
-        released_at = admission_policy.released_at_s.get(job["index"]) if isinstance(admission_policy, _admission.JainFairHold) else None
+        halted_at = (
+            admission_policy.halted_at_s.get(job["index"])
+            if isinstance(admission_policy, _admission.JainFairHold)
+            else None
+        )
+        released_at = (
+            admission_policy.released_at_s.get(job["index"])
+            if isinstance(admission_policy, _admission.JainFairHold)
+            else None
+        )
         admission_time_s = (
             max(0.0, min(released_at, start_s) - max(halted_at, ready_s))
             if halted_at is not None and released_at is not None
@@ -805,7 +849,7 @@ def schedule(
         # head_of_queue_s: the engine records when this job first reached the head of the queue.
         # Clamp to [ready_s, start_s] so that jobs that arrive after last_start in FCFS are
         # not credited with negative wait_behind_jobs_s.
-        head_of_queue_s = max(ready_s, min(placement.head_of_queue_s, start_s))
+        head_of_queue_s = max(ready_s, min(placed_job.head_of_queue_s, start_s))
 
         # split admission_time_s by head_of_queue_s:
         # any admission halt duration before the job reaches the head of the queue is subtracted
@@ -827,8 +871,8 @@ def schedule(
         # of wait_behind_jobs_s, the part from the head on is a subset of wait_gpus_s (neither is
         # subtracted, so wait_behind_jobs_s + wait_gpus_s == queue_time_s). Clamp each part to the bucket it
         # belongs to, in case head_of_queue_s was clamped.
-        fairshare_behind_s = max(0.0, min(placement.fairshare_behind_s, wait_behind_jobs_s))
-        fairshare_head_s = max(0.0, min(placement.fairshare_head_s, wait_gpus_s))
+        fairshare_behind_s = max(0.0, min(placed_job.fairshare_behind_s, wait_behind_jobs_s))
+        fairshare_head_s = max(0.0, min(placed_job.fairshare_head_s, wait_gpus_s))
         fairshare_delay_s = fairshare_behind_s + fairshare_head_s
         head_times.append(head_of_queue_s)
         requested_nodes.append(job["nodes"])
@@ -837,7 +881,9 @@ def schedule(
         resize = resizes.get(job["index"])
         orig_gpus = resize.orig_gpus if resize else gpus
         orig_duration_s = resize.orig_duration_s if resize and resize.orig_duration_s is not None else runtime_s
-        categories = admission_policy.categories if admission != Admission.NONE else None  # none: passive policy, no categories
+        categories = (
+            admission_policy.categories if admission != Admission.NONE else None
+        )  # none: passive policy, no categories
 
         records.append(
             JobRecord(
@@ -858,7 +904,7 @@ def schedule(
                 runtime_s=runtime_s,
                 turnaround_s=end_s - ready_s,
                 energy_kwh=energy_kwh,
-                nodes=placement.nodes,
+                nodes=placed_job.nodes,
                 dependencies=tuple(job["dependencies"]),
                 priority=job["priority"],
                 vc=job["vc"],
@@ -871,28 +917,56 @@ def schedule(
                 orig_nodes=job["nodes"],
                 orig_category=categories.name(orig_gpus) if categories else "",
                 category=categories.name(gpus) if categories else "",
-                target_gpu=admission_policy.best_gpus.get(job["index"], 0) if isinstance(admission_policy, _admission.ResizingPolicy) else 0,
-                target_nodes=admission_policy.best_nodes.get(job["index"], 0) if isinstance(admission_policy, _admission.ResizingPolicy) else 0,
-                capped_reason=admission_policy.capped_reasons.get(job["index"], "") if isinstance(admission_policy, _admission.ResizingPolicy) else "",
+                target_gpu=admission_policy.best_gpus.get(job["index"], 0)
+                if isinstance(admission_policy, _admission.ResizingPolicy)
+                else 0,
+                target_nodes=admission_policy.best_nodes.get(job["index"], 0)
+                if isinstance(admission_policy, _admission.ResizingPolicy)
+                else 0,
+                capped_reason=admission_policy.capped_reasons.get(job["index"], "")
+                if isinstance(admission_policy, _admission.ResizingPolicy)
+                else "",
                 recommendation_used=isinstance(admission_policy, _admission.ResizingPolicy)
                 and job["index"] in admission_policy.recommendation_used,
-                recommendation_source=admission_policy.recommendation_source.get(job["index"], "none") if isinstance(admission_policy, _admission.ResizingPolicy) else "none",
-                recommendation_fallback_reason=admission_policy.recommendation_fallback_reason.get(job["index"], "") if isinstance(admission_policy, _admission.ResizingPolicy) else "",
-                recommendation_linear_estimate=admission_policy.recommendation_linear_estimates.get(job["index"]) if isinstance(admission_policy, _admission.ResizingPolicy) else None,
-
-                jain_index_before=admission_policy.jain_index_before.get(job["index"], 0.0) if isinstance(admission_policy, _admission.ResizingPolicy) else 0.0,
-                jain_index=admission_policy.jain_index.get(job["index"], 0.0) if isinstance(admission_policy, _admission.ResizingPolicy) else 0.0,
-                jain_weights=dict(admission_policy.jain_weights.get(job["index"], {})) if isinstance(admission_policy, _admission.ResizingPolicy) else {},
-                queue_job_gpus=list(admission_policy.queue_job_gpus.get(job["index"], [])) if isinstance(admission_policy, _admission.ResizingPolicy) else [],
-                new_throughput=admission_policy.new_throughput.get(job["index"]) if isinstance(admission_policy, _admission.ResizingPolicy) else None,
+                recommendation_source=admission_policy.recommendation_source.get(job["index"], "none")
+                if isinstance(admission_policy, _admission.ResizingPolicy)
+                else "none",
+                recommendation_fallback_reason=admission_policy.recommendation_fallback_reason.get(job["index"], "")
+                if isinstance(admission_policy, _admission.ResizingPolicy)
+                else "",
+                recommendation_linear_estimate=admission_policy.recommendation_linear_estimates.get(job["index"])
+                if isinstance(admission_policy, _admission.ResizingPolicy)
+                else None,
+                jain_index_before=admission_policy.jain_index_before.get(job["index"], 0.0)
+                if isinstance(admission_policy, _admission.ResizingPolicy)
+                else 0.0,
+                jain_index=admission_policy.jain_index.get(job["index"], 0.0)
+                if isinstance(admission_policy, _admission.ResizingPolicy)
+                else 0.0,
+                jain_weights=dict(admission_policy.jain_weights.get(job["index"], {}))
+                if isinstance(admission_policy, _admission.ResizingPolicy)
+                else {},
+                queue_job_gpus=list(admission_policy.queue_job_gpus.get(job["index"], []))
+                if isinstance(admission_policy, _admission.ResizingPolicy)
+                else [],
+                new_throughput=admission_policy.new_throughput.get(job["index"])
+                if isinstance(admission_policy, _admission.ResizingPolicy)
+                else None,
                 min_gpus=(
                     admission_policy.min_gpus.get(job["index"])
-                    if isinstance(admission_policy, _admission.JainFairOomResize) else None
+                    if isinstance(admission_policy, _admission.JainFairOomResize)
+                    else None
                 ),
                 alpha=dict(getattr(admission_policy, "alpha_details", {}).get(job["index"], {})),
-                halted_at_s=admission_policy.halted_at_s.get(job["index"], 0.0) if isinstance(admission_policy, _admission.JainFairHold) else 0.0,
-                released_at_s=admission_policy.released_at_s.get(job["index"], 0.0) if isinstance(admission_policy, _admission.JainFairHold) else 0.0,
-                halted_by=admission_policy.halted_by.get(job["index"], "") if isinstance(admission_policy, _admission.JainFairHold) else "",
+                halted_at_s=admission_policy.halted_at_s.get(job["index"], 0.0)
+                if isinstance(admission_policy, _admission.JainFairHold)
+                else 0.0,
+                released_at_s=admission_policy.released_at_s.get(job["index"], 0.0)
+                if isinstance(admission_policy, _admission.JainFairHold)
+                else 0.0,
+                halted_by=admission_policy.halted_by.get(job["index"], "")
+                if isinstance(admission_policy, _admission.JainFairHold)
+                else "",
             )
         )
 
@@ -909,16 +983,39 @@ def schedule(
     # depends on when other jobs start), so they can only be computed after all records exist.
     # Hence the records are rebuilt here with the contention fields filled in (JobRecord is frozen).
     contention = _metrics.contention_metrics(
-        [(r.submit_s, r.start_s, r.end_s, r.gpus, h, r.nodes, rn)
-         for r, h, rn in zip(records, head_times, requested_nodes)],
+        [
+            (r.submit_s, r.start_s, r.end_s, r.gpus, h, r.nodes, rn)
+            for r, h, rn in zip(records, head_times, requested_nodes)
+        ],
         capacity,
         queue_growth_window_m,
         capacities if heterogeneous else node_gpus,
         vcs=record_vcs if vc_quotas_int and vc_queues else None,  # per-VC queue measurements only with VC queues
     )
     records = [
-        replace(r, queue_len=queue_len, queue_gpus=queue_gpus, queue_gpu_growth_rate=queue_gpu_growth_rate, gpu_deficit=gpu_deficit, gpu_fit_ratio=gpu_fit_ratio, gpu_fit_ratio_spread=gpu_fit_ratio_spread, queue_gputime=queue_gputime, queue_gputime_growth_rate=queue_gputime_growth_rate, queue_len_growth_rate=queue_len_growth_rate)
-        for r, (queue_len, queue_gpus, queue_gpu_growth_rate, gpu_deficit, gpu_fit_ratio, gpu_fit_ratio_spread, queue_gputime, queue_gputime_growth_rate, queue_len_growth_rate) in zip(records, contention)
+        replace(
+            r,
+            queue_len=queue_len,
+            queue_gpus=queue_gpus,
+            queue_gpu_growth_rate=queue_gpu_growth_rate,
+            gpu_deficit=gpu_deficit,
+            gpu_fit_ratio=gpu_fit_ratio,
+            gpu_fit_ratio_spread=gpu_fit_ratio_spread,
+            queue_gputime=queue_gputime,
+            queue_gputime_growth_rate=queue_gputime_growth_rate,
+            queue_len_growth_rate=queue_len_growth_rate,
+        )
+        for r, (
+            queue_len,
+            queue_gpus,
+            queue_gpu_growth_rate,
+            gpu_deficit,
+            gpu_fit_ratio,
+            gpu_fit_ratio_spread,
+            queue_gputime,
+            queue_gputime_growth_rate,
+            queue_len_growth_rate,
+        ) in zip(records, contention)
     ]
     # --------------------------------------
     # << Contention Metrics
@@ -948,21 +1045,28 @@ def schedule(
                 f"and cannot fit the cluster (capacity {capacity} GPUs)"
             )
         elif quota is not None and requested > quota:
-            drop_reasons[job["job_id"]] = (
-                f"vc quota: requests {requested} GPUs but VC {job['vc']!r} quota is {quota}"
-            )
+            drop_reasons[job["job_id"]] = f"vc quota: requests {requested} GPUs but VC {job['vc']!r} quota is {quota}"
         else:
             drop_reasons[job["job_id"]] = "dropped: could not be scheduled"
     cluster, timeline = _summarise(records, capacity)
     nodes = _node_records(records, capacities if heterogeneous else [node_gpus] * num_nodes)
-    jain_trace = sorted(admission_policy.jain_trace or [], key=lambda point: point[0]) if admission_policy is not None else []
+    jain_trace = (
+        sorted(admission_policy.jain_trace or [], key=lambda point: point[0]) if admission_policy is not None else []
+    )
     if jain_trace:
         cluster = replace(cluster, avg_jain_index=sum(point[3] for point in jain_trace) / len(jain_trace))
     elif admission_policy is not None and admission_policy.jain_sum.count:  # trace not kept
         cluster = replace(cluster, avg_jain_index=admission_policy.jain_sum.total / admission_policy.jain_sum.count)
     return ClusterSimResult(
-        policy=policy, jobs=records, cluster=cluster, timeline=timeline, dropped=dropped, nodes=nodes,
-        drop_reasons=drop_reasons, admission=admission, jain_trace=jain_trace,
+        policy=policy,
+        jobs=records,
+        cluster=cluster,
+        timeline=timeline,
+        dropped=dropped,
+        nodes=nodes,
+        drop_reasons=drop_reasons,
+        admission=admission,
+        jain_trace=jain_trace,
         queue_snapshots=sorted(admission_policy.queue_snapshots or [], key=lambda s: s["time_s"]),
     )
 

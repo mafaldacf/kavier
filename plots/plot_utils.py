@@ -55,6 +55,7 @@ COL_METADATA = "metadata.source"
 # Helpers
 # ---------------------------------------------------------------------------
 
+
 def base_uid(uid: str) -> str:
     """Strip a known patching-entity prefix from a UID, if present.
 
@@ -90,10 +91,7 @@ def load_and_merge(path: Path) -> pd.DataFrame:
     bad = df[~df[COL_METADATA].isin(allowed)]
     if not bad.empty:
         values = bad[COL_METADATA].unique().tolist()
-        sys.exit(
-            f"ERROR: {path} contains invalid {COL_METADATA} values: {values}. "
-            f"Only {sorted(allowed)} are allowed."
-        )
+        sys.exit(f"ERROR: {path} contains invalid {COL_METADATA} values: {values}. Only {sorted(allowed)} are allowed.")
 
     fix_mask = df[COL_METADATA] == FIX_JOB_METADATA
     if not fix_mask.any():
@@ -110,19 +108,14 @@ def load_and_merge(path: Path) -> pd.DataFrame:
         try:
             deps = json.loads(raw_deps) if isinstance(raw_deps, str) else []
         except (json.JSONDecodeError, TypeError):
-            sys.exit(
-                f"ERROR: {path}: fix-job '{fix_row.job_id}' has unparseable dependencies: {raw_deps!r}"
-            )
+            sys.exit(f"ERROR: {path}: fix-job '{fix_row.job_id}' has unparseable dependencies: {raw_deps!r}")
         if len(deps) != 1:
             sys.exit(
-                f"ERROR: {path}: fix-job '{fix_row.job_id}' must have exactly 1 dependency, "
-                f"got {len(deps)}: {deps}"
+                f"ERROR: {path}: fix-job '{fix_row.job_id}' must have exactly 1 dependency, got {len(deps)}: {deps}"
             )
         parent_id = deps[0]
         if parent_id not in job_id_to_idx:
-            sys.exit(
-                f"ERROR: {path}: fix-job '{fix_row.job_id}' references unknown parent '{parent_id}'."
-            )
+            sys.exit(f"ERROR: {path}: fix-job '{fix_row.job_id}' references unknown parent '{parent_id}'.")
         parent_idx = job_id_to_idx[parent_id]
         for col in additive_cols:
             df.at[parent_idx, col] += getattr(fix_row, col)

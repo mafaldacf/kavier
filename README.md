@@ -121,7 +121,7 @@ admission_categories:  # fewest GPUs per category (default values)
 
 To let a recommendation service choose the GPU count, set `--admission-recommender-url`. See `kavier cluster --help` for all options.
 
-The policies are in their own package, [`packages/admission-policies`](packages/admission-policies/README.md). It does not need Kavier, so a real scheduler can use it too.
+The policies are in their own package, in the repository that has Kavier as a submodule. `make kavier` of that repository links the package to `.admission`, and a plain `uv sync` fails without that link. To install without the policies, as CI does, run `uv sync --frozen --no-install-package admission-policies` and then use `uv run --no-sync`. Everything but `kavier cluster` works. The package does not need Kavier, so a real scheduler can use it too.
 
 ### Output
 

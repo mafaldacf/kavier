@@ -14,6 +14,9 @@ from pathlib import Path
 
 import pytest
 
+# The cluster simulator does not load without the policies
+pytest.importorskip("admission_policies")
+
 
 def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, "-m", "kavier.cli", "cluster", *args], capture_output=True, text=True)
@@ -202,10 +205,22 @@ def test_cluster_cli_dropped_job_row_keeps_its_vc(tmp_path: Path) -> None:
     quotas = tmp_path / "quotas.csv"
     quotas.write_text("vc,quota_gpus\na,4\n")
     out = tmp_path / "per_job.csv"
-    proc = _run([
-        "--jobs", str(jobs), "--num-nodes", "1", "--node-gpus", "8", "--vc-quotas", str(quotas),
-        "--oversized", "drop", "--out", str(out),
-    ])
+    proc = _run(
+        [
+            "--jobs",
+            str(jobs),
+            "--num-nodes",
+            "1",
+            "--node-gpus",
+            "8",
+            "--vc-quotas",
+            str(quotas),
+            "--oversized",
+            "drop",
+            "--out",
+            str(out),
+        ]
+    )
     assert proc.returncode == 0, proc.stderr
     rows = {r["job_id"]: r for r in csv.DictReader(out.read_text().splitlines())}
     assert rows["j0"]["vc"] == "a"
@@ -228,10 +243,23 @@ def _write_vc_queue_inputs(tmp_path: Path) -> tuple[Path, Path]:
 def _run_vc_queue_cli(tmp_path: Path, *extra: str) -> dict[str, dict[str, str]]:
     jobs, quotas = _write_vc_queue_inputs(tmp_path)
     out = tmp_path / "per_job.csv"
-    proc = _run([
-        "--jobs", str(jobs), "--policy", "distributed-fcfs", "--num-nodes", "2", "--node-gpus", "8",
-        "--vc-quotas", str(quotas), "--out", str(out), *extra,
-    ])
+    proc = _run(
+        [
+            "--jobs",
+            str(jobs),
+            "--policy",
+            "distributed-fcfs",
+            "--num-nodes",
+            "2",
+            "--node-gpus",
+            "8",
+            "--vc-quotas",
+            str(quotas),
+            "--out",
+            str(out),
+            *extra,
+        ]
+    )
     assert proc.returncode == 0, proc.stderr
     return {r["job_id"]: r for r in csv.DictReader(out.read_text().splitlines())}
 
@@ -269,10 +297,24 @@ def test_cluster_cli_reports_drop_reason_in_summary_and_csv(tmp_path: Path) -> N
     quotas = tmp_path / "quotas.csv"
     quotas.write_text("vc,quota_gpus\na,4\n")
     out = tmp_path / "per_job.csv"
-    proc = _run([
-        "--jobs", str(jobs), "--policy", "distributed-backfill", "--num-nodes", "1", "--node-gpus", "8",
-        "--vc-quotas", str(quotas), "--oversized", "drop", "--out", str(out),
-    ])
+    proc = _run(
+        [
+            "--jobs",
+            str(jobs),
+            "--policy",
+            "distributed-backfill",
+            "--num-nodes",
+            "1",
+            "--node-gpus",
+            "8",
+            "--vc-quotas",
+            str(quotas),
+            "--oversized",
+            "drop",
+            "--out",
+            str(out),
+        ]
+    )
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout[proc.stdout.index("{") :])
     assert payload["dropped"] == ["j1"]

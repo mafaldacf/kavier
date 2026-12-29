@@ -36,7 +36,7 @@ matplotlib.use("Agg")
 
 # Import shared utilities (same directory)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from plot_utils import PERCENTAGES, SEEDS, load_and_merge, group_mean_jct  # noqa: E402
+from plot_utils import PERCENTAGES, SEEDS, group_mean_jct, load_and_merge  # noqa: E402
 
 # Percentage used as the all-baseline reference (denominator of every ratio).
 REFERENCE_PCT = 0
@@ -106,7 +106,7 @@ def main() -> None:
 
     series = [
         ("non_participant", "Baseline jobs", "-"),
-        ("all",      "All jobs",      "--"),
+        ("all", "All jobs", "--"),
     ]
 
     all_values = []
@@ -114,7 +114,7 @@ def main() -> None:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # silence all-NaN slice warnings
             means = np.nanmean(data[key], axis=1)
-            stds  = np.nanstd(data[key], axis=1, ddof=1)
+            stds = np.nanstd(data[key], axis=1, ddof=1)
 
         valid = ~np.isnan(means)
         all_values.extend((means[valid] + stds[valid]).tolist())

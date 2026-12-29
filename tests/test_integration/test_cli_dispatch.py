@@ -87,6 +87,7 @@ def test_valid_command_routes_to_that_engine_with_trailing_argv_forwarded(comman
     # Oracle: forwarded argv == input argv minus the leading command token.
     # Falsification: routing "energy" to the carbon engine, dropping/reordering the tail, or a
     # missing route (KeyError) all turn this red.
+    pytest.importorskip("admission_policies")  # `cluster` does not load without the policies
     calls: dict[str, list[str] | None] = {}
     for name in _SUBCOMMANDS:
         module_main = f"kavier.cli.{name}.main"

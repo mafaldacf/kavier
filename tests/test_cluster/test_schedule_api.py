@@ -143,7 +143,6 @@ def test_placement_default_is_pack() -> None:
     assert [(j.job_id, j.nodes) for j in explicit.jobs] == [(j.job_id, j.nodes) for j in default.jobs]
 
 
-
 # ---------------------------------------------------------------------------
 # Priority scheduling tests
 # ---------------------------------------------------------------------------
@@ -164,13 +163,11 @@ def test_higher_priority_job_runs_before_lower_priority(policy: str) -> None:
     one can run at a time — the high-priority job must start first.
     """
     jobs = [
-        {"job_id": "blocker", "submit_s": 0,  "gpus": 4, "duration_s": 100, "nodes": 1, "priority": 5},
-        {"job_id": "low",     "submit_s": 10, "gpus": 4, "duration_s": 10,  "nodes": 1, "priority": 1},
-        {"job_id": "high",    "submit_s": 11, "gpus": 4, "duration_s": 10,  "nodes": 1, "priority": 10},
+        {"job_id": "blocker", "submit_s": 0, "gpus": 4, "duration_s": 100, "nodes": 1, "priority": 5},
+        {"job_id": "low", "submit_s": 10, "gpus": 4, "duration_s": 10, "nodes": 1, "priority": 1},
+        {"job_id": "high", "submit_s": 11, "gpus": 4, "duration_s": 10, "nodes": 1, "priority": 10},
     ]
-    res = schedule(
-        jobs, policy=policy, num_nodes=1, node_gpus=4, enable_priorities=True
-    )
+    res = schedule(jobs, policy=policy, num_nodes=1, node_gpus=4, enable_priorities=True)
     by_id = {j.job_id: j for j in res.jobs}
     # high-priority job must start before low-priority job (both were waiting; high wins)
     assert by_id["high"].start_s < by_id["low"].start_s, (
@@ -182,13 +179,11 @@ def test_higher_priority_job_runs_before_lower_priority(policy: str) -> None:
 def test_equal_priority_preserves_fifo_order(policy: str) -> None:
     """When all jobs share the same priority, arrival order (FIFO) must be preserved."""
     jobs = [
-        {"job_id": "first",  "submit_s": 0, "gpus": 4, "duration_s": 10, "nodes": 1, "priority": 5},
+        {"job_id": "first", "submit_s": 0, "gpus": 4, "duration_s": 10, "nodes": 1, "priority": 5},
         {"job_id": "second", "submit_s": 1, "gpus": 4, "duration_s": 10, "nodes": 1, "priority": 5},
-        {"job_id": "third",  "submit_s": 2, "gpus": 4, "duration_s": 10, "nodes": 1, "priority": 5},
+        {"job_id": "third", "submit_s": 2, "gpus": 4, "duration_s": 10, "nodes": 1, "priority": 5},
     ]
-    res = schedule(
-        jobs, policy=policy, num_nodes=1, node_gpus=4, enable_priorities=True
-    )
+    res = schedule(jobs, policy=policy, num_nodes=1, node_gpus=4, enable_priorities=True)
     by_id = {j.job_id: j for j in res.jobs}
     assert by_id["first"].start_s <= by_id["second"].start_s <= by_id["third"].start_s
 

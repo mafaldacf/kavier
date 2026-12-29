@@ -1,6 +1,6 @@
 """Admission policies in the simulator: the four scheduling policies, one policy per VC, and the CLI / YAML config.
 
-The tests that need no simulator are in packages/admission-policies/tests.
+The tests that need no simulator are in internal/admission/tests of the parent repository.
 
 Oracles are hand-derived (see each test), not copied from a run.
 """
@@ -40,8 +40,8 @@ def _starvation_jobs() -> list[dict]:
     """Cluster 2 nodes x 8 = 16 GPUs. A 16-GPU 'hog' (M) runs until t=1000. A 2-GPU (XS) and a 6-GPU (S)
     job queue behind it from t=1. A 3-GPU (S) job arrives at t=100 with a 10 s threshold.
 
-    At t=100 XS and S are starved, so jain-fair-thr-resize resizes the late job. Its candidates are 1, 2, 3, 4, 8 and 16 GPUs
-    (powers of two up to the largest request, plus its own size). It grows to 4 GPUs, and its 100 s duration
+    At t=100 XS and S are starved, so jain-fair-thr-resize resizes the late job. Its candidates are 1, 2, 3, 4, 8 and
+    16 GPUs (powers of two up to the largest request, plus its own size). It grows to 4 GPUs, and its 100 s duration
     becomes 75 s.
     """
     return [
@@ -82,8 +82,13 @@ def test_without_the_jain_trace_the_average_is_still_computed(admission: str, vc
     # Only a running sum is kept. The per-VC copies share it, or the parent would see no point.
     jobs = [{**job, "vc": "vc_a"} for job in _starvation_jobs()]
     kw = {
-        "policy": "consolidated-backfill", "num_nodes": 2, "node_gpus": 8, "admission": admission,
-        "admission_base_threshold_s": 10.0, "vc_quotas": _VC_QUOTAS if vc_queues else None, "vc_queues": vc_queues,
+        "policy": "consolidated-backfill",
+        "num_nodes": 2,
+        "node_gpus": 8,
+        "admission": admission,
+        "admission_base_threshold_s": 10.0,
+        "vc_quotas": _VC_QUOTAS if vc_queues else None,
+        "vc_queues": vc_queues,
     }
     on = schedule(jobs, **kw)
     off = schedule(jobs, **kw, record_jain_trace=False)
@@ -93,15 +98,24 @@ def test_without_the_jain_trace_the_average_is_still_computed(admission: str, vc
 
 
 def test_without_admission_details_the_details_only_records_are_skipped() -> None:
-    kw = {"policy": "consolidated-backfill", "num_nodes": 2, "node_gpus": 8, "admission": "jain-fair-thr-resize",
-          "admission_base_threshold_s": 10.0}
+    kw = {
+        "policy": "consolidated-backfill",
+        "num_nodes": 2,
+        "node_gpus": 8,
+        "admission": "jain-fair-thr-resize",
+        "admission_base_threshold_s": 10.0,
+    }
     on = schedule(_starvation_jobs(), **kw)
     off = schedule(_starvation_jobs(), **kw, record_admission_details=False)
     assert _key(off) == _key(on)  # the same schedule and resizes
     late_on = next(r for r in on.jobs if r.job_id == "late")
     late_off = next(r for r in off.jobs if r.job_id == "late")
     assert late_on.resized and late_on.jain_index > 0 and late_on.jain_weights
-    assert late_off.resized and (late_off.jain_index_before, late_off.jain_index, late_off.jain_weights) == (0.0, 0.0, {})
+    assert late_off.resized and (late_off.jain_index_before, late_off.jain_index, late_off.jain_weights) == (
+        0.0,
+        0.0,
+        {},
+    )
     assert off.cluster.avg_jain_index == on.cluster.avg_jain_index  # the trace is a separate setting
 
 
@@ -117,7 +131,11 @@ def test_policy_dormant_below_threshold_changes_nothing(policy: str) -> None:
 @pytest.mark.parametrize("policy", POLICIES)
 def test_policy_resizes_the_late_job_and_records_the_change(policy: str) -> None:
     result = schedule(
-        _starvation_jobs(), policy=policy, num_nodes=2, node_gpus=8, admission="jain-fair-thr-resize",
+        _starvation_jobs(),
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission="jain-fair-thr-resize",
         admission_base_threshold_s=10.0,
     )
     rec = {r.job_id: r for r in result.jobs}
@@ -129,10 +147,13 @@ def test_policy_resizes_the_late_job_and_records_the_change(policy: str) -> None
     assert (late.orig_category, late.category) == ("S", "S")
     assert rec["hog"].category == "M" and rec["hog"].orig_gpus == 16
     assert result.admission == "jain-fair-thr-resize"
+
+
 _HOLD_JOBS = [
-    # hog (16 GPUs) runs 0..1000; s1, s2 (6 GPUs) queue behind it from t=1, so at t=100 S is the dominant starved category.
-    # At t=100 jain-fair-thr-resize would grow 'late_s' (4 -> 8). It grows 'late_xs' (2 -> 4), or shrinks it (2 -> 1) when every
-    # candidate is weighed with the category of the requested size (compute_weights_for_original_sizes).
+    # hog (16 GPUs) runs 0..1000; s1, s2 (6 GPUs) queue behind it from t=1, so at t=100 S is the dominant starved
+    # category. At t=100 jain-fair-thr-resize would grow 'late_s' (4 -> 8). It grows 'late_xs' (2 -> 4), or shrinks it
+    # (2 -> 1) when every candidate is weighed with the category of the requested size
+    # (compute_weights_for_original_sizes).
     {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
     {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s1"},
     {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s2"},
@@ -146,11 +167,14 @@ _HOLD_JOBS = [
 def test_policy_hold_holds_the_jobs_fair_gpu_would_resize_and_never_resizes(
     policy: str, original_weights: bool, late_xs_gpus: int
 ) -> None:
-    # Hold evaluates each arrival like jain-fair-thr-resize: both late jobs would change size, so both are held with their
-    # original size until the hog ends the starvation (t=1000). The jobs that keep their size (hog, s1, s2: submitted
-    # before the starvation) are not held. Nothing is resized.
+    # Hold evaluates each arrival like jain-fair-thr-resize: both late jobs would change size, so both are held with
+    # their original size until the hog ends the starvation (t=1000). The jobs that keep their size (hog, s1, s2:
+    # submitted before the starvation) are not held. Nothing is resized.
     kw = {
-        "policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0,
+        "policy": policy,
+        "num_nodes": 2,
+        "node_gpus": 8,
+        "admission_base_threshold_s": 10.0,
         "admission_compute_weights_for_original_sizes": original_weights,
     }
     fair = {r.job_id: r for r in schedule(_HOLD_JOBS, admission="jain-fair-thr-resize", **kw).jobs}
@@ -179,8 +203,15 @@ def test_policy_hold_holds_both_a_grow_and_a_shrink(policy: str) -> None:
         {"submit_s": 100.0, "gpus": 3, "duration_s": 100.0, "nodes": 1, "job_id": "late3"},
     ]
     result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="jain-fair-hold", admission_base_threshold_s=10.0,
-        admission_dominant_share=0.5, admission_max_growth_factor=2, admission_trigger_overtaken=0,
+        jobs,
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission="jain-fair-hold",
+        admission_base_threshold_s=10.0,
+        admission_dominant_share=0.5,
+        admission_max_growth_factor=2,
+        admission_trigger_overtaken=0,
     )
     rec = {r.job_id: r for r in result.jobs}
     assert rec["late12"].halted and rec["late3"].halted
@@ -192,7 +223,8 @@ def test_policy_hold_holds_both_a_grow_and_a_shrink(policy: str) -> None:
 
 @pytest.mark.parametrize("policy", POLICIES)
 def test_fair_gpu_counts_resizes_up_and_down(policy: str) -> None:
-    # Same trace as `test_policy_hold_holds_both_a_grow_and_a_shrink`: jain-fair-thr-resize grows 'late3' and shrinks 'late12'.
+    # Same trace as `test_policy_hold_holds_both_a_grow_and_a_shrink`: jain-fair-thr-resize grows 'late3' and shrinks
+    # 'late12'.
     jobs = [
         {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog"},
         {"submit_s": 1.0, "gpus": 2, "duration_s": 10.0, "nodes": 1, "job_id": "xs"},
@@ -201,8 +233,15 @@ def test_fair_gpu_counts_resizes_up_and_down(policy: str) -> None:
         {"submit_s": 100.0, "gpus": 3, "duration_s": 100.0, "nodes": 1, "job_id": "late3"},
     ]
     result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="jain-fair-thr-resize", admission_base_threshold_s=10.0,
-        admission_dominant_share=0.5, admission_max_growth_factor=2, admission_trigger_overtaken=0,
+        jobs,
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission="jain-fair-thr-resize",
+        admission_base_threshold_s=10.0,
+        admission_dominant_share=0.5,
+        admission_max_growth_factor=2,
+        admission_trigger_overtaken=0,
     )
     rec = {r.job_id: r for r in result.jobs}
     assert rec["late3"].gpus > rec["late3"].orig_gpus and rec["late12"].gpus < rec["late12"].orig_gpus
@@ -222,8 +261,13 @@ def test_custom_categories_change_the_decision(policy: str) -> None:
     # With {A: 1, B: 3, C: 9} the 3-GPU job is in B. Pending XS(2) -> A, M(6) -> B; hog (16) -> C has
     # weight 0. The job grows to 4 GPUs, still in B.
     result = schedule(
-        _starvation_jobs(), policy=policy, num_nodes=2, node_gpus=8, admission="jain-fair-thr-resize",
-        admission_base_threshold_s=10.0, admission_categories={"A": 1, "B": 3, "C": 9},
+        _starvation_jobs(),
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission="jain-fair-thr-resize",
+        admission_base_threshold_s=10.0,
+        admission_categories={"A": 1, "B": 3, "C": 9},
     )
     late = next(r for r in result.jobs if r.job_id == "late")
     assert (late.orig_category, late.category, late.gpus) == ("B", "B", 4)
@@ -255,8 +299,13 @@ def test_vc_quota_bounds_resized_jobs(policy: str) -> None:
     for job in jobs:
         job["vc"] = "a"
     result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, vc_quotas={"a": 16},
-        admission="jain-fair-thr-resize", admission_base_threshold_s=10.0,
+        jobs,
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        vc_quotas={"a": 16},
+        admission="jain-fair-thr-resize",
+        admission_base_threshold_s=10.0,
     )
     assert all(r.gpus <= 16 for r in result.jobs)
     assert not result.dropped
@@ -266,14 +315,20 @@ def test_vc_quota_bounds_resized_jobs(policy: str) -> None:
 @pytest.mark.parametrize("vc_queues", [False, True])
 @pytest.mark.parametrize("policy", POLICIES)
 def test_resized_job_stays_within_its_vc_quota(policy: str, vc_queues: bool, admission: str) -> None:
-    """Same trace as ``_HOLD_JOBS``, where jain-fair-thr-resize grows 'late_s' from 4 to 8 GPUs, but the S jobs run in a VC
-    with a 6-GPU quota. A job above its VC quota can never start, so it was dropped. In a strict VC queue it also
-    blocked 'after', the next job of its VC, which was dropped too."""
+    """Same trace as ``_HOLD_JOBS``, where jain-fair-thr-resize grows 'late_s' from 4 to 8 GPUs, but the S jobs run
+    in a VC with a 6-GPU quota. A job above its VC quota can never start, so it was dropped. In a strict VC queue it
+    also blocked 'after', the next job of its VC, which was dropped too."""
     jobs = [{**job, "vc": "big" if job["job_id"] == "hog" else "small"} for job in _HOLD_JOBS]
     jobs.append({"submit_s": 200.0, "gpus": 1, "duration_s": 10.0, "nodes": 1, "job_id": "after", "vc": "small"})
     result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, admission=admission, admission_base_threshold_s=10.0,
-        vc_quotas={"big": 16, "small": 6}, vc_queues=vc_queues,
+        jobs,
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission=admission,
+        admission_base_threshold_s=10.0,
+        vc_quotas={"big": 16, "small": 6},
+        vc_queues=vc_queues,
     )
     assert not result.dropped
     assert any(r.resized for r in result.jobs)  # the policy still acts, within the quota
@@ -297,9 +352,7 @@ def test_invalid_admission_rejected() -> None:
 
 def test_invalid_categories_rejected_by_schedule() -> None:
     with pytest.raises(ValueError, match="must start at 1"):
-        schedule(
-            [(0, 1, 1)], num_nodes=1, node_gpus=1, admission="jain-fair-thr-resize", admission_categories={"S": 4}
-        )
+        schedule([(0, 1, 1)], num_nodes=1, node_gpus=1, admission="jain-fair-thr-resize", admission_categories={"S": 4})
 
 
 # ---------------------------------------------------------------- one policy per VC (vc_queues)
@@ -314,8 +367,15 @@ def test_vc_queues_resize_is_recorded_and_only_the_starved_vc_is_resized(policy:
     jobs = [{**job, "vc": "vc_a"} for job in _starvation_jobs()]
     jobs.append({"submit_s": 100.0, "gpus": 4, "duration_s": 100.0, "nodes": 1, "job_id": "other", "vc": "vc_b"})
     result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="jain-fair-thr-resize", admission_base_threshold_s=10.0,
-        vc_quotas=_VC_QUOTAS, vc_queues=True, enable_queue_snapshots=True,
+        jobs,
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission="jain-fair-thr-resize",
+        admission_base_threshold_s=10.0,
+        vc_quotas=_VC_QUOTAS,
+        vc_queues=True,
+        enable_queue_snapshots=True,
     )
     rec = {r.job_id: r for r in result.jobs}
     assert [j for j, r in rec.items() if r.resized] == ["late"]
@@ -336,8 +396,14 @@ def test_vc_queues_hold_is_recorded_and_only_the_starved_vc_holds(policy: str) -
     jobs = [{**job, "vc": "vc_a"} for job in _HOLD_JOBS]
     jobs.append({"submit_s": 100.0, "gpus": 2, "duration_s": 50.0, "nodes": 1, "job_id": "other_xs", "vc": "vc_b"})
     result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="jain-fair-hold", admission_base_threshold_s=10.0,
-        vc_quotas=_VC_QUOTAS, vc_queues=True,
+        jobs,
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission="jain-fair-hold",
+        admission_base_threshold_s=10.0,
+        vc_quotas=_VC_QUOTAS,
+        vc_queues=True,
     )
     rec = {r.job_id: r for r in result.jobs}
     assert sorted(j for j, r in rec.items() if r.halted) == ["late_s", "late_xs"]
@@ -360,8 +426,14 @@ def test_vc_queues_hold_releases_on_a_tick_with_no_arrivals(policy: str) -> None
     jobs = [{**job, "vc": "vc_a"} for job in _HOLD_JOBS]
     jobs.append({"submit_s": 1.0, "gpus": 2, "duration_s": 5000.0, "nodes": 1, "job_id": "b_wait", "vc": "vc_b"})
     result = schedule(
-        jobs, policy=policy, num_nodes=2, node_gpus=8, admission="jain-fair-hold", admission_base_threshold_s=10.0,
-        vc_quotas=_VC_QUOTAS, vc_queues=True,
+        jobs,
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission="jain-fair-hold",
+        admission_base_threshold_s=10.0,
+        vc_quotas=_VC_QUOTAS,
+        vc_queues=True,
     )
     rec = {r.job_id: r for r in result.jobs}
     assert sorted(j for j, r in rec.items() if r.halted) == ["late_s", "late_xs"]
@@ -390,15 +462,23 @@ def _random_vc_jobs(seed: int, n: int = 150) -> list[dict]:
 
 
 @pytest.mark.parametrize("policy", POLICIES)
-@pytest.mark.parametrize("admission", ["none", "jain-fair-hold", "jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty"])
+@pytest.mark.parametrize(
+    "admission", ["none", "jain-fair-hold", "jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty"]
+)
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_vc_queues_kept_between_ticks_match_a_fresh_split(policy: str, admission: str, seed: int) -> None:
     # The autouse fixture turns on CHECK_KEPT_VC_QUEUES, so every tick compares the kept per-VC queues with a fresh
     # split and raises on any difference. Tight quotas and a starvation threshold of 10 s make jobs wait, get held,
     # get released and get resized.
     result = schedule(
-        _random_vc_jobs(seed), policy=policy, num_nodes=3, node_gpus=8, admission=admission,
-        admission_base_threshold_s=10.0, vc_quotas={"vc_a": 12, "vc_b": 16, "vc_c": 24}, vc_queues=True,
+        _random_vc_jobs(seed),
+        policy=policy,
+        num_nodes=3,
+        node_gpus=8,
+        admission=admission,
+        admission_base_threshold_s=10.0,
+        vc_quotas={"vc_a": 12, "vc_b": 16, "vc_c": 24},
+        vc_queues=True,
     )
     assert len(result.jobs) == 150
 
@@ -412,14 +492,17 @@ def test_kept_vc_queues_check_catches_a_difference() -> None:
 
 
 # ---------------------------------------------------------------- CLI + YAML config
-_JOBS_CSV = (
-    "job_id,submit_s,gpus,duration_s,nodes\n"
-    "hog,0,16,1000,2\n"
-    "m,1,6,10,1\n"
-    "late,100,4,100,1\n"
-)
-_COMMON = ["--policy", "consolidated-backfill", "--num-nodes", "2", "--node-gpus", "8",
-           "--admission-trigger-overtaken", "0"]  # tiny scenarios cannot overtake the default 5 jobs
+_JOBS_CSV = "job_id,submit_s,gpus,duration_s,nodes\nhog,0,16,1000,2\nm,1,6,10,1\nlate,100,4,100,1\n"
+_COMMON = [
+    "--policy",
+    "consolidated-backfill",
+    "--num-nodes",
+    "2",
+    "--node-gpus",
+    "8",
+    "--admission-trigger-overtaken",
+    "0",
+]  # tiny scenarios cannot overtake the default 5 jobs
 
 
 def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -465,8 +548,18 @@ def test_cli_admission_max_shrink_factor(tmp_path: Path) -> None:
 def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
     jobs, out = _jobs_file(tmp_path), tmp_path / "on.csv"
     proc = _run_cli(
-        ["--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-thr-resize", "--admission-base-threshold-s", "10",
-         "--out", str(out), "--enable-queue-snapshots"]
+        [
+            "--jobs",
+            str(jobs),
+            *_COMMON,
+            "--admission-policy",
+            "jain-fair-thr-resize",
+            "--admission-base-threshold-s",
+            "10",
+            "--out",
+            str(out),
+            "--enable-queue-snapshots",
+        ]
     )
     assert proc.returncode == 0, proc.stderr
     summary = json.loads(proc.stdout[proc.stdout.index("{") :])
@@ -483,7 +576,10 @@ def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
     assert "new_throughput" not in policy["resources"]  # no recommender service: no throughput
     assert list(detail)[:2] == ["job_id", "training"]
     assert "output" not in detail
-    assert (detail["duration"]["duration_s"], policy["duration"]["new_duration_s"]) == (100.0, pytest.approx(400 / 8, abs=0.5))
+    assert (detail["duration"]["duration_s"], policy["duration"]["new_duration_s"]) == (
+        100.0,
+        pytest.approx(400 / 8, abs=0.5),
+    )
     assert "submit_s" not in detail and "start_s" not in detail
     weights = policy["jain"]["jain_weights"]  # category -> weight, only categories with weight > 0
     assert weights and all(w > 0 for w in weights.values())
@@ -491,10 +587,14 @@ def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
     assert policy["capped_reason"] in ("no_shrink", "growth_limit", "none")
     assert sum(weights.values()) == pytest.approx(1.0, abs=0.02)  # weights are rounded to 2 decimals
     assert 0.0 < policy["jain"]["jain_index_before"] <= 1.0
-    assert policy["jain"]["jain_index"] >= policy["jain"]["jain_index_before"]  # the policy only resizes to the best index
+    assert (
+        policy["jain"]["jain_index"] >= policy["jain"]["jain_index_before"]
+    )  # the policy only resizes to the best index
     assert list(policy["jain"]) == ["jain_index_before", "jain_index", "jain_weights"] and list(policy)[-1] == "jain"
     assert "jain_weights" not in detail and "jain_index" not in detail
-    queue_gpus = detail["queue_state_before_admission"]["job_gpus_wait_overtaken_by"]  # (job_id, GPUs, wait until admission, jobs overtaken) of the queued jobs, without this job
+    queue_gpus = detail["queue_state_before_admission"][
+        "job_gpus_wait_overtaken_by"
+    ]  # (job_id, GPUs, wait until admission, jobs overtaken) of the queued jobs, without this job
     assert len(queue_gpus) == 1 and queue_gpus[0][0] == "m" and queue_gpus[0][1] == 6 and queue_gpus[0][2] >= 0
     assert len(queue_gpus[0]) == 4 and queue_gpus[0][3] >= 0  # (job_id, GPUs, wait, jobs overtaken)
     # every float in the entry (including the nested weights) is rounded to 2 decimals
@@ -517,7 +617,15 @@ def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
 def test_cli_writes_queue_snapshots_only_with_the_flag(tmp_path: Path) -> None:
     # The queue snapshots grow with the queue, so both the CSV and the per-job queue state are opt-in
     jobs = _jobs_file(tmp_path)
-    base = ["--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-thr-resize", "--admission-base-threshold-s", "10"]
+    base = [
+        "--jobs",
+        str(jobs),
+        *_COMMON,
+        "--admission-policy",
+        "jain-fair-thr-resize",
+        "--admission-base-threshold-s",
+        "10",
+    ]
 
     off = _run_cli([*base, "--out", str(tmp_path / "off.csv")])
     assert off.returncode == 0, off.stderr
@@ -538,7 +646,15 @@ def test_cli_writes_queue_snapshots_only_with_the_flag(tmp_path: Path) -> None:
 def test_cli_skips_the_details_and_jain_index_json_with_the_flags(tmp_path: Path) -> None:
     # Both files grow with the number of jobs; everything else the run writes stays the same
     jobs = _jobs_file(tmp_path)
-    base = ["--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-thr-resize", "--admission-base-threshold-s", "10"]
+    base = [
+        "--jobs",
+        str(jobs),
+        *_COMMON,
+        "--admission-policy",
+        "jain-fair-thr-resize",
+        "--admission-base-threshold-s",
+        "10",
+    ]
     on = _run_cli([*base, "--out", str(tmp_path / "on.csv")])
     off = _run_cli([*base, "--out", str(tmp_path / "off.csv"), "--no-write-admission-details", "--no-write-jain-index"])
     assert on.returncode == 0, on.stderr
@@ -554,8 +670,13 @@ def test_cli_skips_the_details_and_jain_index_json_with_the_flags(tmp_path: Path
 
 
 def test_queue_state_is_recorded_only_with_queue_snapshots() -> None:
-    kwargs = {"policy": "consolidated-backfill", "num_nodes": 2, "node_gpus": 8, "admission": "jain-fair-thr-resize",
-              "admission_base_threshold_s": 10.0}
+    kwargs = {
+        "policy": "consolidated-backfill",
+        "num_nodes": 2,
+        "node_gpus": 8,
+        "admission": "jain-fair-thr-resize",
+        "admission_base_threshold_s": 10.0,
+    }
     off = schedule(_starvation_jobs(), **kwargs)
     on = schedule(_starvation_jobs(), **kwargs, enable_queue_snapshots=True)
     assert off.cluster.n_resized == on.cluster.n_resized >= 1  # the flag only adds records, the run is the same
@@ -589,8 +710,19 @@ def test_cli_categories_from_separate_yaml_file(tmp_path: Path) -> None:
     jobs, out, cats = _jobs_file(tmp_path), tmp_path / "file.csv", tmp_path / "cats.yaml"
     cats.write_text("A: 1\nB: 3\nC: 9\n")
     proc = _run_cli(
-        ["--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-thr-resize", "--admission-base-threshold-s", "10",
-         "--admission-categories", str(cats), "--out", str(out)]
+        [
+            "--jobs",
+            str(jobs),
+            *_COMMON,
+            "--admission-policy",
+            "jain-fair-thr-resize",
+            "--admission-base-threshold-s",
+            "10",
+            "--admission-categories",
+            str(cats),
+            "--out",
+            str(out),
+        ]
     )
     assert proc.returncode == 0, proc.stderr
     assert _rows(out)["late"]["new_category"] == "B"
@@ -607,8 +739,17 @@ def test_cli_halt_policy(tmp_path: Path) -> None:
         "late_xs,100,2,50,1\n"
     )
     proc = _run_cli(
-        ["--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-hold", "--admission-base-threshold-s", "10",
-         "--out", str(out)]
+        [
+            "--jobs",
+            str(jobs),
+            *_COMMON,
+            "--admission-policy",
+            "jain-fair-hold",
+            "--admission-base-threshold-s",
+            "10",
+            "--out",
+            str(out),
+        ]
     )
     assert proc.returncode == 0, proc.stderr
     summary = json.loads(proc.stdout[proc.stdout.index("{") :])
@@ -644,10 +785,14 @@ def test_queue_gputime_is_exactly_zero_for_an_empty_queue_on_a_large_trace(polic
     t, jobs = 1.7e9, []
     for _ in range(1500):
         t += rng.expovariate(1 / 1.2e6)
-        jobs.append({
-            "submit_s": t, "gpus": rng.choice([1, 2, 4, 8, 16, 16]),
-            "duration_s": (rng.lognormvariate(6, 1.2) + rng.random()) * 3000, "nodes": 1,
-        })
+        jobs.append(
+            {
+                "submit_s": t,
+                "gpus": rng.choice([1, 2, 4, 8, 16, 16]),
+                "duration_s": (rng.lognormvariate(6, 1.2) + rng.random()) * 3000,
+                "nodes": 1,
+            }
+        )
     result = schedule(jobs, policy=policy, num_nodes=4, node_gpus=8)
     assert any(r.queue_len == 0 for r in result.jobs)
     assert all(r.queue_gputime >= 0 for r in result.jobs)
@@ -660,16 +805,24 @@ def test_queue_gputime_is_exactly_zero_for_an_empty_queue_on_a_large_trace(polic
 def test_cli_recommender_url_requires_a_sizing_policy(tmp_path: Path) -> None:
     jobs = tmp_path / "jobs.csv"
     jobs.write_text("job_id,submit_s,gpus,duration_s,nodes\nj1,0,4,100,1\n")
-    proc = _run_cli([
-        "--jobs", str(jobs), *_COMMON, "--admission-policy", "none",
-        "--admission-recommender-url", "http://127.0.0.1:8765"
-    ])
+    proc = _run_cli(
+        [
+            "--jobs",
+            str(jobs),
+            *_COMMON,
+            "--admission-policy",
+            "none",
+            "--admission-recommender-url",
+            "http://127.0.0.1:8765",
+        ]
+    )
     assert proc.returncode == 2 and "jain-fair-thr-resize" in proc.stderr
 
 
 @pytest.mark.parametrize(
-    "admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-count-penalty"])
-def test_cli_jain_fair_oom_resize_requires_the_recommender_url(tmp_path: Path, admission: str) -> None:
+    "admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-count-penalty", "alpha-fair-thr-resize"]
+)
+def test_cli_requires_the_recommender_url(tmp_path: Path, admission: str) -> None:
     jobs = tmp_path / "jobs.csv"
     jobs.write_text("job_id,submit_s,gpus,duration_s,nodes\nj1,0,4,100,1\n")
     proc = _run_cli(["--jobs", str(jobs), *_COMMON, "--admission-policy", admission])
@@ -708,10 +861,16 @@ def test_cli_jain_fair_oom_resize_with_the_service(tmp_path: Path, minimum: int 
             if self.path == "/predictions/duration":  # 1.5 times the linear duration, so the test tells them apart
                 new = req["admission_policy"]
                 linear = req["output"]["duration_s"] * req["resources"]["gpus"] / new["new_gpus"]
-                self._answer({
-                    "job_id": req["job_id"], "recommended": True, "gpus": new["new_gpus"], "nodes": new["new_nodes"],
-                    "est_duration_s": 1.5 * linear, "est_duration_linear_s": linear,
-                })
+                self._answer(
+                    {
+                        "job_id": req["job_id"],
+                        "recommended": True,
+                        "gpus": new["new_gpus"],
+                        "nodes": new["new_nodes"],
+                        "est_duration_s": 1.5 * linear,
+                        "est_duration_linear_s": linear,
+                    }
+                )
                 return
             assert req["selection_rule"] == "fairest"  # not the --admission-selection-rule
             kept = [c for c in req["candidates"] if c["gpus"] >= (minimum or 1)]
@@ -732,11 +891,23 @@ def test_cli_jain_fair_oom_resize_with_the_service(tmp_path: Path, minimum: int 
             "m,1,6,10,1,m,f,100,8\n"
             "late,100,4,100,1,m,f,100,8\n"
         )
-        proc = _run_cli([
-            "--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-oom-resize",
-            "--admission-base-threshold-s", "10", "--admission-recommender-url", f"http://127.0.0.1:{server.server_address[1]}",
-            "--admission-selection-rule", "min_based_most_efficient_among_fairest", "--out", str(tmp_path / "out.csv"),
-        ])
+        proc = _run_cli(
+            [
+                "--jobs",
+                str(jobs),
+                *_COMMON,
+                "--admission-policy",
+                "jain-fair-oom-resize",
+                "--admission-base-threshold-s",
+                "10",
+                "--admission-recommender-url",
+                f"http://127.0.0.1:{server.server_address[1]}",
+                "--admission-selection-rule",
+                "min_based_most_efficient_among_fairest",
+                "--out",
+                str(tmp_path / "out.csv"),
+            ]
+        )
         assert proc.returncode == 0, proc.stderr
         (late,) = json.loads((tmp_path / "out-summary-jain-fair-oom-resize-details.json").read_text())
         policy = late["admission_policy"]
@@ -770,7 +941,9 @@ def test_cli_with_recommender_service(
     candidates: list[dict] = []
 
     class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args): pass
+        def log_message(self, *args):
+            pass
+
         def do_GET(self):
             if self.path == "/health":
                 self.send_response(200)
@@ -778,7 +951,9 @@ def test_cli_with_recommender_service(
                 self.end_headers()
                 self.wfile.write(b'{"status": "ok"}')
             else:
-                self.send_response(404); self.end_headers()
+                self.send_response(404)
+                self.end_headers()
+
         def do_POST(self):
             if self.path == "/policies/jain-fair":
                 length = int(self.headers.get("Content-Length", 0))
@@ -788,8 +963,15 @@ def test_cli_with_recommender_service(
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 best = min(req["candidates"], key=lambda c: abs(c["gpus"] - 2))
-                resp = {"job_id": req["job_id"], "recommended": True, "gpus": best["gpus"], "nodes": 1,
-                        "throughput": 12.5, "jain_index": best["jain_index"], "throughput_gain": 1.0}
+                resp = {
+                    "job_id": req["job_id"],
+                    "recommended": True,
+                    "gpus": best["gpus"],
+                    "nodes": 1,
+                    "throughput": 12.5,
+                    "jain_index": best["jain_index"],
+                    "throughput_gain": 1.0,
+                }
                 self.wfile.write(json.dumps(resp).encode("utf-8"))
             elif self.path == "/predictions/duration":
                 length = int(self.headers.get("Content-Length", 0))
@@ -808,7 +990,8 @@ def test_cli_with_recommender_service(
                 }
                 self.wfile.write(json.dumps(resp).encode("utf-8"))
             else:
-                self.send_response(404); self.end_headers()
+                self.send_response(404)
+                self.end_headers()
 
     server = HTTPServer(("127.0.0.1", 0), _Handler)
     port = server.server_address[1]
@@ -825,11 +1008,21 @@ def test_cli_with_recommender_service(
             "small,5000,2,10,1,m,f,100,8,5,\n"  # 2 GPUs: the fewest requested by any job, so a candidate size
         )
         out = tmp_path / "out.csv"
-        proc = _run_cli([
-            "--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-thr-resize", "--admission-base-threshold-s", "10",
-            "--admission-recommender-url", f"http://127.0.0.1:{port}",
-            "--out", str(out),
-        ])
+        proc = _run_cli(
+            [
+                "--jobs",
+                str(jobs),
+                *_COMMON,
+                "--admission-policy",
+                "jain-fair-thr-resize",
+                "--admission-base-threshold-s",
+                "10",
+                "--admission-recommender-url",
+                f"http://127.0.0.1:{port}",
+                "--out",
+                str(out),
+            ]
+        )
         assert proc.returncode == 0, proc.stderr
         summary = json.loads(proc.stdout[proc.stdout.index("{") :])
         assert summary["admission"] == "jain-fair-thr-resize"
@@ -862,7 +1055,11 @@ def test_cli_with_recommender_service(
         }
         assert d["admission_policy"]["duration"]["new_train_runtime"] == 175.0  # 50 * 350 / 100
         assert d["admission_policy"]["duration"]["new_training_time_seconds"] == expected_new_training_time
-        assert d["duration"] == {"train_runtime": 50.0, "duration_s": 100.0, "training_time_seconds": expected_output_value}
+        assert d["duration"] == {
+            "train_runtime": 50.0,
+            "duration_s": 100.0,
+            "training_time_seconds": expected_output_value,
+        }
         assert d["estimations_linear"]["est_duration_linear_s"] == 200.0
     finally:
         server.shutdown()
@@ -876,24 +1073,45 @@ def test_cli_sends_selection_rule_fraction_and_scheduling_policy(tmp_path: Path)
     bodies: dict[str, dict] = {}
 
     class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args): pass
+        def log_message(self, *args):
+            pass
+
         def _reply(self, payload):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps(payload).encode("utf-8"))
+
         def do_GET(self):
             self._reply({"status": "ok"})
+
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             bodies[self.path] = req
             if self.path == "/policies/jain-fair":
                 best = min(req["candidates"], key=lambda c: abs(c["gpus"] - 2))
-                self._reply({"job_id": req["job_id"], "recommended": True, "gpus": best["gpus"], "nodes": 1,
-                             "throughput": 12.5, "jain_index": best["jain_index"], "throughput_gain": 1.0})
+                self._reply(
+                    {
+                        "job_id": req["job_id"],
+                        "recommended": True,
+                        "gpus": best["gpus"],
+                        "nodes": 1,
+                        "throughput": 12.5,
+                        "jain_index": best["jain_index"],
+                        "throughput_gain": 1.0,
+                    }
+                )
             else:
-                self._reply({"job_id": req["job_id"], "recommended": True, "gpus": 2, "nodes": 1,
-                             "est_duration_s": 350.0, "est_duration_linear_s": 200.0})
+                self._reply(
+                    {
+                        "job_id": req["job_id"],
+                        "recommended": True,
+                        "gpus": 2,
+                        "nodes": 1,
+                        "est_duration_s": 350.0,
+                        "est_duration_linear_s": 200.0,
+                    }
+                )
 
     server = HTTPServer(("127.0.0.1", 0), _Handler)
     url = f"http://127.0.0.1:{server.server_address[1]}"
@@ -907,13 +1125,25 @@ def test_cli_sends_selection_rule_fraction_and_scheduling_policy(tmp_path: Path)
         "small,5000,2,10,1,m,f,100,8,5\n"  # 2 GPUs: the fewest requested by any job, so a candidate size
     )
     try:
-        proc = _run_cli([
-            "--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-thr-resize", "--admission-base-threshold-s", "10",
-            "--admission-recommender-url", url,
-            "--admission-selection-rule", "pick_most_efficient_among_fairest",
-            "--admission-min-efficiency-ratio", "0.2",
-            "--out", str(tmp_path / "out.csv"),
-        ])
+        proc = _run_cli(
+            [
+                "--jobs",
+                str(jobs),
+                *_COMMON,
+                "--admission-policy",
+                "jain-fair-thr-resize",
+                "--admission-base-threshold-s",
+                "10",
+                "--admission-recommender-url",
+                url,
+                "--admission-selection-rule",
+                "pick_most_efficient_among_fairest",
+                "--admission-min-efficiency-ratio",
+                "0.2",
+                "--out",
+                str(tmp_path / "out.csv"),
+            ]
+        )
         assert proc.returncode == 0, proc.stderr
         assert bodies["/policies/jain-fair"]["selection_rule"] == "pick_most_efficient_among_fairest"
         assert bodies["/policies/jain-fair"]["min_efficiency_ratio"] == 0.2
@@ -932,7 +1162,9 @@ def test_cli_recommender_flags_are_forwarded_as_a_list(tmp_path: Path) -> None:
     bodies: dict[str, dict] = {}
 
     class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args): pass
+        def log_message(self, *args):
+            pass
+
         def _reply(self, body):
             data = json.dumps(body).encode()
             self.send_response(200)
@@ -940,18 +1172,37 @@ def test_cli_recommender_flags_are_forwarded_as_a_list(tmp_path: Path) -> None:
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
         def do_GET(self):
             self._reply({"status": "ok"})
+
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             bodies[self.path] = req
             if self.path == "/policies/jain-fair":
                 best = min(req["candidates"], key=lambda c: abs(c["gpus"] - 2))
-                self._reply({"job_id": req["job_id"], "recommended": True, "gpus": best["gpus"], "nodes": 1,
-                             "throughput": 12.5, "jain_index": best["jain_index"], "throughput_gain": 1.0})
+                self._reply(
+                    {
+                        "job_id": req["job_id"],
+                        "recommended": True,
+                        "gpus": best["gpus"],
+                        "nodes": 1,
+                        "throughput": 12.5,
+                        "jain_index": best["jain_index"],
+                        "throughput_gain": 1.0,
+                    }
+                )
             else:
-                self._reply({"job_id": req["job_id"], "recommended": True, "gpus": 2, "nodes": 1,
-                             "est_duration_s": 350.0, "est_duration_linear_s": 200.0})
+                self._reply(
+                    {
+                        "job_id": req["job_id"],
+                        "recommended": True,
+                        "gpus": 2,
+                        "nodes": 1,
+                        "est_duration_s": 350.0,
+                        "est_duration_linear_s": 200.0,
+                    }
+                )
 
     server = HTTPServer(("127.0.0.1", 0), _Handler)
     url = f"http://127.0.0.1:{server.server_address[1]}"
@@ -965,12 +1216,23 @@ def test_cli_recommender_flags_are_forwarded_as_a_list(tmp_path: Path) -> None:
         "small,5000,2,10,1,m,f,100,8,5\n"  # 2 GPUs: the fewest requested by any job, so a candidate size
     )
     try:
-        proc = _run_cli([
-            "--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-thr-resize", "--admission-base-threshold-s", "10",
-            "--admission-recommender-url", url,
-            "--admission-recommender-flags", "--max-shrink-slowdown 1.5 --x 'a b'",  # split like a shell command line
-            "--out", str(tmp_path / "out.csv"),
-        ])
+        proc = _run_cli(
+            [
+                "--jobs",
+                str(jobs),
+                *_COMMON,
+                "--admission-policy",
+                "jain-fair-thr-resize",
+                "--admission-base-threshold-s",
+                "10",
+                "--admission-recommender-url",
+                url,
+                "--admission-recommender-flags",
+                "--max-shrink-slowdown 1.5 --x 'a b'",  # split like a shell command line
+                "--out",
+                str(tmp_path / "out.csv"),
+            ]
+        )
         assert proc.returncode == 0, proc.stderr
         assert bodies["/policies/jain-fair"]["flags"] == ["--max-shrink-slowdown", "1.5", "--x", "a b"]
         assert "flags" not in bodies["/predictions/duration"]
@@ -1009,7 +1271,9 @@ def test_cli_with_recommender_service_fallback(
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args): pass
+        def log_message(self, *args):
+            pass
+
         def do_GET(self):
             if self.path == "/health":
                 self.send_response(200)
@@ -1017,7 +1281,9 @@ def test_cli_with_recommender_service_fallback(
                 self.end_headers()
                 self.wfile.write(b'{"status": "ok"}')
             else:
-                self.send_response(404); self.end_headers()
+                self.send_response(404)
+                self.end_headers()
+
         def do_POST(self):
             if self.path == "/policies/jain-fair" and recommend_answer is not None:
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
@@ -1031,7 +1297,8 @@ def test_cli_with_recommender_service_fallback(
                 self.end_headers()
                 self.wfile.write(b'{"error": "the recommender failed"}')
             else:
-                self.send_response(404); self.end_headers()
+                self.send_response(404)
+                self.end_headers()
 
     server = HTTPServer(("127.0.0.1", 0), _Handler)
     port = server.server_address[1]
@@ -1047,12 +1314,23 @@ def test_cli_with_recommender_service_fallback(
             "late,100,4,100,1,m,f,100,8,50\n"
         )
         out = tmp_path / "out.csv"
-        proc = _run_cli([
-            "--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-thr-resize", "--admission-base-threshold-s", "10",
-            "--admission-recommender-url", f"http://127.0.0.1:{port}",
-            "--admission-recommender-on-error", on_error,
-            "--out", str(out),
-        ])
+        proc = _run_cli(
+            [
+                "--jobs",
+                str(jobs),
+                *_COMMON,
+                "--admission-policy",
+                "jain-fair-thr-resize",
+                "--admission-base-threshold-s",
+                "10",
+                "--admission-recommender-url",
+                f"http://127.0.0.1:{port}",
+                "--admission-recommender-on-error",
+                on_error,
+                "--out",
+                str(out),
+            ]
+        )
         assert proc.returncode == 0, proc.stderr
         summary = json.loads(proc.stdout[proc.stdout.index("{") :])
         assert summary["admission"] == "jain-fair-thr-resize"
@@ -1126,7 +1404,13 @@ def test_continuous_resizes_every_arrival_below_the_threshold(policy: str) -> No
     # - hog and xs arrive to an empty queue: every size gives a Jain index of 1, so they keep their size.
     # - m (6 GPUs) queues behind xs (2 GPUs): 2 GPUs gives Jain([2, 2]) = 1, so it shrinks (10 s -> 30 s).
     # - late (3 GPUs) queues behind both 2-GPU jobs: 2 GPUs again (100 s -> 150 s).
-    kw = {"policy": policy, "num_nodes": 2, "node_gpus": 8, "admission": "jain-fair-thr-resize", "admission_base_threshold_s": 1e9}
+    kw = {
+        "policy": policy,
+        "num_nodes": 2,
+        "node_gpus": 8,
+        "admission": "jain-fair-thr-resize",
+        "admission_base_threshold_s": 1e9,
+    }
     assert not any(r.resized for r in schedule(_starvation_jobs(), **kw).jobs)
     result = schedule(_starvation_jobs(), admission_policy_action_on="continuous", **kw)
     resized = {r.job_id: (r.orig_gpus, r.gpus, r.runtime_s) for r in result.jobs if r.resized}
@@ -1139,8 +1423,14 @@ def test_max_shrink_factor_reaches_the_policy(policy: str) -> None:
     # below 3 GPUs, so it gets 4 instead of 2 (10 s -> 15 s). 'late' then sits between the 2-GPU and the 4-GPU job
     # and keeps its 3 GPUs.
     result = schedule(
-        _starvation_jobs(), policy=policy, num_nodes=2, node_gpus=8, admission="jain-fair-thr-resize",
-        admission_base_threshold_s=1e9, admission_policy_action_on="continuous", admission_max_shrink_factor=2,
+        _starvation_jobs(),
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission="jain-fair-thr-resize",
+        admission_base_threshold_s=1e9,
+        admission_policy_action_on="continuous",
+        admission_max_shrink_factor=2,
     )
     resized = {r.job_id: (r.orig_gpus, r.gpus, r.runtime_s, r.capped_reason) for r in result.jobs if r.resized}
     assert resized == {"m": (6, 4, 15.0, "shrink_limit")}
@@ -1152,8 +1442,16 @@ def test_action_on_continuous_resizes_without_queue_contention(admission: str, p
     # The threshold is never reached, so only continuous resizes jobs
     def run(**kw: str) -> list[bool]:
         recommend = _FairestClient(1).predict_duration if "oom" in admission else None
-        result = schedule(_starvation_jobs(), policy=policy, num_nodes=2, node_gpus=8, admission=admission,
-                          admission_base_threshold_s=1e9, admission_recommend=recommend, **kw)
+        result = schedule(
+            _starvation_jobs(),
+            policy=policy,
+            num_nodes=2,
+            node_gpus=8,
+            admission=admission,
+            admission_base_threshold_s=1e9,
+            admission_recommend=recommend,
+            **kw,
+        )
         return [r.resized for r in result.jobs]
 
     assert not any(run())
@@ -1162,7 +1460,8 @@ def test_action_on_continuous_resizes_without_queue_contention(admission: str, p
 
 @pytest.mark.parametrize(
     "admission",
-    ["jain-fair-thr-resize-continuous", "jain-fair-oom-resize-continuous", "alpha-fair-thr-resize-continuous"])
+    ["jain-fair-thr-resize-continuous", "jain-fair-oom-resize-continuous", "alpha-fair-thr-resize-continuous"],
+)
 def test_the_old_continuous_policy_names_are_refused(admission: str) -> None:
     with pytest.raises(ValueError, match="admission must be one of"):
         schedule(_starvation_jobs(), num_nodes=2, node_gpus=8, admission=admission)
@@ -1171,7 +1470,10 @@ def test_the_old_continuous_policy_names_are_refused(admission: str) -> None:
 def test_an_unknown_action_on_is_refused() -> None:
     with pytest.raises(ValueError, match="admission_policy_action_on"):
         schedule(
-            _starvation_jobs(), num_nodes=2, node_gpus=8, admission="jain-fair-thr-resize",
+            _starvation_jobs(),
+            num_nodes=2,
+            node_gpus=8,
+            admission="jain-fair-thr-resize",
             admission_policy_action_on="always",
         )
 
@@ -1182,24 +1484,39 @@ def test_continuous_is_refused_with_the_hold_policy() -> None:
         JainFairHold(job_specs=_TRACE_SPECS, continuous=True)
     with pytest.raises(ValueError, match="jain-fair-hold"):
         schedule(
-            _starvation_jobs(), num_nodes=2, node_gpus=8, admission="jain-fair-hold",
+            _starvation_jobs(),
+            num_nodes=2,
+            node_gpus=8,
+            admission="jain-fair-hold",
             admission_policy_action_on="continuous",
         )
 
 
-@pytest.mark.parametrize(
-    "admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-count-penalty"])
+@pytest.mark.parametrize("admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-count-penalty"])
 def test_jain_fair_oom_resize_needs_the_service(admission: str) -> None:
     with pytest.raises(ValueError, match=f"{admission}.*admission_recommend"):
-        schedule([{"submit_s": 0.0, "gpus": 1, "duration_s": 1.0, "nodes": 1, "job_id": "a"}],
-                 num_nodes=1, node_gpus=8, admission=admission)
+        schedule(
+            [{"submit_s": 0.0, "gpus": 1, "duration_s": 1.0, "nodes": 1, "job_id": "a"}],
+            num_nodes=1,
+            node_gpus=8,
+            admission=admission,
+        )
 
 
 def test_cli_jain_fair_thr_resize_count_penalty_square_writes_its_own_details_file(tmp_path: Path) -> None:
     jobs, out = _jobs_file(tmp_path), tmp_path / "square.csv"
     proc = _run_cli(
-        ["--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-thr-resize-count-penalty-square",
-         "--admission-base-threshold-s", "10", "--out", str(out)]
+        [
+            "--jobs",
+            str(jobs),
+            *_COMMON,
+            "--admission-policy",
+            "jain-fair-thr-resize-count-penalty-square",
+            "--admission-base-threshold-s",
+            "10",
+            "--out",
+            str(out),
+        ]
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout[proc.stdout.index("{") :])["admission"] == "jain-fair-thr-resize-count-penalty-square"
@@ -1209,7 +1526,10 @@ def test_cli_jain_fair_thr_resize_count_penalty_square_writes_its_own_details_fi
 # ---------------------------------------------------------------- jobs with empty training metadata
 
 
-@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty", "jain-fair-thr-resize-count-penalty-square"])
+@pytest.mark.parametrize(
+    "admission",
+    ["jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty", "jain-fair-thr-resize-count-penalty-square"],
+)
 @pytest.mark.parametrize("policy", POLICIES)
 @pytest.mark.parametrize("with_service", [True, False])
 def test_fair_gpu_lets_jobs_with_empty_training_metadata_pass(admission: str, policy: str, with_service: bool) -> None:
@@ -1236,7 +1556,15 @@ def test_hold_holds_jobs_with_empty_training_metadata_without_asking_the_service
     assert not any(r.resized for r in result.jobs)
 
 
-@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty", "jain-fair-thr-resize-count-penalty-square", "jain-fair-hold"])
+@pytest.mark.parametrize(
+    "admission",
+    [
+        "jain-fair-thr-resize",
+        "jain-fair-thr-resize-count-penalty",
+        "jain-fair-thr-resize-count-penalty-square",
+        "jain-fair-hold",
+    ],
+)
 @pytest.mark.parametrize("policy", POLICIES)
 def test_zero_gpu_jobs_with_empty_training_metadata_do_not_fail(admission: str, policy: str) -> None:
     cpu = {"submit_s": 100.0, "gpus": 0, "duration_s": 50.0, "nodes": 1, "job_id": "cpu"}
@@ -1254,7 +1582,15 @@ def test_zero_gpu_jobs_with_empty_training_metadata_do_not_fail(admission: str, 
     assert rec["cpu"].gpus == 0 and not rec["cpu"].resized and not rec["cpu"].halted
 
 
-@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty", "jain-fair-thr-resize-count-penalty-square", "jain-fair-hold"])
+@pytest.mark.parametrize(
+    "admission",
+    [
+        "jain-fair-thr-resize",
+        "jain-fair-thr-resize-count-penalty",
+        "jain-fair-thr-resize-count-penalty-square",
+        "jain-fair-hold",
+    ],
+)
 @pytest.mark.parametrize("policy", POLICIES)
 def test_zero_gpu_jobs_with_training_metadata_skip_the_service(admission: str, policy: str) -> None:
     # The service rejects requests with 0 GPUs. Only the 0-GPU job has training metadata here.
@@ -1277,13 +1613,18 @@ def test_zero_gpu_jobs_with_training_metadata_skip_the_service(admission: str, p
 @pytest.mark.parametrize(
     "admission",
     [
-        "jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty", "jain-fair-thr-resize-count-penalty-square", "jain-fair-oom-resize",
-        "jain-fair-oom-resize-count-penalty", "jain-fair-hold",
+        "jain-fair-thr-resize",
+        "jain-fair-thr-resize-count-penalty",
+        "jain-fair-thr-resize-count-penalty-square",
+        "jain-fair-oom-resize",
+        "jain-fair-oom-resize-count-penalty",
+        "jain-fair-hold",
     ],
 )
 @pytest.mark.parametrize("policy", POLICIES)
 def test_zero_second_jobs_with_training_metadata_skip_the_service(admission: str, policy: str) -> None:
-    # Only the 0-second job has training metadata here. It asks for 4 GPUs like 'late_s', which jain-fair-thr-resize would grow.
+    # Only the 0-second job has training metadata here. It asks for 4 GPUs like 'late_s', which jain-fair-thr-resize
+    # would grow.
     failed = {**_valid_job_spec("failed", orig_gpus=4, duration_s=0.0), "submit_s": 100.0}
     jobs = [*({**job, "metadata": dict(_EMPTY_TRAINING)} for job in _HOLD_JOBS), failed]
     result = schedule(

@@ -45,15 +45,16 @@ class Admission(StrEnum):
     ``"none"`` (default) leaves every job as submitted; ``"jain-fair-thr-resize"``
     re-sizes a job's GPU count to maximise fairness and throughput across pending jobs once the
     pending queue time of any category passes a threshold (each category is weighted by its share of the queue
-    time, so categories whose jobs waited longest are favoured); ``"jain-fair-hold"`` (formerly ``"job-halt"``) sizes jobs like
-    ``"jain-fair-thr-resize"`` but never resizes them: a job whose size would change (grow or shrink) is held back,
-    with its original size, until the starvation ends;
+    time, so categories whose jobs waited longest are favoured); ``"jain-fair-hold"`` (formerly ``"job-halt"``) sizes
+    jobs like ``"jain-fair-thr-resize"`` but never resizes them: a job whose size would change (grow or shrink) is held
+    back, with its original size, until the starvation ends;
     ``"jain-fair-thr-resize-count-penalty"`` is ``"jain-fair-thr-resize"`` whose category weights also penalise
     the categories with many pending jobs (queue time share divided by the pending job count share);
     ``"jain-fair-thr-resize-count-penalty-square"`` divides by the squared share instead;
     ``"jain-fair-oom-resize"`` is ``"jain-fair-thr-resize"`` where the recommendation service ignores the throughputs:
-    it picks the fairest size at or above the fewest GPUs the job needs to avoid OOM. The duration comes from the service (``POST /predictions/duration``), and is rescaled linearly only when
-    the service has no estimate. It needs the service. ``"jain-fair-oom-resize-count-penalty"`` is the same
+    it picks the fairest size at or above the fewest GPUs the job needs to avoid OOM. The duration comes from the
+    service (``POST /predictions/duration``), and is rescaled linearly only when the service has no estimate. It needs
+    the service. ``"jain-fair-oom-resize-count-penalty"`` is the same
     with the weights of ``"jain-fair-thr-resize-count-penalty"``.
     ``"alpha-fair-thr-resize"`` has the same trigger and gives each arriving job the prediction-aware α-fair size
     of the recommendation service (``POST /policies/alpha-fair``): it grows one candidate size at a time while it gains

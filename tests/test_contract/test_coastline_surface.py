@@ -32,7 +32,6 @@ from importlib.resources import files
 import pytest
 
 from kavier import training as kavier_training
-from kavier.sdk.cluster import schedule
 from kavier.sdk.library import GPU_SPEC_LIBRARY, LLM_SPEC_LIBRARY, get_gpu, get_llm
 from kavier.sdk.training.core.engine import simulate_full_training, simulate_training_step
 
@@ -171,6 +170,9 @@ def test_unknown_gpu_raises_key_error() -> None:
 
 
 def test_schedule_fcfs_shape_matches_coastline_workload_queue() -> None:
+    pytest.importorskip("admission_policies")  # the cluster simulator does not load without the policies
+    from kavier.sdk.cluster import schedule
+
     # Mirrors coastline/src/coastline/ui/workload_queue.py::simulate_fifo exactly: rows keyed
     # job_id/submit_s/gpus/duration_s/power_w_per_gpu, policy="distributed-fcfs", oversized="drop",
     # default_watts_per_gpu set (that file's _AVG_WATTS_PER_GPU). "big" wants more GPUs (999) than the
@@ -224,6 +226,9 @@ def test_schedule_fcfs_shape_matches_coastline_workload_queue() -> None:
 
 
 def test_schedule_backfill_shape_matches_coastline_trace_plot() -> None:
+    pytest.importorskip("admission_policies")  # the cluster simulator does not load without the policies
+    from kavier.sdk.cluster import schedule
+
     # Mirrors coastline/src/coastline/sdk/trace/plot.py exactly: rows keyed
     # submit_s/gpus/duration_s/nodes (nodes is accepted but IGNORED by the scheduler -- placement is
     # automatic tight-pack, per facade.py::_normalise's own docstring), policy="distributed-backfill", no oversized/

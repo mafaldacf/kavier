@@ -5,6 +5,12 @@ on:
   pull_request:
   workflow_call:  # reused by release.yml as the pre-publish gate
 
+# The admission policies live in the parent repository, so they are missing here. Everything is installed
+# without them, and what needs them (`kavier cluster` and its tests) is left out.
+env:
+  UV_FROZEN: "1"  # a lock check would look for the policies
+  UV_NO_SYNC: "1"  # keeps `uv run` from installing them
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -16,7 +22,7 @@ jobs:
           enable-cache: true
 
       - name: Sync (runtime + dev group)
-        run: uv sync --python 3.13
+        run: uv sync --python 3.13 --no-install-package admission-policies
 
       - name: Ruff version (pinned)
         run: uv run ruff --version
@@ -38,7 +44,7 @@ jobs:
       - name: Mypy (strict gate — clean packages)
         run: |
           uv run mypy --strict --show-error-codes \
-            -p kavier.cli -p kavier.ui -p kavier.sdk.co2 -p kavier.sdk.cluster -p admission_policies
+            -p kavier.cli -p kavier.ui -p kavier.sdk.co2 -p kavier.sdk.cluster
       - name: Mypy (strict gate — top-level + training engine)
         run: |
           uv run mypy --strict --follow-imports=skip --show-error-codes \
@@ -48,7 +54,6 @@ jobs:
             src/kavier/sdk/training/core/engine.py
 
   test:
-    needs: lint
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -61,15 +66,14 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Sync (dev group; +calibration +plot on 3.13)
+      - name: Sync (dev group; +calibration on 3.13)
         run: |
-          # One leg also installs the [calibration] (scipy/scikit-learn) and [plot] (matplotlib)
-          # extras so the engine-regen tests (test_engine_regen.py) and the cluster plot tests
-          # (test_plot.py) actually run instead of importorskip-ing.
+          # One leg also installs the [calibration] extra (scipy/scikit-learn) so the engine-regen
+          # tests (test_engine_regen.py) actually run instead of importorskip-ing.
           if [ "${{ matrix.python-version }}" = "3.13" ]; then
-            uv sync --python 3.13 --extra calibration --extra plot
+            uv sync --python 3.13 --no-install-package admission-policies --extra calibration
           else
-            uv sync --python "${{ matrix.python-version }}"
+            uv sync --python "${{ matrix.python-version }}" --no-install-package admission-policies
           fi
 
       - name: CLI smoke (entry points resolve)
@@ -77,7 +81,6 @@ jobs:
           uv run kavier --help
           uv run kavier inference --help
           uv run kavier training --help
-          uv run kavier cluster --help
           uv run kavier energy --help
           uv run kavier carbon --help
           # Module-execution entrypoints must resolve too.
@@ -94,7 +97,6 @@ jobs:
   # Test what we actually ship: build the wheel, install it into a fresh venv
   # (no repo on the path), and smoke every console script + packaged data (issue #12).
   wheel-smoke:
-    needs: lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -103,14 +105,15 @@ jobs:
         with:
           enable-cache: true
 
-      # Kavier depends on packages/admission-policies, which is not on PyPI
-      - name: Build sdist + wheel (all packages)
-        run: uv build --all-packages
+      - name: Build sdist + wheel
+        run: uv build
 
       - name: Install wheel into a fresh venv and smoke it
         run: |
           uv venv "$RUNNER_TEMP/wheel-venv" --python 3.13
-          uv pip install --python "$RUNNER_TEMP/wheel-venv/bin/python" dist/*.whl
+          # The policies are not on PyPI
+          echo admission-policies > "$RUNNER_TEMP/excludes.txt"
+          uv pip install --python "$RUNNER_TEMP/wheel-venv/bin/python" --excludes "$RUNNER_TEMP/excludes.txt" dist/*.whl
           # Run from an empty dir so nothing can be imported from the repo checkout.
           mkdir -p "$RUNNER_TEMP/wheel-smoke"
           cd "$RUNNER_TEMP/wheel-smoke"
@@ -118,7 +121,6 @@ jobs:
           kavier --help
           kavier inference --help
           kavier training --help
-          kavier cluster --help
           kavier energy --help
           kavier carbon --help
           kavier-ui < /dev/null

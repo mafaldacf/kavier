@@ -163,7 +163,7 @@ def _cli(args: list[str]) -> subprocess.CompletedProcess[str]:
 
 def test_cli_node_capacities_end_to_end(tmp_path: Path) -> None:
     jobs = tmp_path / "jobs.csv"
-    jobs.write_text('submit_s,gpus,duration_s,nodes\n0,4,10,2\n')
+    jobs.write_text("submit_s,gpus,duration_s,nodes\n0,4,10,2\n")
     proc = _cli(["--jobs", str(jobs), "--node-capacities", "2x2,8x1"])
     assert proc.returncode == 0, proc.stderr
     assert '"capacity_gpus": 12' in proc.stdout
@@ -171,7 +171,7 @@ def test_cli_node_capacities_end_to_end(tmp_path: Path) -> None:
 
 def test_cli_rejects_distributed_policy_with_node_capacities(tmp_path: Path) -> None:
     jobs = tmp_path / "jobs.csv"
-    jobs.write_text('submit_s,gpus,duration_s,nodes\n0,2,10,1\n')
+    jobs.write_text("submit_s,gpus,duration_s,nodes\n0,2,10,1\n")
     proc = _cli(["--jobs", str(jobs), "--policy", "distributed-fcfs", "--node-capacities", "2x2,8x1"])
     assert proc.returncode != 0
     assert "not supported with heterogeneous" in proc.stderr

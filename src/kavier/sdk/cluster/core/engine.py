@@ -17,9 +17,9 @@ from __future__ import annotations
 import heapq
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
-from admission_policies import BaseAdmission, resized_nodes
+from admission_policies import BaseAdmission, JainFairHold, resized_nodes
 from kavier.sdk.cluster.vocab import Oversized
 
 # Tuning switch for ``Placement.fairshare_delay_s`` (see :class:`Placement`). Fair-share delay is the
@@ -194,7 +194,7 @@ def place_consolidated(
     if spread:
         order = sorted(range(len(free)), key=lambda n: (-free[n], n))  # most-free first, id tiebreak
     else:
-        order = sorted(range(len(free)), key=lambda n: (free[n], n))   # least-free first, id tiebreak
+        order = sorted(range(len(free)), key=lambda n: (free[n], n))  # least-free first, id tiebreak
     # Step 5: greedily assign each share to one node. Example: free=[2, 8, 5, 8], gpus=10, nodes=2
     # -> demands=[5, 5]. Pack order is [0, 2, 1, 3] (least-free first): share 1 skips node 0
     # (2 < 5) and lands on node 2; share 2 skips node 0 and the used node 2, and lands on node 1.
@@ -243,7 +243,13 @@ def run_fcfs(
     """
     if vc_quotas and vc_queues:
         return run_backfill(
-            jobs, node_gpus, num_nodes, oversized, vc_quotas=vc_quotas, vc_queues=vc_queues, fifo=True,
+            jobs,
+            node_gpus,
+            num_nodes,
+            oversized,
+            vc_quotas=vc_quotas,
+            vc_queues=vc_queues,
+            fifo=True,
             admission=admission,
         )
     capacity_gpus = num_nodes * node_gpus
@@ -255,9 +261,10 @@ def run_fcfs(
             if oversized == Oversized.DROP:
                 continue
             gpus = capacity_gpus  # cap
-        gpus = _apply_vc_quota_oversize(job, gpus, vc_quotas, oversized)
-        if gpus is None:
+        quota_gpus = _apply_vc_quota_oversize(job, gpus, vc_quotas, oversized)
+        if quota_gpus is None:
             continue  # drop: larger than its VC quota
+        gpus = quota_gpus
         job_by_idx[job.idx] = job._replace(gpus=gpus)  # VC charge/release must use the placed GPUs
         active.append((job.idx, job.submit_s, gpus, job.duration_s))
     if not active:
@@ -272,7 +279,7 @@ def run_fcfs(
     vc_in_use: dict[str, int] = {}  # vc -> GPUs currently running
     admitted_log: list[tuple[float, float, float, int, int]] = []  # (submit, start, end, gpus, idx), admission only
 
-    head_times: dict[int, float] = {}           # idx -> head_of_queue_s
+    head_times: dict[int, float] = {}  # idx -> head_of_queue_s
     fairshare_heads: dict[int, float] = {}  # idx -> accumulated fairshare_head_s (FCFS: always at the head)
 
     # --------------------------------------
@@ -281,7 +288,12 @@ def run_fcfs(
     for (index, submit, gpus, duration), ready in _admit_fcfs_halt(admission, order, admitted_log):
         if admission is not None:
             gpus, duration = _admit_fcfs(
-                admission, admitted_log, ready, index, gpus, duration,
+                admission,
+                admitted_log,
+                ready,
+                index,
+                gpus,
+                duration,
                 _distributed_feasible(capacity_gpus, job_by_idx[index], vc_quotas),
             )
             job_by_idx[index] = job_by_idx[index]._replace(gpus=gpus, duration_s=duration)
@@ -301,9 +313,11 @@ def run_fcfs(
         job_vc, quota = _job_vc_and_quota(job_by_idx[index], vc_quotas, capacity_gpus)
         fairshare_heads[index] = 0.0
         # wait for resources, VC quota, AND dependency satisfaction
-        while (free < gpus
-               or (vc_quotas and vc_in_use.get(job_vc, 0) + gpus > quota)
-               or not job_schedulable(job_by_idx[index], completed)):
+        while (
+            free < gpus
+            or (vc_quotas and vc_in_use.get(job_vc, 0) + gpus > quota)
+            or not job_schedulable(job_by_idx[index], completed)
+        ):
             # Next completion event: ``end_s`` is the finish time of an already-RUNNING job (not of
             # this waiting job, which has no end yet); the min-heap yields the earliest one. ``start``
             # is this job's candidate start time and is only final once the loop exits.
@@ -314,10 +328,13 @@ def run_fcfs(
             # for the whole wait, so if its dependencies are met but its VC has no quota left, charge
             # the interval as fair-share delay. In strict mode (FAIRSHARE_SOLE_BLOCKER_ONLY) the job
             # must also have enough free GPUs, i.e. the quota is the sole blocker.
-            if (vc_quotas and job_vc in vc_quotas  # uncapped VCs have no quota to be held back by
-                    and (free >= gpus or not FAIRSHARE_SOLE_BLOCKER_ONLY)
-                    and vc_in_use.get(job_vc, 0) + gpus > quota
-                    and job_schedulable(job_by_idx[index], completed)):
+            if (
+                vc_quotas
+                and job_vc in vc_quotas  # uncapped VCs have no quota to be held back by
+                and (free >= gpus or not FAIRSHARE_SOLE_BLOCKER_ONLY)
+                and vc_in_use.get(job_vc, 0) + gpus > quota
+                and job_schedulable(job_by_idx[index], completed)
+            ):
                 fairshare_heads[index] += end_s - start
             start = max(start, end_s)
             free += freed
@@ -404,9 +421,10 @@ def run_backfill(
             if oversized == Oversized.DROP:
                 continue
             gpus = total  # cap
-        gpus = _apply_vc_quota_oversize(job, gpus, vc_quotas, oversized)
-        if gpus is None:
+        quota_gpus = _apply_vc_quota_oversize(job, gpus, vc_quotas, oversized)
+        if quota_gpus is None:
             continue  # drop: larger than its VC quota
+        gpus = quota_gpus
         job_by_idx[job.idx] = job._replace(gpus=gpus)  # VC charge/release must use the placed GPUs
         prepared.append((job.idx, job.submit_s, gpus, job.duration_s))
     if not prepared:
@@ -422,10 +440,10 @@ def run_backfill(
     done: dict[int, Placement] = {}
     vc_in_use: dict[str, int] = {}  # vc -> GPUs currently running
 
-    head_times: dict[int, float] = {}              # idx -> first tick ranked at the head of queue
-    fairshare_behind: dict[int, float] = {}        # idx -> accumulated fairshare_behind_s
-    fairshare_heads: dict[int, float] = {}         # idx -> accumulated fairshare_head_s
-    overtaken: dict[int, int] = {}             # idx -> newer jobs that started while it waited
+    head_times: dict[int, float] = {}  # idx -> first tick ranked at the head of queue
+    fairshare_behind: dict[int, float] = {}  # idx -> accumulated fairshare_behind_s
+    fairshare_heads: dict[int, float] = {}  # idx -> accumulated fairshare_head_s
+    overtaken: dict[int, int] = {}  # idx -> newer jobs that started while it waited
     # One admission policy per VC when every VC has its own queue (see _admit_backfill_per_vc)
     vc_policies: dict[str, BaseAdmission] = {}
     if admission is not None and per_vc:
@@ -456,14 +474,32 @@ def run_backfill(
             feasible_for = lambda row: _distributed_feasible(total, job_by_idx[row[0]], vc_quotas)  # noqa: E731
             if per_vc:
                 _admit_backfill_per_vc(
-                    admission, vc_policies, pending, first_new, running, time, job_by_idx, feasible_for,
-                    consolidated=False, overtaken=overtaken, is_backfill=not fifo, queued_by_vc=queued_by_vc,
+                    admission,
+                    vc_policies,
+                    pending,
+                    first_new,
+                    running,
+                    time,
+                    job_by_idx,
+                    feasible_for,
+                    consolidated=False,
+                    overtaken=overtaken,
+                    is_backfill=not fifo,
+                    queued_by_vc=queued_by_vc,
                 )
             else:
                 first_new = _admit_backfill_halt(admission, pending, first_new, time, overtaken, not fifo)
                 _admit_backfill(
-                    admission, pending, first_new, running, time, job_by_idx, feasible_for,
-                    consolidated=False, overtaken=overtaken, is_backfill=not fifo,
+                    admission,
+                    pending,
+                    first_new,
+                    running,
+                    time,
+                    job_by_idx,
+                    feasible_for,
+                    consolidated=False,
+                    overtaken=overtaken,
+                    is_backfill=not fifo,
                 )
         if priorities:
             pending.sort(key=lambda t: (-job_by_idx[t[0]].priority, job_by_idx[t[0]].submit_s))
@@ -573,7 +609,7 @@ def _consolidated_feasible(
 
 def _admit_fcfs(
     admission: BaseAdmission,
-    log: list[tuple],
+    log: list[tuple[Any, ...]],
     submit: float,
     index: int,
     gpus: int,
@@ -602,18 +638,19 @@ def _admit_fcfs(
     extra: dict[str, list[int]] = {}
     if getattr(admission, "wants_running_idx", False):  # only the alpha-fair policies need to know which job runs
         extra["running_idx"] = [entry[4] if len(entry) > 4 else -1 for entry in log if entry[1] <= submit]
-    new_gpus, new_duration = admission.admit(submit, index, gpus, duration, pending, running, feasible, **extra)
+    policy: Any = admission  # each policy defines its own ``admit``, the base class has none
+    new_gpus, new_duration = policy.admit(submit, index, gpus, duration, pending, running, feasible, **extra)
     admission.record_fairness(submit, index, new_gpus, [entry[0] for entry in pending], gpus)
     return new_gpus, new_duration
 
 
 def _admit_halt(
-    admission: BaseAdmission,
+    admission: JainFairHold,
     now: float,
-    queued: Sequence[tuple],
-    arrivals: Sequence[tuple],
+    queued: Sequence[tuple[Any, ...]],
+    arrivals: Sequence[_Row],
     is_backfill: bool = False,
-) -> tuple[list[tuple], list[tuple]]:
+) -> tuple[list[_Row], list[_Row]]:
     """Halt-policy step shared by the FCFS and backfill kernels: returns ``(released, admitted)`` rows.
 
     The policy is refreshed at ``now`` on ``queued`` (``(gpus, submit_s)``, plus ``overtaken`` under
@@ -637,9 +674,9 @@ def _admit_halt(
 
 def _admit_fcfs_halt(
     admission: BaseAdmission | None,
-    order: Sequence[tuple],
-    log: list[tuple],
-) -> Iterator[tuple[tuple, float]]:
+    order: Sequence[_Row],
+    log: list[tuple[Any, ...]],
+) -> Iterator[tuple[_Row, float]]:
     """Halt-policy step for an FCFS kernel: yield ``(row, ready_s)`` for each job in the order it is processed.
 
     ``ready_s`` is when the job enters the queue: its submit time, or later if it was halted. For a policy
@@ -652,8 +689,9 @@ def _admit_fcfs_halt(
         for row in order:
             yield row, row[1]
         return
+    hold = cast(JainFairHold, admission)
 
-    def pending_at(now: float) -> list[tuple]:
+    def pending_at(now: float) -> list[tuple[Any, ...]]:
         return [
             (entry[3], entry[0], 0, entry[4]) if len(entry) > 4 else (entry[3], entry[0], 0)
             for entry in log
@@ -662,21 +700,21 @@ def _admit_fcfs_halt(
 
     for row in order:
         now = row[1]
-        released, admitted = _admit_halt(admission, now, pending_at(now), [row])
+        released, admitted = _admit_halt(hold, now, pending_at(now), [row])
         for job in released + admitted:
             yield job, now
     now = order[-1][1] if order else 0.0
-    while admission.halted_queue:
+    while hold.halted_queue:
         events = [t for entry in log for t in (entry[1], entry[2]) if t > now]
         now = min(events) if events else now  # nothing pending: a refresh at ``now`` switches the policy off
-        released, _ = _admit_halt(admission, now, pending_at(now), [])
+        released, _ = _admit_halt(hold, now, pending_at(now), [])
         for job in released:
             yield job, now
 
 
 def _admit_backfill_halt(
     admission: BaseAdmission,
-    pending: list[tuple],
+    pending: list[_Row],
     first_new: int,
     time: float,
     overtaken: Mapping[int, int] | None = None,
@@ -694,7 +732,8 @@ def _admit_backfill_halt(
     arrivals = pending[first_new:]
     overtaken = overtaken or {}
     queued = [(other[2], other[1], overtaken.get(other[0], 0), other[0]) for other in pending_without_new_arrivals]
-    released, admitted = _admit_halt(admission, time, queued, arrivals, is_backfill=is_backfill)
+    hold = cast(JainFairHold, admission)
+    released, admitted = _admit_halt(hold, time, queued, arrivals, is_backfill=is_backfill)
     pending[first_new:] = released + admitted
     for pos in range(first_new, first_new + len(released)):  # released jobs enter the queue now (they skip ``admit``)
         admission.record_fairness(time, pending[pos][0], pending[pos][2], [row[2] for row in pending[:pos]])
@@ -703,9 +742,9 @@ def _admit_backfill_halt(
 
 def _count_overtaken(
     counts: dict[int, int],
-    pending: Sequence[tuple],
+    pending: Sequence[_Row],
     admitted: Sequence[int],
-    queue_of: Callable[[tuple], str] | None = None,
+    queue_of: Callable[[_Row], str] | None = None,
 ) -> None:
     """Backfill bookkeeping: each job that stays queued gains 1 for every job behind it admitted this tick.
 
@@ -725,12 +764,12 @@ def _count_overtaken(
 
 def _admit_backfill(
     admission: BaseAdmission,
-    pending: list[tuple],
+    pending: list[_Row],
     first_new: int,
     running: Sequence[tuple[float, int, tuple[tuple[int, int], ...]]],
     time: float,
     job_by_idx: dict[int, Job],
-    feasible_for: Callable[[tuple], Callable[[int], bool]],
+    feasible_for: Callable[[_Row], Callable[[int], bool]],
     consolidated: bool,
     empty: Sequence[int] = (),
     overtaken: Mapping[int, int] | None = None,
@@ -756,7 +795,8 @@ def _admit_backfill(
         extra: dict[str, list[int]] = {}
         if getattr(admission, "wants_running_idx", False):  # only the alpha-fair policies need to know which job runs
             extra["running_idx"] = [idx for _, idx, _ in running]
-        new_gpus, new_duration = admission.admit(
+        policy: Any = admission  # each policy defines its own ``admit``, the base class has none
+        new_gpus, new_duration = policy.admit(
             time, row[0], gpus, duration, queued, in_use, feasible_for(row), is_backfill=is_backfill, **extra
         )
         admission.record_fairness(time, row[0], new_gpus, [other[0] for other in queued], gpus)
@@ -772,12 +812,12 @@ def _admit_backfill(
 def _admit_backfill_per_vc(
     admission: BaseAdmission,
     policies: dict[str, BaseAdmission],
-    pending: list[tuple],
+    pending: list[_Row],
     first_new: int,
     running: Sequence[tuple[float, int, tuple[tuple[int, int], ...]]],
     time: float,
     job_by_idx: dict[int, Job],
-    feasible_for: Callable[[tuple], Callable[[int], bool]],
+    feasible_for: Callable[[_Row], Callable[[int], bool]],
     consolidated: bool,
     empty: Sequence[int] = (),
     overtaken: Mapping[int, int] | None = None,
@@ -803,7 +843,7 @@ def _admit_backfill_per_vc(
     them too. The kernel removes the rows of the jobs it starts. Without it the queue is split on each call.
     """
     arrivals = pending[first_new:]
-    arrivals_by_vc: dict[str, list[tuple]] = {}
+    arrivals_by_vc: dict[str, list[_Row]] = {}
     for row in arrivals:
         arrivals_by_vc.setdefault(job_by_idx[row[0]].vc, []).append(row)
     if queued_by_vc is not None and CHECK_KEPT_VC_QUEUES:
@@ -826,8 +866,8 @@ def _admit_backfill_per_vc(
         entries = running_by_vc.get(job_by_idx[entry[1]].vc)
         if entries is not None:
             entries.append(entry)
-    released_all: list[tuple] = []
-    admitted_by_idx: dict[int, tuple] = {}
+    released_all: list[_Row] = []
+    admitted_by_idx: dict[int, _Row] = {}
     for vc in vcs:
         policy = policies.get(vc)
         if policy is None:
@@ -838,8 +878,17 @@ def _admit_backfill_per_vc(
         sub_first_new = _admit_backfill_halt(policy, sub, n_queued, time, overtaken, is_backfill)
         vc_running = running_by_vc[vc]
         _admit_backfill(
-            policy, sub, sub_first_new, vc_running, time, job_by_idx, feasible_for,
-            consolidated=consolidated, empty=empty, overtaken=overtaken, is_backfill=is_backfill,
+            policy,
+            sub,
+            sub_first_new,
+            vc_running,
+            time,
+            job_by_idx,
+            feasible_for,
+            consolidated=consolidated,
+            empty=empty,
+            overtaken=overtaken,
+            is_backfill=is_backfill,
         )
         released_all += sub[n_queued:sub_first_new]
         admitted_by_idx.update((row[0], row) for row in sub[sub_first_new:])
@@ -880,7 +929,7 @@ def _check_kept_vc_queues(
 
 
 def _mark_heads(
-    pending: Sequence[tuple],
+    pending: Sequence[_Row],
     job_by_idx: dict[int, Job],
     completed: set[int],
     head_times: dict[int, float],
@@ -942,6 +991,7 @@ def _cap_job(caps_desc: Sequence[int], gpus: int, nodes: int) -> tuple[int, int]
     3. if no width fits (e.g. 9 GPUs on nodes ``[8, 1]``), lower ``gpus`` to the largest value that does.
        Fitting is monotone in ``gpus`` for a fixed width, so this is a binary search.
     """
+
     def widest_fit(g: int) -> int | None:
         start = min(nodes, len(caps_desc))  # a request for more nodes than exist means "all of them"
         return next((n for n in range(start, len(caps_desc) + 1) if _fits_empty(caps_desc, g, n)), None)
@@ -959,18 +1009,14 @@ def _cap_job(caps_desc: Sequence[int], gpus: int, nodes: int) -> tuple[int, int]
     return lo, widest_fit(lo)  # type: ignore[return-value]
 
 
-def _job_vc_and_quota(
-    job: Job, vc_quotas: dict[str, int] | None, capacity_gpus: int
-) -> tuple[str, int]:
+def _job_vc_and_quota(job: Job, vc_quotas: dict[str, int] | None, capacity_gpus: int) -> tuple[str, int]:
     """Return ``(vc, quota)`` for ``job``; VCs without a quota entry default to the whole cluster
     capacity (uncapped)."""
     quota = vc_quotas.get(job.vc, capacity_gpus) if vc_quotas else capacity_gpus
     return job.vc, quota
 
 
-def _apply_vc_quota_oversize(
-    job: Job, gpus: int, vc_quotas: dict[str, int] | None, oversized: str
-) -> int | None:
+def _apply_vc_quota_oversize(job: Job, gpus: int, vc_quotas: dict[str, int] | None, oversized: str) -> int | None:
     """Handle a job requesting more GPUs than its VC's quota — it could never be admitted.
 
     Returns ``gpus`` unchanged when it fits the quota (or the VC has none). Otherwise
@@ -986,17 +1032,13 @@ def _apply_vc_quota_oversize(
     return quota  # cap
 
 
-def _vc_charge(
-    vc_quotas: dict[str, int] | None, vc_in_use: dict[str, int], job_vc: str, gpus: int
-) -> None:
+def _vc_charge(vc_quotas: dict[str, int] | None, vc_in_use: dict[str, int], job_vc: str, gpus: int) -> None:
     """Charge a started job's ``gpus`` to its VC's in-flight count (no-op without VC quotas)."""
     if vc_quotas:
         vc_in_use[job_vc] = vc_in_use.get(job_vc, 0) + gpus
 
 
-def _vc_release(
-    vc_quotas: dict[str, int] | None, vc_in_use: dict[str, int], finished_job: Job
-) -> None:
+def _vc_release(vc_quotas: dict[str, int] | None, vc_in_use: dict[str, int], finished_job: Job) -> None:
     """Release a finished job's GPUs from its VC's in-flight count (no-op without VC quotas)."""
     if vc_quotas:
         vc_in_use[finished_job.vc] = vc_in_use.get(finished_job.vc, 0) - finished_job.gpus
@@ -1131,8 +1173,17 @@ def run_fcfs_consolidated(
     """
     if vc_quotas and vc_queues:
         return run_backfill_consolidated(
-            jobs, node_gpus, num_nodes, oversized, spread=spread, heterogeneous=heterogeneous,
-            capacities=capacities, vc_quotas=vc_quotas, vc_queues=vc_queues, fifo=True, admission=admission,
+            jobs,
+            node_gpus,
+            num_nodes,
+            oversized,
+            spread=spread,
+            heterogeneous=heterogeneous,
+            capacities=capacities,
+            vc_quotas=vc_quotas,
+            vc_queues=vc_queues,
+            fifo=True,
+            admission=admission,
         )
     capacity_gpus = sum(capacities) if heterogeneous else num_nodes * node_gpus
     prepared = _prepare_consolidated(jobs, num_nodes, node_gpus, oversized, heterogeneous, capacities, vc_quotas)
@@ -1154,7 +1205,12 @@ def run_fcfs_consolidated(
     for (index, submit, gpus, nodes, duration), ready in _admit_fcfs_halt(admission, order, admitted_log):
         if admission is not None:
             gpus, duration = _admit_fcfs(
-                admission, admitted_log, ready, index, gpus, duration,
+                admission,
+                admitted_log,
+                ready,
+                index,
+                gpus,
+                duration,
                 _consolidated_feasible(empty, nodes, node_gpus, job_by_idx[index], vc_quotas),
             )
             nodes = admission.nodes_after_admit(index, nodes, gpus, empty)
@@ -1202,11 +1258,16 @@ def run_fcfs_consolidated(
             end_s, finished_idx, freed = heapq.heappop(running)
 
             # ---- CURRENT job (``index``, waiting) -------------------------------------------
-            if (vc_quotas and job_vc in vc_quotas  # uncapped VCs have no quota to be held back by
-                    and vc_in_use.get(job_vc, 0) + gpus > quota
-                    and job_schedulable(job_by_idx[index], completed)
-                    and (not FAIRSHARE_SOLE_BLOCKER_ONLY
-                         or place_consolidated(free, gpus, nodes, node_gpus, spread=spread) is not None)):
+            if (
+                vc_quotas
+                and job_vc in vc_quotas  # uncapped VCs have no quota to be held back by
+                and vc_in_use.get(job_vc, 0) + gpus > quota
+                and job_schedulable(job_by_idx[index], completed)
+                and (
+                    not FAIRSHARE_SOLE_BLOCKER_ONLY
+                    or place_consolidated(free, gpus, nodes, node_gpus, spread=spread) is not None
+                )
+            ):
                 fairshare_head_s += end_s - start
 
             # ---- PREVIOUS job (``finished_idx``, just popped from ``running``) --------------
@@ -1227,9 +1288,7 @@ def run_fcfs_consolidated(
         _vc_charge(vc_quotas, vc_in_use, job_vc, gpus)
         nodes_assignment = tuple(assigned)
         heapq.heappush(running, (start + duration, index, nodes_assignment))
-        placements.append(
-            Placement(index, start, gpus, nodes_assignment, head_of_queue_s, 0.0, fairshare_head_s)
-        )
+        placements.append(Placement(index, start, gpus, nodes_assignment, head_of_queue_s, 0.0, fairshare_head_s))
         admitted_log.append((submit, start, start + duration, gpus, index))
         last_start = start
     return placements
@@ -1287,10 +1346,10 @@ def run_backfill_consolidated(
     done: dict[int, Placement] = {}
     vc_in_use: dict[str, int] = {}  # vc -> GPUs currently running
 
-    head_times: dict[int, float] = {}              # idx -> first tick ranked at the head of queue
-    fairshare_behind: dict[int, float] = {}        # idx -> accumulated fairshare_behind_s
-    fairshare_heads: dict[int, float] = {}         # idx -> accumulated fairshare_head_s
-    overtaken: dict[int, int] = {}             # idx -> newer jobs that started while it waited
+    head_times: dict[int, float] = {}  # idx -> first tick ranked at the head of queue
+    fairshare_behind: dict[int, float] = {}  # idx -> accumulated fairshare_behind_s
+    fairshare_heads: dict[int, float] = {}  # idx -> accumulated fairshare_head_s
+    overtaken: dict[int, int] = {}  # idx -> newer jobs that started while it waited
 
     empty = list(capacities) if heterogeneous else [node_gpus] * num_nodes
     # One admission policy per VC when every VC has its own queue (see _admit_backfill_per_vc)
@@ -1321,15 +1380,34 @@ def run_backfill_consolidated(
             )
             if per_vc:
                 _admit_backfill_per_vc(
-                    admission, vc_policies, pending, first_new, running, time, job_by_idx, feasible_for,
-                    consolidated=True, empty=empty, overtaken=overtaken, is_backfill=not fifo,
+                    admission,
+                    vc_policies,
+                    pending,
+                    first_new,
+                    running,
+                    time,
+                    job_by_idx,
+                    feasible_for,
+                    consolidated=True,
+                    empty=empty,
+                    overtaken=overtaken,
+                    is_backfill=not fifo,
                     queued_by_vc=queued_by_vc,
                 )
             else:
                 first_new = _admit_backfill_halt(admission, pending, first_new, time, overtaken, not fifo)
                 _admit_backfill(
-                    admission, pending, first_new, running, time, job_by_idx, feasible_for,
-                    consolidated=True, empty=empty, overtaken=overtaken, is_backfill=not fifo,
+                    admission,
+                    pending,
+                    first_new,
+                    running,
+                    time,
+                    job_by_idx,
+                    feasible_for,
+                    consolidated=True,
+                    empty=empty,
+                    overtaken=overtaken,
+                    is_backfill=not fifo,
                 )
         if priorities:
             pending.sort(key=lambda t: (-job_by_idx[t[0]].priority, job_by_idx[t[0]].submit_s))
@@ -1382,8 +1460,13 @@ def run_backfill_consolidated(
             # wait_behind_jobs_s by setting head_of_queue_s = start_s.
             hoq = head_times.get(index, time)
             done[index] = Placement(
-                index, time, gpus, nodes_assignment, hoq,
-                fairshare_behind.get(index, 0.0), fairshare_heads.get(index, 0.0),
+                index,
+                time,
+                gpus,
+                nodes_assignment,
+                hoq,
+                fairshare_behind.get(index, 0.0),
+                fairshare_heads.get(index, 0.0),
             )
             admitted.append(queue_pos)
         # A strict queue (fifo) never starts a job ahead of an older one of its VC, so there is nothing to count.
@@ -1416,8 +1499,10 @@ def run_backfill_consolidated(
         # (fairshare_behind_s).
         interval_s = next_time - time
         for q_index, q_gpus, q_nodes in quota_blocked:
-            if (FAIRSHARE_SOLE_BLOCKER_ONLY
-                    and place_consolidated(free, q_gpus, q_nodes, node_gpus, spread=spread) is None):
+            if (
+                FAIRSHARE_SOLE_BLOCKER_ONLY
+                and place_consolidated(free, q_gpus, q_nodes, node_gpus, spread=spread) is None
+            ):
                 continue
             if q_index in head_times:  # already at the head during this interval
                 fairshare_heads[q_index] = fairshare_heads.get(q_index, 0.0) + interval_s

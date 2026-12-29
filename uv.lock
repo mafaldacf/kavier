@@ -13,16 +13,19 @@ resolution-markers = [
     "python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
-[manifest]
-members = [
-    "admission-policies",
-    "kavier",
-]
-
 [[package]]
 name = "admission-policies"
 version = "0.1.0"
-source = { editable = "packages/admission-policies" }
+source = { editable = ".admission" }
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "mypy", specifier = ">=1.10" },
+    { name = "pytest", specifier = ">=8.2" },
+    { name = "ruff", specifier = "==0.15.15" },
+]
 
 [[package]]
 name = "annotated-types"
@@ -278,7 +281,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "admission-policies", editable = "packages/admission-policies" },
+    { name = "admission-policies", editable = ".admission" },
     { name = "cachetools", specifier = ">=6.1" },
     { name = "matplotlib", marker = "extra == 'plot'", specifier = ">=3.5" },
     { name = "numpy", specifier = ">=2.2.6" },

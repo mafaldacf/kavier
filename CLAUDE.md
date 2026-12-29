@@ -15,7 +15,8 @@ Environment: the project is uv-native (`build-backend = "uv_build"`, committed `
 synced by default (so `pip install .[dev]` no longer works — use uv).
 
 ```bash
-# Tests (mirrors CI). Tests live at repo-root tests/; testpaths is set in pyproject.toml.
+# Tests. Tests live at repo-root tests/; testpaths is set in pyproject.toml.
+# CI has no admission policies, so it leaves out the cluster tests. Run them locally.
 uv run pytest
 uv run pytest tests/test_co2/test_emissions.py -k irregular      # single file / -k filter
 uv run pytest tests/test_co2/test_emissions.py::test_multiple_fragments_same_window_accumulate
@@ -57,8 +58,9 @@ for `kavier.sdk.inference` / `kavier.sdk.training`. `kavier/__init__.py` is **la
 - `sdk/energy/` — `kavier energy` subcommand + the shared GPU power model (`engine.py::mse_power`).
 - `sdk/co2/` — carbon (`kavier carbon`): `Fragment` (power×time) integrated over a `CarbonTrace` (grid intensity).
 - `sdk/cluster/` — GPU cluster scheduling simulator (`kavier cluster`); kernels in `core/engine.py`, verb in `facade.py`.
-  Its admission policies live in their own package, `packages/admission-policies/` (import `admission_policies`,
-  a uv workspace member). It must stay stdlib-only and must not import `kavier`.
+  Its admission policies live in their own package, `internal/admission/` in the parent repository
+  (import `admission_policies`). `make kavier` there links it to `.admission`, the uv path source. It must
+  stay stdlib-only and must not import `kavier`.
 - `sdk/library/` — shared **static** GPU/LLM specs (the domain entities); `lookup.py` resolves names.
 - `sdk/io/` — trace parsing (`input_spec.py`), YAML config loading (`config.py`), and OpenDC parquet
   export (`opendc/`).

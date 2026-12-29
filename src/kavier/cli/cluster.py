@@ -20,12 +20,12 @@ from typing import Any
 from admission_policies import (
     ACTION_ON,
     CEILING_SET_BY,
+    DEFAULT_BASE_THRESHOLD_S,
     DEFAULT_CATEGORIES,
     DEFAULT_DOMINANT_SHARE,
     DEFAULT_MAX_GROWTH_FACTOR,
     DEFAULT_MAX_SHRINK_FACTOR,
     DEFAULT_PERCENTILE,
-    DEFAULT_BASE_THRESHOLD_S,
 )
 from kavier.cli._shared import FriendlyParser, apply_config
 from kavier.sdk.cluster import schedule
@@ -237,8 +237,9 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--admission-base-threshold-s",
         type=float,
         default=DEFAULT_BASE_THRESHOLD_S,
-        help="base threshold (seconds) for the percentile (--admission-percentile) pending queue time that switches the "
-        "admission policy on; a category's threshold is this times its upper GPU bound, so it grows with the job size "
+        help="base threshold (seconds) for the percentile (--admission-percentile) pending queue time that switches "
+        "the admission policy on; a category's threshold is this times its upper GPU bound, so it grows with the job "
+        "size "
         f"(default: {DEFAULT_BASE_THRESHOLD_S:g})",
     )
     parser.add_argument(
@@ -427,7 +428,7 @@ def _load_admission_categories(value: Any) -> dict[str, int] | None:
 
 def _optional_int(value: str | None) -> int | None:
     """``int(float(value))``, or ``None`` for a missing/blank cell."""
-    return None if value in (None, "") else int(float(value))
+    return None if value is None or value == "" else int(float(value))
 
 
 def _load_vc_quotas(path: Path) -> dict[str, int]:
@@ -495,7 +496,10 @@ def _summary(
 
 
 def _round_floats(value: Any, ndigits: int = 2) -> Any:
-    """``value`` with every float (also inside dicts, lists and tuples) rounded to ``ndigits`` decimals; other types unchanged."""
+    """``value`` with every float (also inside dicts, lists and tuples) rounded to ``ndigits`` decimals.
+
+    Other types are unchanged.
+    """
     if isinstance(value, float):
         return round(value, ndigits)
     if isinstance(value, dict):
@@ -549,8 +553,11 @@ def _to_int(value: str) -> int:
 
 
 def _training_params(meta: dict[str, str]) -> dict[str, int | None]:
-    """Optional ``metadata.batch_size`` / ``metadata.tokens_per_sample`` of a job, parsed to ints (``None`` if absent/blank)."""
-    return {key: _meta(meta, f"metadata.{key}", _to_int) for key in ("batch_size", "tokens_per_sample", "per_device_batch_size")}
+    """Optional ``metadata.batch_size`` / ``metadata.tokens_per_sample`` of a job, as ints (``None`` if blank)."""
+    return {
+        key: _meta(meta, f"metadata.{key}", _to_int)
+        for key in ("batch_size", "tokens_per_sample", "per_device_batch_size")
+    }
 
 
 def _selection_details(best: Any) -> dict[str, Any]:
@@ -567,7 +574,7 @@ def _resized_details(
     selections: dict[str, Any] | None = None,
     queue_state: bool = False,
 ) -> list[dict[str, Any]]:
-    """One entry per job the admission policy resized or skipped: the change (or skip reason), and how long the job waited.
+    """One entry per job the admission policy resized or skipped: the change (or skip reason), and how long it waited.
 
     Floats (durations, waits, Jain indexes and weights) are rounded to 2 decimals for display.
     Skipped jobs (``resize_skipped=True``) have ``admission_policy.skipped=True`` and no ``new_*`` fields.
@@ -578,9 +585,7 @@ def _resized_details(
     job_metadata = job_metadata or {}
     selections = selections or {}
     # FCFS never overtakes: the last field counts the jobs blocked behind each queued job instead
-    queue_key = (
-        "job_gpus_wait_overtaken_by" if str(result.policy).endswith("backfill") else "job_gpus_wait_hol_blocked"
-    )
+    queue_key = "job_gpus_wait_overtaken_by" if str(result.policy).endswith("backfill") else "job_gpus_wait_hol_blocked"
     out: list[dict[str, Any]] = []
     for job in result.jobs:
         if not job.resized and not job.resize_skipped:
@@ -621,17 +626,19 @@ def _resized_details(
                 new_resources["new_throughput"] = job.new_throughput
             if job.recommendation_used:
                 admission_policy_dict["recommendation_used"] = True
-            admission_policy_dict.update({
-                "resize": "up" if job.gpus > job.orig_gpus else "down",  # up: more GPUs, down: fewer
-                # no_shrink | shrink_limit | growth_limit | below_min_gpus | recommended | none
-                "capped_reason": job.capped_reason,
-                "resources": new_resources,
-                "duration": {
-                    "new_train_runtime": new_train_runtime,
-                    "new_training_time_seconds": new_training_time,
-                    "new_duration_s": job.runtime_s,
-                },
-            })
+            admission_policy_dict.update(
+                {
+                    "resize": "up" if job.gpus > job.orig_gpus else "down",  # up: more GPUs, down: fewer
+                    # no_shrink | shrink_limit | growth_limit | below_min_gpus | recommended | none
+                    "capped_reason": job.capped_reason,
+                    "resources": new_resources,
+                    "duration": {
+                        "new_train_runtime": new_train_runtime,
+                        "new_training_time_seconds": new_training_time,
+                        "new_duration_s": job.runtime_s,
+                    },
+                }
+            )
 
         entry: dict[str, Any] = {
             "job_id": job.job_id,
@@ -672,62 +679,68 @@ def _resized_details(
         best = selections.get(str(job.job_id))
         if best is not None and best.steps:
             admission_policy_dict["selection"] = _selection_details(best)
-        entry.update({
-            "job_performance": {
-                "wait_s": job.wait_s,
-                "queue_time_s": job.queue_time_s,
-                "total_wait_s": job.total_wait_s,
-                "queue_wait_behind_jobs_s": job.wait_behind_jobs_s,
-                "queue_wait_gpus_s": job.wait_gpus_s,
-            },
-        })
+        entry.update(
+            {
+                "job_performance": {
+                    "wait_s": job.wait_s,
+                    "queue_time_s": job.queue_time_s,
+                    "total_wait_s": job.total_wait_s,
+                    "queue_wait_behind_jobs_s": job.wait_behind_jobs_s,
+                    "queue_wait_gpus_s": job.wait_gpus_s,
+                },
+            }
+        )
         out.append(_round_floats(entry))
     return out
 
 
-def _halted_details(result: ClusterSimResult, job_metadata: dict[Any, dict[str, str]] | None = None) -> list[dict[str, Any]]:
+def _halted_details(
+    result: ClusterSimResult, job_metadata: dict[Any, dict[str, str]] | None = None
+) -> list[dict[str, Any]]:
     """One entry per job the admission policy halted: when it was held back and released, and how long it waited.
 
     Floats (times, waits) are rounded to 2 decimals for display.
     """
     job_metadata = job_metadata or {}
     return [
-        _round_floats({
-            "job_id": job.job_id,
-            "training": {
-                **_training_params(job_metadata.get(job.job_id, {})),
-                "model_name": _meta(job_metadata.get(job.job_id, {}), "metadata.model_name"),
-                "method": _meta(job_metadata.get(job.job_id, {}), "metadata.method"),
-            },
-            "resources": {  # a halted job keeps its size
-                "gpu_model": _meta(job_metadata.get(job.job_id, {}), "resources.gpu_model"),
-                "gpus": job.gpus,
-                "nodes": len(job.nodes),
-                "category": job.category,
-            },
-            "output": {
-                "train_runtime": _meta(job_metadata.get(job.job_id, {}), "metadata.train_runtime", float),
-                "duration_s": job.runtime_s,
-                "training_time_seconds": _meta(
-                    job_metadata.get(job.job_id, {}), "metadata.training_time_seconds", _to_finite_float
-                ),
-            },
-            "admission_policy": {
-                "halted_by_category": job.halted_by,  # dominant starved category when the job was halted
-                "halted_at_s": job.halted_at_s,
-                "released_at_s": job.released_at_s,
-                "halted_duration_s": job.released_at_s - job.halted_at_s,
-                "admission_time_s": job.admission_time_s,
-            },
-            "submit_s": job.submit_s,
-            "start_s": job.start_s,
-            "wait_s": job.wait_s,
-            "queue_time_s": job.queue_time_s,
-            "total_wait_s": job.total_wait_s,
-            "queue_wait_behind_jobs_s": job.wait_behind_jobs_s,
-            "queue_wait_gpus_s": job.wait_gpus_s,
-            "queue_len_at_submit": job.queue_len,
-        })
+        _round_floats(
+            {
+                "job_id": job.job_id,
+                "training": {
+                    **_training_params(job_metadata.get(job.job_id, {})),
+                    "model_name": _meta(job_metadata.get(job.job_id, {}), "metadata.model_name"),
+                    "method": _meta(job_metadata.get(job.job_id, {}), "metadata.method"),
+                },
+                "resources": {  # a halted job keeps its size
+                    "gpu_model": _meta(job_metadata.get(job.job_id, {}), "resources.gpu_model"),
+                    "gpus": job.gpus,
+                    "nodes": len(job.nodes),
+                    "category": job.category,
+                },
+                "output": {
+                    "train_runtime": _meta(job_metadata.get(job.job_id, {}), "metadata.train_runtime", float),
+                    "duration_s": job.runtime_s,
+                    "training_time_seconds": _meta(
+                        job_metadata.get(job.job_id, {}), "metadata.training_time_seconds", _to_finite_float
+                    ),
+                },
+                "admission_policy": {
+                    "halted_by_category": job.halted_by,  # dominant starved category when the job was halted
+                    "halted_at_s": job.halted_at_s,
+                    "released_at_s": job.released_at_s,
+                    "halted_duration_s": job.released_at_s - job.halted_at_s,
+                    "admission_time_s": job.admission_time_s,
+                },
+                "submit_s": job.submit_s,
+                "start_s": job.start_s,
+                "wait_s": job.wait_s,
+                "queue_time_s": job.queue_time_s,
+                "total_wait_s": job.total_wait_s,
+                "queue_wait_behind_jobs_s": job.wait_behind_jobs_s,
+                "queue_wait_gpus_s": job.wait_gpus_s,
+                "queue_len_at_submit": job.queue_len,
+            }
+        )
         for job in result.jobs
         if job.halted
     ]
@@ -812,9 +825,20 @@ def _write_per_job(
 
 
 def _write_queue_snapshots(result: ClusterSimResult, path: Path) -> None:
-    """One row per job submission: the queue (newest first, ``category:gpus`` joined by ``|``) and the job before/after admission."""
+    """One row per job submission: the queue and the job before/after admission.
+
+    The queue is newest first, ``category:gpus`` joined by ``|``.
+    """
     fields = (
-        "time_s", "job_idx", "queue", "orig_category", "orig_gpus", "orig_jain", "new_category", "new_gpus", "new_jain",
+        "time_s",
+        "job_idx",
+        "queue",
+        "orig_category",
+        "orig_gpus",
+        "orig_jain",
+        "new_category",
+        "new_gpus",
+        "new_jain",
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as handle:
@@ -846,9 +870,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         jobs = _load_jobs(jobs_path)
         job_metadata: dict[Any, dict[str, str]] = {
-            job["job_id"]: job.get("metadata", {})
-            for job in jobs
-            if "metadata" in job and "job_id" in job
+            job["job_id"]: job.get("metadata", {}) for job in jobs if "metadata" in job and "job_id" in job
         }
         node_capacities = parse_node_capacities(args.node_capacities) if args.node_capacities else None
         vc_quotas = _load_vc_quotas(Path(args.vc_quotas).expanduser()) if args.vc_quotas else None
@@ -893,11 +915,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.admission_recommender_url:
             from admission_policies.recommender import RecommendationClient
 
-            required_meta = {"metadata.model_name", "metadata.method", "metadata.tokens_per_sample", "metadata.batch_size"}
-            has_any_required_meta = any(
-                any(col in meta for col in required_meta)
-                for meta in job_metadata.values()
-            )
+            required_meta = {
+                "metadata.model_name",
+                "metadata.method",
+                "metadata.tokens_per_sample",
+                "metadata.batch_size",
+            }
+            has_any_required_meta = any(any(col in meta for col in required_meta) for meta in job_metadata.values())
             if not has_any_required_meta and jobs:
                 raise ValueError(
                     "admission recommender enabled but trace has no required metadata columns "
@@ -961,18 +985,29 @@ def main(argv: Sequence[str] | None = None) -> None:
         details_on = args.write_admission_details
         if details_on and result.admission in _RESIZING_ADMISSIONS:
             # e.g. <out>-summary-jain-fair-thr-resize-count-penalty-square-details.json
-            details_path = out_path.with_name(f"{out_path.stem}-summary-{Admission(result.admission).value}-details.json")
+            details_path = out_path.with_name(
+                f"{out_path.stem}-summary-{Admission(result.admission).value}-details.json"
+            )
             details = _resized_details(result, job_metadata, selections, queue_state=args.enable_queue_snapshots)
             details_path.write_text(_dumps_compact(details) + "\n", encoding="utf-8")
             print(f"Resized-job details → {details_path}", file=sys.stderr)
-        elif details_on and result.admission in (Admission.JAIN_FAIR_HOLD, Admission.POLICY_JOB_HALT, Admission.POLICY_HALT, "jain-fair-hold", "job-halt", "halt"):
+        elif details_on and result.admission in (
+            Admission.JAIN_FAIR_HOLD,
+            Admission.POLICY_JOB_HALT,
+            Admission.POLICY_HALT,
+            "jain-fair-hold",
+            "job-halt",
+            "halt",
+        ):
             details_name = (
                 f"{out_path.stem}-summary-jain-fair-hold-details.json"
                 if result.admission in (Admission.JAIN_FAIR_HOLD, "jain-fair-hold", "halt")
                 else f"{out_path.stem}-summary-job-halt-details.json"
             )
             details_path = out_path.with_name(details_name)
-            details_path.write_text(json.dumps(_halted_details(result, job_metadata), indent=2) + "\n", encoding="utf-8")
+            details_path.write_text(
+                json.dumps(_halted_details(result, job_metadata), indent=2) + "\n", encoding="utf-8"
+            )
             print(f"Halted-job details → {details_path}", file=sys.stderr)
     if args.out and args.write_jain_index and result.jain_trace:
         jain_path = Path(args.out).expanduser().with_name(f"{Path(args.out).expanduser().stem}-summary-jain-index.json")

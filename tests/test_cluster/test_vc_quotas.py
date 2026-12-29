@@ -88,10 +88,12 @@ def test_unknown_vc_in_quota_dict_is_uncapped(policy):
     """A job whose VC is not in vc_quotas is uncapped (treated as unlimited)."""
     # cluster: 1 node x 8 GPUs; only vc_a has a quota
     # vc_b has no entry -> should start immediately even when vc_a is full
-    jobs = _jobs([
-        (0.0, 4, 10.0, "vc_a"),  # fills vc_a quota
-        (0.0, 4, 10.0, "vc_b"),  # vc_b is uncapped
-    ])
+    jobs = _jobs(
+        [
+            (0.0, 4, 10.0, "vc_a"),  # fills vc_a quota
+            (0.0, 4, 10.0, "vc_b"),  # vc_b is uncapped
+        ]
+    )
     result = schedule(
         jobs,
         policy=policy,
@@ -146,11 +148,13 @@ def test_quota_larger_than_request_does_not_block(policy):
 @pytest.mark.parametrize("policy", POLICIES)
 def test_quota_releases_after_job_finishes(policy):
     """Three consecutive jobs in the same VC with quota=4: each must wait for the prior one."""
-    jobs = _jobs([
-        (0.0, 4, 10.0, "vc_a"),
-        (0.0, 4, 10.0, "vc_a"),
-        (0.0, 4, 10.0, "vc_a"),
-    ])
+    jobs = _jobs(
+        [
+            (0.0, 4, 10.0, "vc_a"),
+            (0.0, 4, 10.0, "vc_a"),
+            (0.0, 4, 10.0, "vc_a"),
+        ]
+    )
     result = schedule(
         jobs,
         policy=policy,
@@ -167,12 +171,14 @@ def test_quota_releases_after_job_finishes(policy):
 @pytest.mark.parametrize("policy", POLICIES)
 def test_all_jobs_still_complete(policy):
     """All jobs complete regardless of quota-induced delays."""
-    jobs = _jobs([
-        (0.0, 4, 5.0, "vc_a"),
-        (0.0, 4, 5.0, "vc_a"),
-        (0.0, 4, 5.0, "vc_b"),
-        (0.0, 4, 5.0, "vc_b"),
-    ])
+    jobs = _jobs(
+        [
+            (0.0, 4, 5.0, "vc_a"),
+            (0.0, 4, 5.0, "vc_a"),
+            (0.0, 4, 5.0, "vc_b"),
+            (0.0, 4, 5.0, "vc_b"),
+        ]
+    )
     result = schedule(
         jobs,
         policy=policy,
@@ -225,11 +231,13 @@ def test_no_fairshare_delay_when_gpus_are_also_full(policy, strict_fairshare):
 @pytest.mark.parametrize("policy", POLICIES)
 def test_fairshare_delay_counts_only_the_quota_only_part_of_a_mixed_wait(policy, strict_fairshare):
     """Strict mode, job2 waits 10s: [0,5] the GPUs are full (not fair-share), [5,10] GPUs free but vc_a at quota."""
-    jobs = _jobs([
-        (0.0, 4, 10.0, "vc_a"),  # holds vc_a's whole quota until t=10
-        (0.0, 4, 5.0, "vc_b"),  # fills the other 4 GPUs until t=5
-        (0.0, 4, 5.0, "vc_a"),  # blocked by GPUs on [0,5], by quota alone on [5,10]
-    ])
+    jobs = _jobs(
+        [
+            (0.0, 4, 10.0, "vc_a"),  # holds vc_a's whole quota until t=10
+            (0.0, 4, 5.0, "vc_b"),  # fills the other 4 GPUs until t=5
+            (0.0, 4, 5.0, "vc_a"),  # blocked by GPUs on [0,5], by quota alone on [5,10]
+        ]
+    )
     res = _by_id(schedule(jobs, policy=policy, num_nodes=1, node_gpus=8, vc_quotas={"vc_a": 4}))
     assert res["2"].start_s == pytest.approx(10.0)
     assert res["2"].wait_gpus_s == pytest.approx(10.0)  # the whole 10s wait; 5s of it is fair-share delay
@@ -246,14 +254,16 @@ def test_fairshare_delay_is_zero_without_quotas(policy):
 
 @pytest.mark.parametrize("policy", POLICIES)
 def test_wait_buckets_plus_fairshare_add_up_to_queue_time(policy):
-    """wait_behind_jobs_s + wait_gpus_s == queue_time_s, fair-share is a subset of its bucket, every part non-negative."""
-    jobs = _jobs([
-        (0.0, 4, 10.0, "vc_a"),
-        (0.0, 4, 5.0, "vc_b"),
-        (0.0, 4, 5.0, "vc_a"),
-        (1.0, 2, 7.0, "vc_a"),
-        (2.0, 6, 3.0, "vc_b"),
-    ])
+    """wait_behind_jobs_s + wait_gpus_s == queue_time_s, fair-share is a subset of its bucket, no part is negative."""
+    jobs = _jobs(
+        [
+            (0.0, 4, 10.0, "vc_a"),
+            (0.0, 4, 5.0, "vc_b"),
+            (0.0, 4, 5.0, "vc_a"),
+            (1.0, 2, 7.0, "vc_a"),
+            (2.0, 6, 3.0, "vc_b"),
+        ]
+    )
     result = schedule(jobs, policy=policy, num_nodes=1, node_gpus=8, vc_quotas={"vc_a": 4, "vc_b": 6})
     for r in result.jobs:
         parts = (r.wait_behind_jobs_s, r.wait_gpus_s, r.fairshare_behind_s, r.fairshare_head_s)
@@ -279,9 +289,7 @@ def test_fairshare_delay_zero_when_quota_never_binds(policy):
 def test_quota_with_heterogeneous_cluster(policy):
     """Quotas also apply on a heterogeneous cluster (nodes of 2 and 8 GPUs, total capacity 10)."""
     jobs = _jobs([(0.0, 4, 10.0, "vc_a"), (0.0, 4, 5.0, "vc_a")])
-    res = _by_id(
-        schedule(jobs, policy=policy, node_capacities=[2, 8], vc_quotas={"vc_a": 4})
-    )
+    res = _by_id(schedule(jobs, policy=policy, node_capacities=[2, 8], vc_quotas={"vc_a": 4}))
     assert res["0"].start_s == pytest.approx(0.0)
     assert res["1"].start_s == pytest.approx(10.0)
     assert res["1"].fairshare_delay_s == pytest.approx(10.0)  # GPUs were free; only the quota held it back
@@ -293,14 +301,14 @@ def test_backfill_job_that_skips_past_quota_blocked_head_has_no_fairshare_delay(
     The head (job1, 4 GPUs) is GPU-blocked on [0,5] (only 2 GPUs free while job2 runs) and held back by
     vc_a's quota alone on [5,10], so only 5s of its 10s wait is fair-share delay.
     """
-    jobs = _jobs([
-        (0.0, 4, 10.0, "vc_a"),
-        (0.0, 4, 5.0, "vc_a"),  # head after job0; blocked by vc_a's quota
-        (0.0, 2, 5.0, "vc_b"),  # backfills at t=0
-    ])
-    res = _by_id(
-        schedule(jobs, policy="distributed-backfill", num_nodes=1, node_gpus=8, vc_quotas={"vc_a": 4})
+    jobs = _jobs(
+        [
+            (0.0, 4, 10.0, "vc_a"),
+            (0.0, 4, 5.0, "vc_a"),  # head after job0; blocked by vc_a's quota
+            (0.0, 2, 5.0, "vc_b"),  # backfills at t=0
+        ]
     )
+    res = _by_id(schedule(jobs, policy="distributed-backfill", num_nodes=1, node_gpus=8, vc_quotas={"vc_a": 4}))
     assert res["2"].start_s == pytest.approx(0.0)
     assert res["2"].fairshare_delay_s == pytest.approx(0.0)
     assert res["1"].start_s == pytest.approx(10.0)
@@ -360,17 +368,16 @@ def test_backfill_fairshare_delay_counts_even_when_job_is_not_at_the_head(policy
     Backfill counts fair-share delay at any time, so job1's whole quota wait [0,20] counts, including the
     stretch after job2 became the head.
     """
+
     def row(i, s, g, d, vc, prio):
         return {"submit_s": s, "gpus": g, "duration_s": d, "nodes": 1, "job_id": str(i), "vc": vc, "priority": prio}
 
     jobs = [
         row(0, 0.0, 4, 20.0, "vc_a", 0),  # holds vc_a's whole quota until t=20
-        row(1, 0.0, 4, 5.0, "vc_a", 0),   # head on [0,5]: GPUs free but quota full
-        row(2, 5.0, 8, 5.0, "vc_b", 9),   # arrives at t=5 with higher priority: becomes the head, GPU-blocked
+        row(1, 0.0, 4, 5.0, "vc_a", 0),  # head on [0,5]: GPUs free but quota full
+        row(2, 5.0, 8, 5.0, "vc_b", 9),  # arrives at t=5 with higher priority: becomes the head, GPU-blocked
     ]
-    res = _by_id(schedule(
-        jobs, policy=policy, num_nodes=1, node_gpus=8, vc_quotas={"vc_a": 4}, enable_priorities=True
-    ))
+    res = _by_id(schedule(jobs, policy=policy, num_nodes=1, node_gpus=8, vc_quotas={"vc_a": 4}, enable_priorities=True))
     assert res["1"].fairshare_delay_s == pytest.approx(20.0)  # quota full on [0,20], head or not
 
 
@@ -382,6 +389,7 @@ def test_backfill_fairshare_delay_for_job_that_is_behind_in_its_own_vc_queue(pol
     and needs everything. job2 (vc_a, 4 GPUs) heads vc_a's queue (job0 already started), so it is at the
     head of ITS queue and quota-blocked on [0,10]: that wait is fairshare_head_s, not fairshare_behind_s.
     """
+
     def row(i, s, g, d, vc, prio):
         return {"submit_s": s, "gpus": g, "duration_s": d, "nodes": 1, "job_id": str(i), "vc": vc, "priority": prio}
 
@@ -408,6 +416,7 @@ def test_backfill_fairshare_delay_for_job_that_never_reaches_the_head_with_a_glo
     everything. job2 (vc_a, 4 GPUs) is quota-blocked on [0,10]; once job0 ends vc_a has room, but job1 stays
     the head so job2 only backfills later.
     """
+
     def row(i, s, g, d, vc, prio):
         return {"submit_s": s, "gpus": g, "duration_s": d, "nodes": 1, "job_id": str(i), "vc": vc, "priority": prio}
 
@@ -512,7 +521,7 @@ def test_queue_metrics_only_count_the_jobs_own_vc():
     # (submit, start, end, gpus, head, nodes, req_nodes)
     jobs = [
         (0.0, 10.0, 20.0, 4, 0.0, ((0, 4),), 1),  # vc_a: pending on [0, 10]
-        (1.0, 1.0, 11.0, 2, 1.0, ((0, 2),), 1),   # vc_b: starts at once
+        (1.0, 1.0, 11.0, 2, 1.0, ((0, 2),), 1),  # vc_b: starts at once
     ]
     shared = contention_metrics(jobs, 8, 60.0, 8)
     per_vc = contention_metrics(jobs, 8, 60.0, 8, vcs=["vc_a", "vc_b"])
@@ -529,14 +538,15 @@ def test_queue_metrics_only_count_the_jobs_own_vc():
 
 def test_facade_queue_len_is_per_vc_with_vc_queues():
     """End to end: with vc_queues, a job in another VC's queue is not counted in queue_len."""
-    jobs = _jobs([
-        (0.0, 4, 10.0, "vc_a"),
-        (1.0, 4, 10.0, "vc_a"),  # pending [1, 10]: quota full
-        (2.0, 4, 10.0, "vc_b"),  # starts at once; vc_a's pending job1 is not in its queue
-    ])
+    jobs = _jobs(
+        [
+            (0.0, 4, 10.0, "vc_a"),
+            (1.0, 4, 10.0, "vc_a"),  # pending [1, 10]: quota full
+            (2.0, 4, 10.0, "vc_b"),  # starts at once; vc_a's pending job1 is not in its queue
+        ]
+    )
     quotas = {"vc_a": 4, "vc_b": 4}
-    res = _by_id(schedule(jobs, policy="distributed-fcfs", num_nodes=2, node_gpus=8,
-                          vc_quotas=quotas, vc_queues=True))
+    res = _by_id(schedule(jobs, policy="distributed-fcfs", num_nodes=2, node_gpus=8, vc_quotas=quotas, vc_queues=True))
     assert res["1"].queue_len == 1  # itself
     assert res["2"].queue_len == 0
     # default: one global queue, so job2 is stuck behind vc_a's pending job1 and counts it as well

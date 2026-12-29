@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from kavier.sdk.cluster import schedule
-from kavier.sdk.cluster.facade import _validate_dependencies, _normalise
+from kavier.sdk.cluster.facade import _normalise, _validate_dependencies
 
 _ALL_POLICIES = [
     "distributed-fcfs",
@@ -74,6 +74,7 @@ def test_end_times_no_dependencies(policy: str) -> None:
     assert by_id["C"].wait_s == pytest.approx(0.0)
     assert by_id["C"].turnaround_s == pytest.approx(10.0)
 
+
 @pytest.mark.parametrize("policy", _ALL_POLICIES)
 def test_end_times_no_dependencies_with_wait_time(policy: str) -> None:
     with_dependencies = [
@@ -96,6 +97,7 @@ def test_end_times_no_dependencies_with_wait_time(policy: str) -> None:
 # ---------------------------------------------------------------------------
 # _validate_dependencies error cases
 # ---------------------------------------------------------------------------
+
 
 def test_validate_unknown_dependency_raises() -> None:
     jobs = [

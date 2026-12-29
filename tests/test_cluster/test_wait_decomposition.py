@@ -55,9 +55,9 @@ def _by_id(result: object) -> dict[str, object]:
 def test_wait_decomposition_sums_to_queue_time_s(policy: str) -> None:
     """For every job, wait_behind_jobs_s + wait_gpus_s must equal queue_time_s."""
     jobs = [
-        {"job_id": "J0", "submit_s": 0,    "gpus": 8, "duration_s": 7200, "nodes": 1},
-        {"job_id": "J1", "submit_s": 0,    "gpus": 8, "duration_s": 3600, "nodes": 1},
-        {"job_id": "J2", "submit_s": 0,    "gpus": 4, "duration_s": 3600, "nodes": 1},
+        {"job_id": "J0", "submit_s": 0, "gpus": 8, "duration_s": 7200, "nodes": 1},
+        {"job_id": "J1", "submit_s": 0, "gpus": 8, "duration_s": 3600, "nodes": 1},
+        {"job_id": "J2", "submit_s": 0, "gpus": 4, "duration_s": 3600, "nodes": 1},
         {"job_id": "J3", "submit_s": 3600, "gpus": 4, "duration_s": 3600, "nodes": 1},
     ]
     res = schedule(jobs, policy=policy, num_nodes=2, node_gpus=8)
@@ -184,9 +184,9 @@ def test_backfill_job_never_reaches_head_gets_zero_wait_gpus(policy: str) -> Non
     J2 timeline: backfills at t=0 without reaching the head; wait_s=0 → both = 0.
     """
     jobs = [
-        {"job_id": "J0", "submit_s": 0, "gpus": 8,  "duration_s": 100, "nodes": 1},
-        {"job_id": "J1", "submit_s": 0, "gpus": 16, "duration_s": 10,  "nodes": 2},
-        {"job_id": "J2", "submit_s": 0, "gpus": 4,  "duration_s": 10,  "nodes": 1},
+        {"job_id": "J0", "submit_s": 0, "gpus": 8, "duration_s": 100, "nodes": 1},
+        {"job_id": "J1", "submit_s": 0, "gpus": 16, "duration_s": 10, "nodes": 2},
+        {"job_id": "J2", "submit_s": 0, "gpus": 4, "duration_s": 10, "nodes": 1},
     ]
     res = schedule(jobs, policy=policy, num_nodes=2, node_gpus=8)
     by_id = _by_id(res)
@@ -248,11 +248,11 @@ def test_backfill_small_job_backfills_full_wait_is_behind_jobs(policy: str) -> N
     # J1's head_of_queue_s = 0 (first tick J0 starts and then J1 is head, but in the same tick).
     # This is getting complex. Just check the invariant.
     jobs = [
-        {"job_id": "J0", "submit_s": 0,    "gpus": 8,  "duration_s": 7200, "nodes": 1},
-        {"job_id": "J1", "submit_s": 0,    "gpus": 12, "duration_s": 3600, "nodes": 2},
-        {"job_id": "J2", "submit_s": 0,    "gpus": 8,  "duration_s": 3600, "nodes": 1},
-        {"job_id": "J3", "submit_s": 0,    "gpus": 32, "duration_s": 3600, "nodes": 2},
-        {"job_id": "J4", "submit_s": 3600, "gpus": 4,  "duration_s": 3600, "nodes": 1},
+        {"job_id": "J0", "submit_s": 0, "gpus": 8, "duration_s": 7200, "nodes": 1},
+        {"job_id": "J1", "submit_s": 0, "gpus": 12, "duration_s": 3600, "nodes": 2},
+        {"job_id": "J2", "submit_s": 0, "gpus": 8, "duration_s": 3600, "nodes": 1},
+        {"job_id": "J3", "submit_s": 0, "gpus": 32, "duration_s": 3600, "nodes": 2},
+        {"job_id": "J4", "submit_s": 3600, "gpus": 4, "duration_s": 3600, "nodes": 1},
     ]
     res = schedule(jobs, policy=policy, num_nodes=2, node_gpus=8)
     for job in res.jobs:
@@ -330,9 +330,9 @@ def test_backfill_both_nonzero_both_wait(policy: str) -> None:
 def test_priorities_wait_decomposition_invariant(policy: str) -> None:
     """With priorities enabled, the decomposition invariant must still hold."""
     jobs = [
-        {"job_id": "blocker", "submit_s": 0,  "gpus": 4, "duration_s": 100, "nodes": 1, "priority": 5},
-        {"job_id": "low",     "submit_s": 10, "gpus": 4, "duration_s": 10,  "nodes": 1, "priority": 1},
-        {"job_id": "high",    "submit_s": 11, "gpus": 4, "duration_s": 10,  "nodes": 1, "priority": 10},
+        {"job_id": "blocker", "submit_s": 0, "gpus": 4, "duration_s": 100, "nodes": 1, "priority": 5},
+        {"job_id": "low", "submit_s": 10, "gpus": 4, "duration_s": 10, "nodes": 1, "priority": 1},
+        {"job_id": "high", "submit_s": 11, "gpus": 4, "duration_s": 10, "nodes": 1, "priority": 10},
     ]
     res = schedule(jobs, policy=policy, num_nodes=1, node_gpus=4, enable_priorities=True)
     for job in res.jobs:
@@ -356,8 +356,8 @@ def test_priorities_high_priority_job_wait_gpus_only(policy: str) -> None:
     """
     jobs = [
         {"job_id": "blocker", "submit_s": 0, "gpus": 4, "duration_s": 100, "nodes": 1, "priority": 5},
-        {"job_id": "high",    "submit_s": 1, "gpus": 4, "duration_s": 10,  "nodes": 1, "priority": 10},
-        {"job_id": "low",     "submit_s": 2, "gpus": 4, "duration_s": 10,  "nodes": 1, "priority": 1},
+        {"job_id": "high", "submit_s": 1, "gpus": 4, "duration_s": 10, "nodes": 1, "priority": 10},
+        {"job_id": "low", "submit_s": 2, "gpus": 4, "duration_s": 10, "nodes": 1, "priority": 1},
     ]
     res = schedule(jobs, policy=policy, num_nodes=1, node_gpus=4, enable_priorities=True)
     by_id = _by_id(res)

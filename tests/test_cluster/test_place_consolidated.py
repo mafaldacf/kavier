@@ -85,8 +85,8 @@ def test_spread_places_sequential_jobs_on_different_nodes() -> None:
     # Spread: job 1 → node 0 (tie-broken by id), then free=[4,8]; most-free is node 1 → job 2 there.
     assert place_consolidated([8, 8], 4, 1, 8, spread=False) == [(0, 4)]
     # After job 1 on node 0: free = [4, 8]
-    assert place_consolidated([4, 8], 4, 1, 8, spread=False) == [(0, 4)]   # pack: fills node 0 again
-    assert place_consolidated([4, 8], 4, 1, 8, spread=True) == [(1, 4)]    # spread: picks roomier node 1
+    assert place_consolidated([4, 8], 4, 1, 8, spread=False) == [(0, 4)]  # pack: fills node 0 again
+    assert place_consolidated([4, 8], 4, 1, 8, spread=True) == [(1, 4)]  # spread: picks roomier node 1
 
 
 def test_spread_initial_tie_broken_by_node_id() -> None:

@@ -48,7 +48,7 @@ import numpy as np
 matplotlib.use("Agg")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from plot_utils import PERCENTAGES, SEEDS, load_and_merge, group_mean_jct  # noqa: E402
+from plot_utils import PERCENTAGES, SEEDS, group_mean_jct, load_and_merge  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Series definitions
@@ -57,20 +57,21 @@ from plot_utils import PERCENTAGES, SEEDS, load_and_merge, group_mean_jct  # noq
 # (group_key, label, linestyle)
 SEEDED_SERIES: List[Tuple[str, str, str]] = [
     ("non_participant", "Non-participant jobs", "-"),
-    ("participant",     "Participant jobs",     "--"),
-    ("all",               "All jobs",               ":"),
+    ("participant", "Participant jobs", "--"),
+    ("all", "All jobs", ":"),
 ]
 
 
 @dataclass
 class OracleVariant:
     """One oracle source: a file-stem fragment and a short display tag."""
-    stem: str    # e.g. "gpu_hours" — used in the filename pattern
-    tag: str     # e.g. "GPU-hours" — appended to legend labels
+
+    stem: str  # e.g. "gpu_hours" — used in the filename pattern
+    tag: str  # e.g. "GPU-hours" — appended to legend labels
 
 
 ORACLE_VARIANTS: List[OracleVariant] = [
-    OracleVariant(stem="gpu_hours",  tag="GPU-hours"),
+    OracleVariant(stem="gpu_hours", tag="GPU-hours"),
     OracleVariant(stem="gpu_number", tag="GPU-count"),
 ]
 
@@ -82,6 +83,7 @@ ORACLE_STYLES = ["-", "--", ":", "-.", (0, (5, 2)), (0, (1, 1))]
 # ---------------------------------------------------------------------------
 # Data loaders
 # ---------------------------------------------------------------------------
+
 
 def load_seeded(results_dir: Path, pattern: str) -> dict:
     """Load seeded results into arrays of shape (len(PERCENTAGES), len(SEEDS)).
@@ -97,8 +99,8 @@ def load_seeded(results_dir: Path, pattern: str) -> dict:
     n_seed = len(SEEDS)
     data: dict = {
         "non_participant": np.full((n_pct, n_seed), np.nan),
-        "participant":     np.full((n_pct, n_seed), np.nan),
-        "all":               np.full((n_pct, n_seed), np.nan),
+        "participant": np.full((n_pct, n_seed), np.nan),
+        "all": np.full((n_pct, n_seed), np.nan),
     }
     for i, pct in enumerate(PERCENTAGES):
         for j, seed in enumerate(SEEDS):
@@ -123,8 +125,8 @@ def load_oracle(results_dir: Path, pattern: str) -> dict:
     n_pct = len(PERCENTAGES)
     data: dict = {
         "non_participant": np.full(n_pct, np.nan),
-        "participant":     np.full(n_pct, np.nan),
-        "all":               np.full(n_pct, np.nan),
+        "participant": np.full(n_pct, np.nan),
+        "all": np.full(n_pct, np.nan),
     }
     for i, pct in enumerate(PERCENTAGES):
         fname = results_dir / pattern.format(pct=pct)
@@ -141,6 +143,7 @@ def load_oracle(results_dir: Path, pattern: str) -> dict:
 # Plot helpers
 # ---------------------------------------------------------------------------
 
+
 def _add_seeded_series(
     ax: matplotlib.axes.Axes,
     pcts: np.ndarray,
@@ -153,23 +156,33 @@ def _add_seeded_series(
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             means = np.nanmean(data[key], axis=1)
-            stds  = np.nanstd(data[key], axis=1, ddof=1)
-            mins  = np.nanmin(data[key], axis=1)
-            maxs  = np.nanmax(data[key], axis=1)
+            stds = np.nanstd(data[key], axis=1, ddof=1)
+            mins = np.nanmin(data[key], axis=1)
+            maxs = np.nanmax(data[key], axis=1)
 
         valid = ~np.isnan(means)
         all_maxs.extend(maxs[valid].tolist())
 
         eb = ax.errorbar(
-            pcts[valid], means[valid], yerr=stds[valid],
-            label=label, linestyle=style, marker="o", capsize=4,
+            pcts[valid],
+            means[valid],
+            yerr=stds[valid],
+            label=label,
+            linestyle=style,
+            marker="o",
+            capsize=4,
         )
         color = eb[0].get_color()
         lo = np.clip(means[valid] - mins[valid], 0, None)
         hi = np.clip(maxs[valid] - means[valid], 0, None)
         ax.errorbar(
-            pcts[valid], means[valid], yerr=[lo, hi],
-            linestyle="none", capsize=2, elinewidth=0.8, color=color,
+            pcts[valid],
+            means[valid],
+            yerr=[lo, hi],
+            linestyle="none",
+            capsize=2,
+            elinewidth=0.8,
+            color=color,
         )
 
 
@@ -205,6 +218,7 @@ def _finalise(ax: matplotlib.axes.Axes, all_maxs: list, title: Optional[str] = N
 # ---------------------------------------------------------------------------
 # The five plot generators
 # ---------------------------------------------------------------------------
+
 
 def plot_trad_priorities(results_dir: Path) -> None:
     """Plot 1: traditional priorities baseline (all-baseline traces, priorities on)."""
@@ -266,10 +280,7 @@ def _plot_oracle(results_dir: Path, priorities: bool) -> None:
         pattern = f"kavier-X{{pct}}-{variant.stem}{suffix}_per_jobs.csv"
         data = load_oracle(results_dir, pattern)
         # Build series with variant tag appended to each label
-        series = [
-            (key, f"{label} ({variant.tag})", next(style_iter))
-            for key, label, _ in SEEDED_SERIES
-        ]
+        series = [(key, f"{label} ({variant.tag})", next(style_iter)) for key, label, _ in SEEDED_SERIES]
         _add_oracle_series(ax, pcts, data, series, all_maxs)
 
     _finalise(ax, all_maxs, title=title)
@@ -292,6 +303,7 @@ def plot_oracle_priorities(results_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+
 
 def main() -> None:
     if len(sys.argv) != 2:

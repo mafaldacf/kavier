@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+from importlib.util import find_spec
+
 import pytest
 
-from kavier.sdk.cluster.core import engine
+HAS_ADMISSION = find_spec("admission_policies") is not None
+if HAS_ADMISSION:
+    from kavier.sdk.cluster.core import engine
+else:  # the cluster simulator does not load without the policies
+    collect_ignore_glob = ["*"]
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    if not HAS_ADMISSION:
+        terminalreporter.write_line("WARNING: no admission policies, so tests/test_cluster was left out")
 
 
 @pytest.fixture(autouse=True)

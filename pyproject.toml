@@ -15,7 +15,7 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
-    "admission-policies>=0.1.0",  # in packages/, see [tool.uv.sources]
+    "admission-policies>=0.1.0",  # see [tool.uv.sources]
     "pydantic>=2.9",
     "pandas>=2.2.3",
     # pyarrow>=15: floor relaxed from 23.0.1 so downstream resolvers can satisfy
@@ -99,14 +99,12 @@ wheel-exclude = ["**/data/output/**", "**/.gitignore", "**/snapshots/**"]
 source-exclude = ["**/data/output/**"]
 
 # ------------------------------------------------------------------
-#  Workspace
+#  Sources
 # ------------------------------------------------------------------
 
-[tool.uv.workspace]
-members = ["packages/*"]
-
+# .admission is a link that `make kavier` of the parent repository creates, with the folder set in its .env
 [tool.uv.sources]
-admission-policies = { workspace = true }
+admission-policies = { path = ".admission", editable = true }
 
 # ------------------------------------------------------------------
 #  Tooling
@@ -115,22 +113,25 @@ admission-policies = { workspace = true }
 [tool.ruff]
 line-length = 120
 target-version = "py313"
-src = [".", "src", "packages/*/src"]
+src = [".", "src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]
 ignore = []
 
+[tool.ruff.lint.isort]
+known-first-party = ["admission_policies"]  # named here so imports sort the same without the .admission link
+
 [tool.pytest.ini_options]
-testpaths = ["tests", "packages/admission-policies/tests"]
+testpaths = ["tests"]
 # The simulator tests use the fake recommendation clients of the admission tests
-pythonpath = ["packages/admission-policies/tests"]
+pythonpath = [".admission/tests"]
 addopts = "-q"
 
 [tool.mypy]
 python_version = "3.13"
 strict = true
-mypy_path = "src:packages/admission-policies/src"
+mypy_path = "src:.admission/src"
 # Strict-clean packages (the full tree is gated incrementally — see .github/workflows/ci.yml).
 packages = [
     "kavier.cli",
@@ -144,4 +145,9 @@ exclude = ["tests/"]
 # matplotlib is an optional [plot] extra, imported lazily and absent from the default (gate) env.
 [[tool.mypy.overrides]]
 module = "matplotlib.*"
+ignore_missing_imports = true
+
+# The policies are missing when Kavier is checked out alone, as in CI.
+[[tool.mypy.overrides]]
+module = "admission_policies.*"
 ignore_missing_imports = true

@@ -41,7 +41,7 @@ import pandas as pd
 matplotlib.use("Agg")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from plot_utils import PERCENTAGES, SEEDS, FIX_JOB_METADATA, VALID_METADATA  # noqa: E402
+from plot_utils import FIX_JOB_METADATA, PERCENTAGES, SEEDS, VALID_METADATA  # noqa: E402
 
 ALLOWED_METADATA = VALID_METADATA | {FIX_JOB_METADATA}
 
@@ -58,10 +58,7 @@ def load_fix_pairs(path: Path) -> Optional[pd.DataFrame]:
         sys.exit(f"ERROR: {path} has no 'metadata.source' column.")
     bad = df[~df["metadata.source"].isin(ALLOWED_METADATA)]
     if not bad.empty:
-        sys.exit(
-            f"ERROR: {path} contains invalid metadata.source values: "
-            f"{bad['metadata.source'].unique().tolist()}."
-        )
+        sys.exit(f"ERROR: {path} contains invalid metadata.source values: {bad['metadata.source'].unique().tolist()}.")
 
     fix_df = df[df["metadata.source"] == FIX_JOB_METADATA]
     if fix_df.empty:
@@ -75,25 +72,20 @@ def load_fix_pairs(path: Path) -> Optional[pd.DataFrame]:
         try:
             deps = json.loads(raw_deps) if isinstance(raw_deps, str) else []
         except (json.JSONDecodeError, TypeError):
-            sys.exit(
-                f"ERROR: {path}: fix-job '{fix_row.job_id}' has unparseable "
-                f"dependencies: {raw_deps!r}"
-            )
+            sys.exit(f"ERROR: {path}: fix-job '{fix_row.job_id}' has unparseable dependencies: {raw_deps!r}")
         if len(deps) != 1:
             sys.exit(
-                f"ERROR: {path}: fix-job '{fix_row.job_id}' must have exactly 1 "
-                f"dependency, got {len(deps)}: {deps}"
+                f"ERROR: {path}: fix-job '{fix_row.job_id}' must have exactly 1 dependency, got {len(deps)}: {deps}"
             )
         parent_id = deps[0]
         if parent_id not in job_id_to_runtime:
-            sys.exit(
-                f"ERROR: {path}: fix-job '{fix_row.job_id}' references unknown "
-                f"parent '{parent_id}'."
-            )
-        rows.append({
-            "failing_runtime_s": job_id_to_runtime[parent_id],
-            "fix_runtime_s": fix_row.runtime_s,
-        })
+            sys.exit(f"ERROR: {path}: fix-job '{fix_row.job_id}' references unknown parent '{parent_id}'.")
+        rows.append(
+            {
+                "failing_runtime_s": job_id_to_runtime[parent_id],
+                "fix_runtime_s": fix_row.runtime_s,
+            }
+        )
 
     return pd.DataFrame(rows)
 
@@ -135,9 +127,9 @@ def main() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         means = np.mean(data, axis=1)
-        stds  = np.std(data, axis=1, ddof=1)
-        mins  = np.min(data, axis=1)
-        maxs  = np.max(data, axis=1)
+        stds = np.std(data, axis=1, ddof=1)
+        mins = np.min(data, axis=1)
+        maxs = np.max(data, axis=1)
 
     fig, ax = plt.subplots(figsize=(10, 4))
 
