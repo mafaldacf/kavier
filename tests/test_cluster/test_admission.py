@@ -1110,6 +1110,7 @@ def test_cli_with_recommender_service(
                 resp = {
                     "job_id": req["job_id"],
                     "recommended": True,
+                    "min_gpus": None,
                     "gpus": best["gpus"],
                     "nodes": 1,
                     "throughput": 12.5,
@@ -1176,6 +1177,7 @@ def test_cli_with_recommender_service(
         assert summary["recommender_requests"] == 2
         assert summary["recommender_answered"] == 2
         assert summary["recommender_no_recommendation"] == 0
+        assert (summary["recommender_failed_jobs"], summary["recommender_unknown_min_gpus_jobs"]) == (0, 1)
 
         details = json.loads((tmp_path / "out-summary-jain-fair-thr-resize-details.json").read_text())
         assert len(details) == 1
@@ -1385,8 +1387,8 @@ def test_cli_recommender_flags_are_forwarded_as_a_list(tmp_path: Path) -> None:
             ]
         )
         assert proc.returncode == 0, proc.stderr
-        assert bodies["/policies/jain-fair"]["flags"] == ["--max-shrink-slowdown", "1.5", "--x", "a b"]
-        assert "flags" not in bodies["/predictions/duration"]
+        for path in ("/policies/jain-fair", "/predictions/duration"):
+            assert bodies[path]["flags"] == ["--max-shrink-slowdown", "1.5", "--x", "a b"]
     finally:
         server.shutdown()
         server.server_close()
@@ -1420,7 +1422,7 @@ def test_cli_selection_rule_needs_the_recommender_url(tmp_path: Path) -> None:
     ("recommend_answer", "on_error", "reason"),
     [
         (None, "skip", "service-error"),  # POST /policies/jain-fair fails (HTTP 500)
-        ({"recommended": False}, "fail", "no-valid-size"),  # POST /policies/jain-fair has no valid size for the job
+        ({"recommended": False, "min_gpus": 8}, "fail", "no-valid-size"),  # /policies/jain-fair has no valid size
     ],
 )
 def test_cli_with_recommender_service_skip(
@@ -1500,6 +1502,7 @@ def test_cli_with_recommender_service_skip(
         assert summary["recommender_answered"] == 0
         assert summary["recommender_skips"]["service-error"] == (1 if recommend_answer is None else 0)
         assert summary["recommender_no_recommendation"] == (0 if recommend_answer is None else 1)
+        assert (summary["recommender_failed_jobs"], summary["recommender_unknown_min_gpus_jobs"]) == (1, 0)
 
         assert summary["n_resized"] == 0
         assert _rows(out)["late"]["gpus"] == "4"  # the job runs with the size it asked for

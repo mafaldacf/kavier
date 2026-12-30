@@ -192,6 +192,7 @@ class JobRecord:
     # resized jobs: throughput (samples/s) of the new GPU count, when the service gave it
     new_throughput: float | None = None
     min_gpus: int | None = None  # jobs an oom-resize policy sized: fewest GPUs to avoid OOM (None: unknown)
+    min_gpus_unknown: bool = False  # True when the service did not know the job's minimum GPUs (any resizing policy)
     # jobs alpha-fair-thr-resize sized: the /policies/alpha-fair answer
     alpha: dict[str, Any] = field(default_factory=dict)
     halted_at_s: float = 0.0  # halted jobs: when the admission policy held the job back
@@ -241,6 +242,8 @@ class ClusterMetrics:
     n_resized: int = 0  # jobs the admission policy re-sized (0 when no policy ran)
     n_resized_up: int = 0  # resized jobs given more GPUs than they asked for
     n_resized_down: int = 0  # resized jobs given fewer GPUs than they asked for
+    n_resize_skipped: int = 0  # jobs kept unchanged because the service had no size or no duration for them
+    n_unknown_min_gpus: int = 0  # jobs whose minimum GPUs the service did not know (0 when no policy ran)
     n_halted: int = 0  # jobs the admission policy halted (0 when no policy ran)
     avg_jain_index: float | None = None  # mean per-job Jain index over the queue each job entered (None without jobs)
 
@@ -968,6 +971,8 @@ def schedule(
                     if isinstance(admission_policy, _admission.JainFairOOMResize)
                     else None
                 ),
+                min_gpus_unknown=isinstance(admission_policy, _admission.ResizingPolicy)
+                and job["index"] in admission_policy.unknown_min_gpus,
                 alpha=dict(getattr(admission_policy, "alpha_details", {}).get(job["index"], {})),
                 halted_at_s=admission_policy.halted_at_s.get(job["index"], 0.0)
                 if isinstance(admission_policy, _admission.JainFairHold)
@@ -1205,6 +1210,8 @@ def _summarise(records: list[JobRecord], capacity_gpus: int) -> tuple[ClusterMet
         n_resized=sum(r.resized for r in records),
         n_resized_up=sum(r.resized and r.gpus > r.orig_gpus for r in records),
         n_resized_down=sum(r.resized and r.gpus < r.orig_gpus for r in records),
+        n_resize_skipped=sum(r.resize_skipped for r in records),
+        n_unknown_min_gpus=sum(r.min_gpus_unknown for r in records),
         n_halted=sum(r.halted for r in records),
     )
     return metrics, Timeline(times_s=times, gpus_in_use=gpus_series, queue_depth=queue_series)

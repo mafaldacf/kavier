@@ -169,6 +169,44 @@ def test_schedule_largest_gain_counts_a_queued_job_the_policy_did_not_size_by_de
     assert client.requests[-1].largest_gain == pytest.approx(0.4)
 
 
+@pytest.mark.parametrize("vc_queues", [False, True])
+@pytest.mark.parametrize("policy", POLICIES)
+def test_schedule_counts_the_jobs_with_unknown_minimum_gpus(policy: str, vc_queues: bool) -> None:
+    client = _SharedClient(lambda r: 2)
+    client.unknown_min_gpus = {"a", "c"}
+    result = schedule(
+        [{**job, "vc": vc} for job, vc in zip(_jobs(), "xyyx", strict=True)],
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        vc_queues=vc_queues,
+        vc_quotas={"x": 8, "y": 8} if vc_queues else None,
+        admission="alpha-fair-thr-resize",
+        admission_recommender_client=client,
+        admission_policy_action_on="continuous",
+    )
+    assert {r.job_id for r in result.jobs if r.min_gpus_unknown} == {"a", "c"}
+    assert result.cluster.n_unknown_min_gpus == 2
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_schedule_counts_a_job_without_a_size_once(policy: str) -> None:
+    # a gets 13 GPUs and b waits for it without a size, so the service is asked about b again when c arrives
+    client = _AlphaClient(lambda r: {"a": 13, "b": None}.get(r.job_id, 2))
+    result = schedule(
+        _jobs(),
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission="alpha-fair-thr-resize",
+        admission_recommender_client=client,
+        admission_policy_action_on="continuous",
+    )
+    assert [r.job_id for r in client.requests] == ["a", "b", "b", "c"]
+    assert [r.job_id for r in result.jobs if r.resize_skipped] == ["b"]
+    assert result.cluster.n_resize_skipped == 1
+
+
 @pytest.mark.parametrize("policy", POLICIES)
 def test_schedule_without_queue_contention_keeps_every_job(policy: str) -> None:
     client = _AlphaClient(lambda r: 2)

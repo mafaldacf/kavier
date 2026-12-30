@@ -229,8 +229,8 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--admission-recommender-flags",
         default=None,
         help="Extra flags for the recommendation service, e.g. '--max-shrink-slowdown 1.5'. Split like a shell command "
-        "line and sent as-is, as a list of strings, in POST /policies/jain-fair; kavier does not look at them, the "
-        "service parses and validates them. Only with --admission-recommender-url (default: none)",
+        "line and sent as-is, as a list of strings, with every size and duration request; kavier does not look at them, "
+        "the service parses and validates them. Only with --admission-recommender-url (default: none)",
     )
     parser.add_argument(
         "--admission-default-gpu-model",
@@ -498,6 +498,9 @@ def _summary(
                 summary_dict["recommender_answered"] = client.answered_count
                 summary_dict["recommender_no_recommendation"] = client.no_recommendation_count
                 summary_dict["recommender_skips"] = dict(client.skips)
+                # Jobs, not requests, because the service can be asked about the same job more than once
+                summary_dict["recommender_failed_jobs"] = cluster.n_resize_skipped
+                summary_dict["recommender_unknown_min_gpus_jobs"] = cluster.n_unknown_min_gpus
     summary_dict["avg_jain_index"] = cluster.avg_jain_index  # also without an admission policy (recorded passively)
     return summary_dict
 
