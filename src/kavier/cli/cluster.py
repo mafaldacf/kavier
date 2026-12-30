@@ -22,9 +22,9 @@ from admission_policies import (
     CEILING_SET_BY,
     DEFAULT_BASE_THRESHOLD_S,
     DEFAULT_CATEGORIES,
-    DEFAULT_DOMINANT_SHARE,
     DEFAULT_MAX_GROWTH_FACTOR,
     DEFAULT_MAX_SHRINK_FACTOR,
+    DEFAULT_MIN_WAIT_SHARE,
     DEFAULT_PERCENTILE,
 )
 from kavier.cli._shared import FriendlyParser, apply_config
@@ -206,9 +206,10 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     )
     parser.add_argument(
         "--admission-recommender-on-error",
-        choices=["fail", "fallback"],
+        choices=["fail", "skip"],
         default="fail",
-        help="Error handling mode for recoverable recommendation service errors: fail (default) or fallback",
+        help="Error handling mode for recoverable recommendation service errors: fail (default) or skip "
+        "(the job keeps its size)",
     )
     parser.add_argument(
         "--admission-selection-rule",
@@ -250,11 +251,11 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         f"(default: {DEFAULT_PERCENTILE:g})",
     )
     parser.add_argument(
-        "--admission-dominant-share",
+        "--admission-min-wait-share",
         type=float,
         default=None,
         help="share (0-1] of the summed percentile queue time a category must hold to count as the dominant starved "
-        f"one (default: {DEFAULT_DOMINANT_SHARE:g})",
+        f"one (default: {DEFAULT_MIN_WAIT_SHARE:g})",
     )
     parser.add_argument(
         "--admission-max-growth-factor",
@@ -309,7 +310,7 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--admission-alpha-ceiling-set-by",
         choices=CEILING_SET_BY,
         default="pending_jobs_all",
-        help="alpha-fair: the jobs that set the bar a new job's growth must reach. pending_jobs_all: every queued job "
+        help="alpha-fair: the jobs whose largest gain a new job must reach to grow. pending_jobs_all: every queued job "
         "with a known gain (the service is asked once for each job the policy did not size). pending_jobs_resized: "
         "the queued jobs the policy sized. pending_and_running_jobs_all: every queued and running job with a known "
         "gain. pending_and_running_jobs_resized: the queued and running jobs the policy sized (default: %(default)s)",
@@ -490,7 +491,7 @@ def _summary(
                 summary_dict["recommender_requests"] = client.requests_count
                 summary_dict["recommender_answered"] = client.answered_count
                 summary_dict["recommender_no_recommendation"] = client.no_recommendation_count
-                summary_dict["recommender_fallbacks"] = dict(client.fallbacks)
+                summary_dict["recommender_skips"] = dict(client.skips)
     summary_dict["avg_jain_index"] = cluster.avg_jain_index  # also without an admission policy (recorded passively)
     return summary_dict
 
@@ -584,8 +585,8 @@ def _resized_details(
     """
     job_metadata = job_metadata or {}
     selections = selections or {}
-    # FCFS never overtakes: the last field counts the jobs blocked behind each queued job instead
-    queue_key = "job_gpus_wait_overtaken_by" if str(result.policy).endswith("backfill") else "job_gpus_wait_hol_blocked"
+    is_backfill = str(result.policy).endswith("backfill")
+    queue_key = "job_gpus_wait_overtaken_by" if is_backfill else "job_gpus_wait_hol_blocked"
     out: list[dict[str, Any]] = []
     for job in result.jobs:
         if not job.resized and not job.resize_skipped:
@@ -595,8 +596,8 @@ def _resized_details(
 
         admission_policy_dict: dict[str, Any] = {}
         admission_policy_dict["recommendation_source"] = job.recommendation_source
-        if job.recommendation_fallback_reason:
-            admission_policy_dict["recommendation_fallback_reason"] = job.recommendation_fallback_reason
+        if job.recommendation_skip_reason:
+            admission_policy_dict["recommendation_skip_reason"] = job.recommendation_skip_reason
 
         if result.admission in _OOM_FLOOR_ADMISSIONS:
             admission_policy_dict["min_gpus"] = job.min_gpus  # fewest GPUs to avoid OOM (null: no answer)
@@ -629,8 +630,6 @@ def _resized_details(
             admission_policy_dict.update(
                 {
                     "resize": "up" if job.gpus > job.orig_gpus else "down",  # up: more GPUs, down: fewer
-                    # no_shrink | shrink_limit | growth_limit | below_min_gpus | recommended | none
-                    "capped_reason": job.capped_reason,
                     "resources": new_resources,
                     "duration": {
                         "new_train_runtime": new_train_runtime,
@@ -660,11 +659,14 @@ def _resized_details(
             },
         }
         if queue_state:
+            queue: list[tuple[str, int, float, int]] = job.queue_job_gpus
+            if not is_backfill:  # FCFS never overtakes: count the jobs blocked behind each queued job instead
+                queue = [(*queued[:3], len(queue) - 1 - pos) for pos, queued in enumerate(queue)]
             entry["queue_state_before_admission"] = {
-                "length": len(job.queue_job_gpus),
+                "length": len(queue),
                 # (job_id, GPUs, seconds waited until this job's admission, jobs overtaken | jobs HOL-blocked behind it
                 # under FCFS) of the queued jobs, in queue order, without this job
-                queue_key: job.queue_job_gpus,
+                queue_key: queue,
             }
         entry["admission_policy"] = admission_policy_dict
         if not job.resize_skipped and job.recommendation_linear_estimate is not None:
@@ -938,7 +940,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 scheduling_policy="backfill" if str(args.policy).endswith("backfill") else "fcfs",
                 record_selections=args.write_admission_details,
             )
-            recommender_client.check_service()
+            recommender_client.check_recommender()
             recommender_kind = "service"
 
         result = schedule(
@@ -957,8 +959,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             admission=args.admission_policy,
             admission_base_threshold_s=args.admission_base_threshold_s,
             admission_categories=admission_categories,
-            admission_recommend=recommender_client.predict_duration if recommender_client else None,
-            admission_dominant_share=args.admission_dominant_share,
+            admission_recommender_client=recommender_client,
+            admission_min_wait_share=args.admission_min_wait_share,
             admission_percentile=args.admission_percentile,
             admission_max_growth_factor=args.admission_max_growth_factor,
             admission_allow_shrink=args.admission_allow_shrink,

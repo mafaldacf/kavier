@@ -47,7 +47,7 @@ def test_schedule_resizes_every_trained_job_and_drops_none(policy: str) -> None:
         num_nodes=2,
         node_gpus=8,
         admission="alpha-fair-thr-resize",
-        admission_recommend=client.predict_duration,
+        admission_recommender_client=client,
         admission_policy_action_on="continuous",
     )
     rec = {r.job_id: r for r in result.jobs}
@@ -55,11 +55,30 @@ def test_schedule_resizes_every_trained_job_and_drops_none(policy: str) -> None:
     assert [(rec[j].gpus, rec[j].runtime_s) for j in "abc"] == [(12, 25.0), (10, 30.0), (2, 150.0)]
     assert all(rec[j].resized and rec[j].alpha["reason"] == "more-expected" for j in "abc")
     assert not rec["d"].resized and rec["d"].alpha == {} and (rec["d"].gpus, rec["d"].runtime_s) == (2, 50.0)
-    # c sees the gain of the queued job b as the bar, not the larger gain of the running job a
-    assert [r.bar for r in client.requests] == [None, None, 1.0]
+    # c gets the gain of the queued job b, not the larger gain of the running job a
+    assert [r.largest_gain for r in client.requests] == [None, None, 1.0]
     assert [r.free_gpus for r in client.requests] == [16, 4, 0]
     assert [r.recent_submits_s for r in client.requests] == [(), (0.0,), (0.0, 10.0)]
     assert [r.new_throughput for r in client.duration_requests] == [60.0, 50.0, 10.0]
+
+
+@pytest.mark.parametrize(("quotas", "free"), [(None, [72, 68, 64]), ({"a": 60}, [60, 56, 52])])
+@pytest.mark.parametrize("policy", ["consolidated-fcfs", "consolidated-backfill"])
+def test_free_gpus_follow_the_vc_quota_with_nodes_of_different_sizes(
+    policy: str, quotas: dict[str, int] | None, free: list[int]
+) -> None:
+    # 72 GPUs, but the largest job that can be split evenly over the nodes has 54
+    client = _AlphaClient(lambda r: r.orig_gpus)
+    schedule(
+        [{**job, "vc": "a"} for job in _jobs()],
+        policy=policy,
+        node_capacities=[8] * 6 + [4] * 6,
+        vc_quotas=quotas,
+        admission="alpha-fair-thr-resize",
+        admission_recommender_client=client,
+        admission_policy_action_on="continuous",
+    )
+    assert [r.free_gpus for r in client.requests] == free
 
 
 class _SharedClient(_AlphaClient):
@@ -71,7 +90,7 @@ class _SharedClient(_AlphaClient):
 
 @pytest.mark.parametrize("vc_queues", [False, True])
 @pytest.mark.parametrize("policy", POLICIES)
-def test_mean_duration_counts_only_the_jobs_finished_at_each_arrival(policy: str, vc_queues: bool) -> None:
+def test_average_duration_counts_only_the_jobs_finished_at_each_arrival(policy: str, vc_queues: bool) -> None:
     rng = random.Random(7)
     jobs = [
         {
@@ -94,20 +113,20 @@ def test_mean_duration_counts_only_the_jobs_finished_at_each_arrival(policy: str
         vc_queues=vc_queues,
         vc_quotas={"a": 8, "b": 16} if vc_queues else None,
         admission="alpha-fair-thr-resize",
-        admission_recommend=client.predict_duration,
+        admission_recommender_client=client,
         admission_policy_action_on="continuous",
     )
     seen: list[float | None] = []
     for request in client.requests:
         finished = [r.runtime_s for r in result.jobs if r.end_s <= request.now_s and r.runtime_s > 0]
         expected = sum(finished) / len(finished) if finished else None
-        assert request.mean_duration_s == (None if expected is None else pytest.approx(expected))
+        assert request.avg_duration_s == (None if expected is None else pytest.approx(expected))
         seen.append(expected)
-    assert seen[0] is None and seen[-1] is not None and len(set(seen)) > 5  # the mean moves during the run
+    assert seen[0] is None and seen[-1] is not None and len(set(seen)) > 5  # the average moves during the run
 
 
 @pytest.mark.parametrize("policy", POLICIES)
-def test_schedule_bar_counts_a_queued_job_the_policy_did_not_size_by_default(policy: str) -> None:
+def test_schedule_largest_gain_counts_a_queued_job_the_policy_did_not_size_by_default(policy: str) -> None:
     # a gets 13 GPUs and runs until t=23. The service has no size for b, so b keeps 4 GPUs and waits for a.
     def size(r: AlphaSizeRequest) -> int | None:
         if r.free_gpus == 0:  # the gain lookup of b
@@ -121,12 +140,12 @@ def test_schedule_bar_counts_a_queued_job_the_policy_did_not_size_by_default(pol
         num_nodes=2,
         node_gpus=8,
         admission="alpha-fair-thr-resize",
-        admission_recommend=client.predict_duration,
+        admission_recommender_client=client,
         admission_policy_action_on="continuous",
     )
-    # c arrives at t=20: the service is asked for the gain of the queued b at its 4 GPUs, which sets c's bar
+    # c arrives at t=20: the service is asked for the gain of the queued b at its 4 GPUs, the largest one for c
     assert [(r.job_id, r.free_gpus) for r in client.requests] == [("a", 16), ("b", 3), ("b", 0), ("c", 0)]
-    assert client.requests[-1].bar == pytest.approx(0.4)
+    assert client.requests[-1].largest_gain == pytest.approx(0.4)
 
 
 @pytest.mark.parametrize("policy", POLICIES)
@@ -138,7 +157,7 @@ def test_schedule_without_queue_contention_keeps_every_job(policy: str) -> None:
         num_nodes=2,
         node_gpus=8,
         admission="alpha-fair-thr-resize",
-        admission_recommend=client.predict_duration,
+        admission_recommender_client=client,
     )
     # Three 4-GPU jobs fit in 16 GPUs, so no job waits and the trigger never turns on
     assert all(not r.resized and r.gpus == (2 if r.job_id == "d" else 4) for r in result.jobs)
@@ -154,7 +173,7 @@ def test_schedule_with_continuous_resizes_every_trained_job_without_queue_conten
         num_nodes=2,
         node_gpus=8,
         admission="alpha-fair-thr-resize",
-        admission_recommend=client.predict_duration,
+        admission_recommender_client=client,
         admission_policy_action_on="continuous",
     )
     # The same jobs as above, but no trigger is needed: every trained job gets 2 GPUs
@@ -165,5 +184,5 @@ def test_schedule_with_continuous_resizes_every_trained_job_without_queue_conten
 
 @pytest.mark.parametrize("admission", ["alpha-fair-thr-resize"])
 def test_schedule_needs_the_service(admission: str) -> None:
-    with pytest.raises(ValueError, match=f"{admission}.*admission_recommend"):
+    with pytest.raises(ValueError, match=f"{admission}.*admission_recommender_client"):
         schedule(_jobs(), num_nodes=2, node_gpus=8, admission=admission)

@@ -20,7 +20,7 @@ from admission_fakes import (
     _TRACE_SPECS,
     _FairestClient,
     _pin_policy_constants,  # noqa: F401  (autouse fixture)
-    _unreachable_service,
+    _unreachable_recommender,
     _valid_job_spec,
 )
 
@@ -209,7 +209,7 @@ def test_policy_hold_holds_both_a_grow_and_a_shrink(policy: str) -> None:
         node_gpus=8,
         admission="jain-fair-hold",
         admission_base_threshold_s=10.0,
-        admission_dominant_share=0.5,
+        admission_min_wait_share=0.5,
         admission_max_growth_factor=2,
         admission_trigger_overtaken=0,
     )
@@ -239,7 +239,7 @@ def test_fair_gpu_counts_resizes_up_and_down(policy: str) -> None:
         node_gpus=8,
         admission="jain-fair-thr-resize",
         admission_base_threshold_s=10.0,
-        admission_dominant_share=0.5,
+        admission_min_wait_share=0.5,
         admission_max_growth_factor=2,
         admission_trigger_overtaken=0,
     )
@@ -584,7 +584,6 @@ def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
     weights = policy["jain"]["jain_weights"]  # category -> weight, only categories with weight > 0
     assert weights and all(w > 0 for w in weights.values())
     assert "target_gpu" not in policy and "target_nodes" not in policy and "admission_time_s" not in policy
-    assert policy["capped_reason"] in ("no_shrink", "growth_limit", "none")
     assert sum(weights.values()) == pytest.approx(1.0, abs=0.02)  # weights are rounded to 2 decimals
     assert 0.0 < policy["jain"]["jain_index_before"] <= 1.0
     assert (
@@ -914,7 +913,7 @@ def test_cli_jain_fair_oom_resize_with_the_service(tmp_path: Path, minimum: int 
         assert late["job_id"] == "late" and policy["min_gpus"] == expected["min_gpus"]
         if expected.get("skipped"):
             assert paths == ["/policies/jain-fair"]  # no size is left, so there is no duration to ask for
-            assert policy["skipped"] is True and policy["recommendation_fallback_reason"] == "no-valid-size"
+            assert policy["skipped"] is True and policy["recommendation_skip_reason"] == "no-valid-size"
         else:
             assert paths == ["/policies/jain-fair", "/predictions/duration"]
             assert policy["resources"]["new_gpus"] == expected["new_gpus"]
@@ -1260,11 +1259,11 @@ def test_cli_selection_rule_needs_the_recommender_url(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("recommend_answer", "on_error", "reason"),
     [
-        (None, "fallback", "service-error"),  # POST /policies/jain-fair fails (HTTP 500)
+        (None, "skip", "service-error"),  # POST /policies/jain-fair fails (HTTP 500)
         ({"recommended": False}, "fail", "no-valid-size"),  # POST /policies/jain-fair has no valid size for the job
     ],
 )
-def test_cli_with_recommender_service_fallback(
+def test_cli_with_recommender_service_skip(
     tmp_path: Path, recommend_answer: dict | None, on_error: str, reason: str
 ) -> None:
     import threading
@@ -1339,7 +1338,7 @@ def test_cli_with_recommender_service_fallback(
         # asked
         assert summary["recommender_requests"] == 1
         assert summary["recommender_answered"] == 0
-        assert summary["recommender_fallbacks"]["service-error"] == (1 if recommend_answer is None else 0)
+        assert summary["recommender_skips"]["service-error"] == (1 if recommend_answer is None else 0)
         assert summary["recommender_no_recommendation"] == (0 if recommend_answer is None else 1)
 
         assert summary["n_resized"] == 0
@@ -1350,8 +1349,8 @@ def test_cli_with_recommender_service_fallback(
         d = details[0]
         assert d["job_id"] == "late" and d["resources"]["gpus"] == 4
         assert "recommendation_used" not in d["admission_policy"]
-        assert d["admission_policy"]["recommendation_source"] == "fallback"
-        assert d["admission_policy"]["recommendation_fallback_reason"] == reason
+        assert d["admission_policy"]["recommendation_source"] == "skip"
+        assert d["admission_policy"]["recommendation_skip_reason"] == reason
         # Service had no size: job is skipped (kept unchanged), no new_* fields
         assert d["admission_policy"]["skipped"] is True
         assert "new_gpus" not in d["admission_policy"]
@@ -1385,7 +1384,7 @@ def test_fcfs_schedule_with_admission_trigger_hol_blocked_jobs() -> None:
         "num_nodes": 2,
         "node_gpus": 8,
         "admission_base_threshold_s": 10.0,
-        "admission_dominant_share": 0.5,
+        "admission_min_wait_share": 0.5,
     }
     # With threshold = 5 blocked jobs: at late12 arrival, only 0 jobs blocked behind m1 -> no resize
     res_high = schedule(jobs, admission="jain-fair-thr-resize", admission_trigger_hol_blocked_jobs=5, **kw)
@@ -1394,6 +1393,48 @@ def test_fcfs_schedule_with_admission_trigger_hol_blocked_jobs() -> None:
     # With threshold = 0 blocked jobs: starvation condition triggers -> late12 gets resized
     res_low = schedule(jobs, admission="jain-fair-thr-resize", admission_trigger_hol_blocked_jobs=0, **kw)
     assert any(r.resized for r in res_low.jobs)
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("admission", ["none", "jain-fair-thr-resize"])
+def test_admission_gets_only_the_trigger_of_the_scheduling_policy(
+    policy: str, admission: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from admission_policies import BaseAdmission
+
+    seen = set()
+    check = BaseAdmission.check_contention
+
+    def record(self: BaseAdmission, now: float, pending: list) -> None:
+        seen.add((self.trigger_overtaken, self.trigger_hol_blocked_jobs))
+        check(self, now, pending)
+
+    monkeypatch.setattr(BaseAdmission, "check_contention", record)
+    schedule(
+        _starvation_jobs(),
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission=admission,
+        admission_trigger_overtaken=3,
+        admission_trigger_hol_blocked_jobs=4,
+    )
+    assert seen == {(3, None) if policy.endswith("backfill") else (0, 4)}
+
+
+def test_cli_queue_state_under_fcfs_counts_hol_blocked_jobs(tmp_path: Path) -> None:
+    jobs, out = tmp_path / "jobs.csv", tmp_path / "fcfs.csv"
+    rows = ["hog,0,16,1000,2", "a,1,6,10,1", "b,2,2,10,1", "c,3,12,10,2", "late,100,3,100,1"]
+    jobs.write_text("\n".join(["job_id,submit_s,gpus,duration_s,nodes", *rows]) + "\n")
+    args = ["--jobs", str(jobs), *_COMMON, "--policy", "consolidated-fcfs", "--out", str(out)]
+    args += ["--admission-policy", "jain-fair-thr-resize", "--admission-policy-action-on", "continuous"]
+    proc = _run_cli([*args, "--enable-queue-snapshots"])
+    assert proc.returncode == 0, proc.stderr
+    details = json.loads((tmp_path / "fcfs-summary-jain-fair-thr-resize-details.json").read_text())
+    queues = [detail["queue_state_before_admission"]["job_gpus_wait_hol_blocked"] for detail in details]
+    assert max(map(len, queues)) >= 2
+    for queue in queues:
+        assert [queued[3] for queued in queue] == list(range(len(queue)))[::-1]  # jobs queued behind each one
 
 
 @pytest.mark.parametrize("policy", POLICIES)
@@ -1432,8 +1473,8 @@ def test_max_shrink_factor_reaches_the_policy(policy: str) -> None:
         admission_policy_action_on="continuous",
         admission_max_shrink_factor=2,
     )
-    resized = {r.job_id: (r.orig_gpus, r.gpus, r.runtime_s, r.capped_reason) for r in result.jobs if r.resized}
-    assert resized == {"m": (6, 4, 15.0, "shrink_limit")}
+    resized = {r.job_id: (r.orig_gpus, r.gpus, r.runtime_s) for r in result.jobs if r.resized}
+    assert resized == {"m": (6, 4, 15.0)}
 
 
 @pytest.mark.parametrize("policy", POLICIES)
@@ -1441,7 +1482,7 @@ def test_max_shrink_factor_reaches_the_policy(policy: str) -> None:
 def test_action_on_continuous_resizes_without_queue_contention(admission: str, policy: str) -> None:
     # The threshold is never reached, so only continuous resizes jobs
     def run(**kw: str) -> list[bool]:
-        recommend = _FairestClient(1).predict_duration if "oom" in admission else None
+        client = _FairestClient(1) if "oom" in admission else None
         result = schedule(
             _starvation_jobs(),
             policy=policy,
@@ -1449,7 +1490,7 @@ def test_action_on_continuous_resizes_without_queue_contention(admission: str, p
             node_gpus=8,
             admission=admission,
             admission_base_threshold_s=1e9,
-            admission_recommend=recommend,
+            admission_recommender_client=client,
             **kw,
         )
         return [r.resized for r in result.jobs]
@@ -1494,7 +1535,7 @@ def test_continuous_is_refused_with_the_hold_policy() -> None:
 
 @pytest.mark.parametrize("admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-count-penalty"])
 def test_jain_fair_oom_resize_needs_the_service(admission: str) -> None:
-    with pytest.raises(ValueError, match=f"{admission}.*admission_recommend"):
+    with pytest.raises(ValueError, match=f"{admission}.*admission_recommender_client"):
         schedule(
             [{"submit_s": 0.0, "gpus": 1, "duration_s": 1.0, "nodes": 1, "job_id": "a"}],
             num_nodes=1,
@@ -1539,7 +1580,7 @@ def test_fair_gpu_lets_jobs_with_empty_training_metadata_pass(admission: str, po
     assert {r.job_id for r in without_columns.jobs if r.resized} == {"late_s", "late_xs"}
 
     jobs = [{**job, "metadata": dict(_EMPTY_TRAINING)} for job in _HOLD_JOBS]
-    service = {"admission_recommend": _unreachable_service()} if with_service else {}
+    service = {"admission_recommender_client": _unreachable_recommender()} if with_service else {}
     result = schedule(jobs, admission=admission, **service, **kw)
     assert not any(r.resized or r.halted for r in result.jobs)
     assert _key(result) == _key(schedule(_HOLD_JOBS, **{k: v for k, v in kw.items() if not k.startswith("admission")}))
@@ -1549,7 +1590,7 @@ def test_fair_gpu_lets_jobs_with_empty_training_metadata_pass(admission: str, po
 def test_hold_holds_jobs_with_empty_training_metadata_without_asking_the_service(policy: str) -> None:
     kw = {"policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0}
     jobs = [{**job, "metadata": dict(_EMPTY_TRAINING)} for job in _HOLD_JOBS]
-    result = schedule(jobs, admission="jain-fair-hold", admission_recommend=_unreachable_service(), **kw)
+    result = schedule(jobs, admission="jain-fair-hold", admission_recommender_client=_unreachable_recommender(), **kw)
     rec = {r.job_id: r for r in result.jobs}
     assert {j for j, r in rec.items() if r.halted} == {"late_s", "late_xs"}  # as without a service
     assert rec["late_s"].released_at_s >= 1000.0
@@ -1576,7 +1617,7 @@ def test_zero_gpu_jobs_with_empty_training_metadata_do_not_fail(admission: str, 
         node_gpus=8,
         admission=admission,
         admission_base_threshold_s=10.0,
-        admission_recommend=_unreachable_service(),
+        admission_recommender_client=_unreachable_recommender(),
     )
     rec = {r.job_id: r for r in result.jobs}
     assert rec["cpu"].gpus == 0 and not rec["cpu"].resized and not rec["cpu"].halted
@@ -1603,7 +1644,7 @@ def test_zero_gpu_jobs_with_training_metadata_skip_the_service(admission: str, p
         node_gpus=8,
         admission=admission,
         admission_base_threshold_s=10.0,
-        admission_recommend=_unreachable_service(),
+        admission_recommender_client=_unreachable_recommender(),
     )
     rec = {r.job_id: r for r in result.jobs}
     assert rec["cpu"].gpus == 0 and not rec["cpu"].resized and not rec["cpu"].halted
@@ -1634,7 +1675,7 @@ def test_zero_second_jobs_with_training_metadata_skip_the_service(admission: str
         node_gpus=8,
         admission=admission,
         admission_base_threshold_s=10.0,
-        admission_recommend=_unreachable_service(),
+        admission_recommender_client=_unreachable_recommender(),
     )
     rec = {r.job_id: r for r in result.jobs}
     assert rec["failed"].gpus == 4 and not rec["failed"].resized and not rec["failed"].halted
