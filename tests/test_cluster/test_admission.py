@@ -12,13 +12,17 @@ import json
 import random
 import subprocess
 import sys
+import threading
+from collections.abc import Callable, Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 from admission_fakes import (
     _EMPTY_TRAINING,
     _TRACE_SPECS,
-    _FairestClient,
+    _DurationClient,
     _pin_policy_constants,  # noqa: F401  (autouse fixture)
     _unreachable_recommender,
     _valid_job_spec,
@@ -26,11 +30,24 @@ from admission_fakes import (
 
 from admission_policies import (
     JainFairHold,
+    ResizingPolicy,
 )
-from kavier.sdk.cluster import schedule
+from admission_policies.recommender import Recommendation
+from kavier.sdk.cluster import schedule as simulator_schedule
 from kavier.sdk.cluster.core import engine
+from kavier.sdk.cluster.facade import ClusterSimResult
 
 POLICIES = ["distributed-fcfs", "distributed-backfill", "consolidated-fcfs", "consolidated-backfill"]
+
+
+def schedule(jobs: list, **options: Any) -> ClusterSimResult:
+    """The simulator with a recommender that sizes by fairness alone, unless the test gives its own.
+
+    It gives no duration, so the policy rescales it linearly."""
+    if options.get("admission", "none") != "none":
+        client = _DurationClient(lambda request: Recommendation(gpus=request.target_gpus))
+        options.setdefault("admission_recommender_client", client)
+    return simulator_schedule(jobs, **options)
 
 
 # ---------------------------------------------------------------- kernels
@@ -505,8 +522,70 @@ _COMMON = [
 ]  # tiny scenarios cannot overtake the default 5 jobs
 
 
+# Every policy except "none". "job-halt" is an alias of jain-fair-hold
+_NEED_THE_SERVICE = [
+    "jain-fair-thr-resize",
+    "jain-fair-thr-resize-count-penalty",
+    "jain-fair-thr-resize-count-penalty-square",
+    "jain-fair-oom-resize",
+    "jain-fair-oom-resize-count-penalty",
+    "alpha-fair-thr-resize",
+    "jain-fair-hold",
+    "job-halt",
+]
+
+
 def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, "-m", "kavier.cli", "cluster", *args], capture_output=True, text=True)
+
+
+class _FairnessService(BaseHTTPRequestHandler):
+    """The recommender of ``schedule`` above, over HTTP."""
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+    def _answer(self, body: dict) -> None:
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode("utf-8"))
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._answer({"status": "ok"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        answer = {"job_id": request["job_id"], "recommended": True}
+        if self.path == "/predictions/duration":
+            new = request["admission_policy"]
+            linear = request["output"]["duration_s"] * request["resources"]["gpus"] / new["new_gpus"]
+            self._answer({**answer, "gpus": new["new_gpus"], "nodes": new["new_nodes"], "est_duration_s": linear})
+            return
+        # The fairest size. On a tie, the closest to the request, then the smallest
+        best = min(
+            request["candidates"],
+            key=lambda c: (-round(c["jain_index"], 12), abs(c["gpus"] - request["orig_gpus"]), c["gpus"]),
+        )
+        self._answer({**answer, **best, "min_gpus": 1, "nodes": 1, "throughput": None, "throughput_gain": 0.0})
+
+
+@pytest.fixture
+def run_cli_with_service() -> Iterator[Callable[[list[str]], subprocess.CompletedProcess[str]]]:
+    """``_run_cli`` with a running ``_FairnessService``. It adds the training columns the service needs to the jobs."""
+    server = HTTPServer(("127.0.0.1", 0), _FairnessService)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        jobs = Path(args[args.index("--jobs") + 1])
+        header, *rows = jobs.read_text().splitlines()
+        if "metadata." not in header:
+            header += ",metadata.model_name,metadata.method,metadata.tokens_per_sample,metadata.batch_size"
+            jobs.write_text("\n".join([header, *(f"{row},m,full,100,8" for row in rows)]) + "\n")
+        return _run_cli([*args, "--admission-recommender-url", f"http://127.0.0.1:{server.server_port}"])
+
+    yield run
+    server.shutdown()
+    server.server_close()
 
 
 def _rows(path: Path) -> dict[str, dict[str, str]]:
@@ -520,7 +599,9 @@ def _jobs_file(tmp_path: Path) -> Path:
     return jobs
 
 
-def test_cli_admission_policy_action_on_continuous_resizes_below_the_threshold(tmp_path: Path) -> None:
+def test_cli_admission_policy_action_on_continuous_resizes_below_the_threshold(
+    tmp_path: Path, run_cli_with_service: Callable
+) -> None:
     jobs = _jobs_file(tmp_path)
     args = ["--jobs", str(jobs), *_COMMON, "--admission-base-threshold-s", "1e9"]
 
@@ -532,22 +613,22 @@ def test_cli_admission_policy_action_on_continuous_resizes_below_the_threshold(t
     # No category is ever starved, so only --admission-policy-action-on continuous resizes 'late' (4 -> 8 GPUs, behind
     # the 6-GPU 'm')
     continuous = ["--admission-policy-action-on", "continuous"]
-    assert n_resized(_run_cli([*args, "--admission-policy", "jain-fair-thr-resize"])) == (0, 0)
-    assert n_resized(_run_cli([*args, "--admission-policy", "jain-fair-thr-resize", *continuous])) == (1, 1)
-    refused = _run_cli([*args, "--admission-policy", "jain-fair-hold", *continuous])
+    assert n_resized(run_cli_with_service([*args, "--admission-policy", "jain-fair-thr-resize"])) == (0, 0)
+    assert n_resized(run_cli_with_service([*args, "--admission-policy", "jain-fair-thr-resize", *continuous])) == (1, 1)
+    refused = run_cli_with_service([*args, "--admission-policy", "jain-fair-hold", *continuous])
     assert refused.returncode != 0 and "jain-fair-hold" in refused.stderr
 
 
-def test_cli_admission_max_shrink_factor(tmp_path: Path) -> None:
+def test_cli_admission_max_shrink_factor(tmp_path: Path, run_cli_with_service: Callable) -> None:
     args = ["--jobs", str(_jobs_file(tmp_path)), *_COMMON, "--admission-policy", "jain-fair-thr-resize"]
-    assert _run_cli([*args, "--admission-max-shrink-factor", "4"]).returncode == 0
-    refused = _run_cli([*args, "--admission-max-shrink-factor", "0"])
+    assert run_cli_with_service([*args, "--admission-max-shrink-factor", "4"]).returncode == 0
+    refused = run_cli_with_service([*args, "--admission-max-shrink-factor", "0"])
     assert refused.returncode != 0 and "max_shrink_factor" in refused.stderr
 
 
-def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
+def test_cli_flag_writes_resize_columns(tmp_path: Path, run_cli_with_service: Callable) -> None:
     jobs, out = _jobs_file(tmp_path), tmp_path / "on.csv"
-    proc = _run_cli(
+    proc = run_cli_with_service(
         [
             "--jobs",
             str(jobs),
@@ -613,7 +694,7 @@ def test_cli_flag_writes_resize_columns(tmp_path: Path) -> None:
     assert rows["hog"]["resized"] == "False" and rows["hog"]["orig_gpus"] == rows["hog"]["new_gpus"] == "16"
 
 
-def test_cli_writes_queue_snapshots_only_with_the_flag(tmp_path: Path) -> None:
+def test_cli_writes_queue_snapshots_only_with_the_flag(tmp_path: Path, run_cli_with_service: Callable) -> None:
     # The queue snapshots grow with the queue, so both the CSV and the per-job queue state are opt-in
     jobs = _jobs_file(tmp_path)
     base = [
@@ -626,14 +707,14 @@ def test_cli_writes_queue_snapshots_only_with_the_flag(tmp_path: Path) -> None:
         "10",
     ]
 
-    off = _run_cli([*base, "--out", str(tmp_path / "off.csv")])
+    off = run_cli_with_service([*base, "--out", str(tmp_path / "off.csv")])
     assert off.returncode == 0, off.stderr
     assert not (tmp_path / "off-summary-queue-snapshots.csv").exists()
     (detail,) = json.loads((tmp_path / "off-summary-jain-fair-thr-resize-details.json").read_text())
     assert "queue_state_before_admission" not in detail
     assert list(detail)[-3:-1] == ["duration", "admission_policy"]
 
-    on = _run_cli([*base, "--out", str(tmp_path / "on.csv"), "--enable-queue-snapshots"])
+    on = run_cli_with_service([*base, "--out", str(tmp_path / "on.csv"), "--enable-queue-snapshots"])
     assert on.returncode == 0, on.stderr
     (detail,) = json.loads((tmp_path / "on-summary-jain-fair-thr-resize-details.json").read_text())
     assert list(detail)[3:5] == ["duration", "queue_state_before_admission"]
@@ -642,7 +723,9 @@ def test_cli_writes_queue_snapshots_only_with_the_flag(tmp_path: Path) -> None:
     assert len(snapshots) == 3  # one per job submission
 
 
-def test_cli_skips_the_details_and_jain_index_json_with_the_flags(tmp_path: Path) -> None:
+def test_cli_skips_the_details_and_jain_index_json_with_the_flags(
+    tmp_path: Path, run_cli_with_service: Callable
+) -> None:
     # Both files grow with the number of jobs; everything else the run writes stays the same
     jobs = _jobs_file(tmp_path)
     base = [
@@ -654,8 +737,10 @@ def test_cli_skips_the_details_and_jain_index_json_with_the_flags(tmp_path: Path
         "--admission-base-threshold-s",
         "10",
     ]
-    on = _run_cli([*base, "--out", str(tmp_path / "on.csv")])
-    off = _run_cli([*base, "--out", str(tmp_path / "off.csv"), "--no-write-admission-details", "--no-write-jain-index"])
+    on = run_cli_with_service([*base, "--out", str(tmp_path / "on.csv")])
+    off = run_cli_with_service(
+        [*base, "--out", str(tmp_path / "off.csv"), "--no-write-admission-details", "--no-write-jain-index"]
+    )
     assert on.returncode == 0, on.stderr
     assert off.returncode == 0, off.stderr
     assert (tmp_path / "on-summary-jain-fair-thr-resize-details.json").exists()
@@ -692,23 +777,23 @@ def test_cli_default_has_no_policy_and_no_resize_columns(tmp_path: Path) -> None
     assert "resized" not in header and "orig_gpus" not in header
 
 
-def test_cli_inline_categories_in_yaml_config(tmp_path: Path) -> None:
+def test_cli_inline_categories_in_yaml_config(tmp_path: Path, run_cli_with_service: Callable) -> None:
     jobs, out, config = _jobs_file(tmp_path), tmp_path / "cfg.csv", tmp_path / "run.yaml"
     config.write_text(
         "admission_policy: jain-fair-thr-resize\n"
         "admission_base_threshold_s: 10\n"
         "admission_categories:\n  A: 1\n  B: 3\n  C: 9\n"
     )
-    proc = _run_cli(["--jobs", str(jobs), *_COMMON, "--config", str(config), "--out", str(out)])
+    proc = run_cli_with_service(["--jobs", str(jobs), *_COMMON, "--config", str(config), "--out", str(out)])
     assert proc.returncode == 0, proc.stderr
     late = _rows(out)["late"]
     assert (late["orig_category"], late["new_category"], late["new_gpus"]) == ("B", "B", "8")
 
 
-def test_cli_categories_from_separate_yaml_file(tmp_path: Path) -> None:
+def test_cli_categories_from_separate_yaml_file(tmp_path: Path, run_cli_with_service: Callable) -> None:
     jobs, out, cats = _jobs_file(tmp_path), tmp_path / "file.csv", tmp_path / "cats.yaml"
     cats.write_text("A: 1\nB: 3\nC: 9\n")
-    proc = _run_cli(
+    proc = run_cli_with_service(
         [
             "--jobs",
             str(jobs),
@@ -727,7 +812,7 @@ def test_cli_categories_from_separate_yaml_file(tmp_path: Path) -> None:
     assert _rows(out)["late"]["new_category"] == "B"
 
 
-def test_cli_halt_policy(tmp_path: Path) -> None:
+def test_cli_halt_policy(tmp_path: Path, run_cli_with_service: Callable) -> None:
     jobs, out = tmp_path / "jobs.csv", tmp_path / "halt.csv"
     jobs.write_text(
         "job_id,submit_s,gpus,duration_s,nodes\n"
@@ -737,7 +822,7 @@ def test_cli_halt_policy(tmp_path: Path) -> None:
         "late_s,100,4,50,1\n"
         "late_xs,100,2,50,1\n"
     )
-    proc = _run_cli(
+    proc = run_cli_with_service(
         [
             "--jobs",
             str(jobs),
@@ -760,15 +845,15 @@ def test_cli_halt_policy(tmp_path: Path) -> None:
     assert rows["late_s"]["gpus"] == "4"
 
 
-def test_cli_rejects_bad_categories_and_policy(tmp_path: Path) -> None:
+def test_cli_rejects_bad_categories_and_policy(tmp_path: Path, run_cli_with_service: Callable) -> None:
     jobs, cats = _jobs_file(tmp_path), tmp_path / "bad.yaml"
     cats.write_text("A: 2\nB: 8\n")  # the first category must start at 1
     base = ["--jobs", str(jobs), *_COMMON, "--admission-policy", "jain-fair-thr-resize"]
-    bad = _run_cli([*base, "--admission-categories", str(cats)])
+    bad = run_cli_with_service([*base, "--admission-categories", str(cats)])
     assert bad.returncode == 2 and "must start at 1" in bad.stderr
-    missing = _run_cli([*base, "--admission-categories", str(tmp_path / "nope.yaml")])
+    missing = run_cli_with_service([*base, "--admission-categories", str(tmp_path / "nope.yaml")])
     assert missing.returncode == 2 and "not found" in missing.stderr
-    assert _run_cli(["--jobs", str(jobs), *_COMMON, "--admission-policy", "bogus"]).returncode == 2
+    assert run_cli_with_service(["--jobs", str(jobs), *_COMMON, "--admission-policy", "bogus"]).returncode == 2
 
 
 # ---------------------------------------------------------------- queue_gputime rounding residue
@@ -801,6 +886,68 @@ def test_queue_gputime_is_exactly_zero_for_an_empty_queue_on_a_large_trace(polic
 # ---------------------------------------------------------------- recommendation service integration
 
 
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-oom-resize", "jain-fair-hold"])
+@pytest.mark.parametrize(("default", "expected"), [(None, "NVIDIA-H100-PCIe"), ("L40S", "L40S")])
+def test_the_service_sizes_every_job_for_the_default_or_the_gpu_model_in_the_trace(
+    default: str | None, expected: str, admission: str, policy: str
+) -> None:
+    metadata = {**_valid_job_spec()["metadata"], "resources.gpu_model": "NVIDIA-H100-PCIe"}
+    duration_requests: list = []
+    client = _DurationClient(duration_requests.append)  # gives no duration, so every job keeps its size
+    schedule(
+        [{**job, "metadata": metadata} for job in _HOLD_JOBS],
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission=admission,
+        admission_base_threshold_s=10.0,
+        admission_recommender_client=client,
+        admission_default_gpu_model=default,
+    )
+    assert client.requests and duration_requests
+    assert {r.gpu_model for r in [*client.requests, *duration_requests]} == {expected}
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("admission", ["jain-fair-thr-resize", "jain-fair-hold"])
+def test_the_policy_gets_the_gpu_model_in_the_trace(
+    admission: str, policy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    received: dict = {}
+    monkeypatch.setattr(ResizingPolicy, "_record_gpu_model", lambda _self, idx, model: received.update({idx: model}))
+    models = ["NVIDIA-H100-PCIe", "L40S", "", None, "NVIDIA-H100-PCIe"]  # None: no such column
+    jobs = [
+        {**job, "metadata": {} if model is None else {"resources.gpu_model": model}}
+        for job, model in zip(_HOLD_JOBS, models, strict=True)
+    ]
+    schedule(jobs, policy=policy, num_nodes=2, node_gpus=8, admission=admission)
+    assert received == {0: "NVIDIA-H100-PCIe", 1: "L40S", 2: None, 3: None, 4: "NVIDIA-H100-PCIe"}
+
+
+@pytest.mark.parametrize("missing", [None, float("nan"), ""])
+def test_a_missing_gpu_model_or_training_field_of_a_flat_row_is_unknown(missing: object) -> None:
+    # The rows of a DataFrame have NaN where the CSV is blank
+    client = _DurationClient(lambda _: None)
+    training = _valid_job_spec()["metadata"]
+    jobs = [
+        {**_HOLD_JOBS[0], **training, "resources.gpu_model": "L40S"},
+        {**_HOLD_JOBS[1], **training, "resources.gpu_model": missing},
+        {**_HOLD_JOBS[2], **dict.fromkeys(training, missing), "resources.gpu_model": missing},
+    ]
+    result = schedule(
+        jobs,
+        num_nodes=2,
+        node_gpus=8,
+        admission="jain-fair-thr-resize",
+        admission_policy_action_on="continuous",
+        admission_recommender_client=client,
+    )
+    # The third job has no training fields, so it keeps its size and the service is not asked
+    assert [r.gpu_model for r in client.requests] == ["L40S", None]
+    assert result.jobs[2].gpus == _HOLD_JOBS[2]["gpus"]
+
+
 def test_cli_recommender_url_requires_a_sizing_policy(tmp_path: Path) -> None:
     jobs = tmp_path / "jobs.csv"
     jobs.write_text("job_id,submit_s,gpus,duration_s,nodes\nj1,0,4,100,1\n")
@@ -818,9 +965,7 @@ def test_cli_recommender_url_requires_a_sizing_policy(tmp_path: Path) -> None:
     assert proc.returncode == 2 and "jain-fair-thr-resize" in proc.stderr
 
 
-@pytest.mark.parametrize(
-    "admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-count-penalty", "alpha-fair-thr-resize"]
-)
+@pytest.mark.parametrize("admission", _NEED_THE_SERVICE)
 def test_cli_requires_the_recommender_url(tmp_path: Path, admission: str) -> None:
     jobs = tmp_path / "jobs.csv"
     jobs.write_text("job_id,submit_s,gpus,duration_s,nodes\nj1,0,4,100,1\n")
@@ -1065,7 +1210,7 @@ def test_cli_with_recommender_service(
         server.server_close()
 
 
-def test_cli_sends_selection_rule_fraction_and_scheduling_policy(tmp_path: Path) -> None:
+def test_cli_sends_selection_rule_fraction_scheduling_policy_and_default_gpu_model(tmp_path: Path) -> None:
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -1117,11 +1262,11 @@ def test_cli_sends_selection_rule_fraction_and_scheduling_policy(tmp_path: Path)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     jobs = tmp_path / "jobs.csv"
     jobs.write_text(
-        "job_id,submit_s,gpus,duration_s,nodes,metadata.model_name,metadata.method,metadata.tokens_per_sample,metadata.batch_size,metadata.train_runtime\n"
-        "hog,0,16,1000,2,m,f,100,8,500\n"
-        "m,1,6,10,1,m,f,100,8,5\n"
-        "late,100,4,100,1,m,f,100,8,50\n"
-        "small,5000,2,10,1,m,f,100,8,5\n"  # 2 GPUs: the fewest requested by any job, so a candidate size
+        "job_id,submit_s,gpus,duration_s,nodes,metadata.model_name,metadata.method,metadata.tokens_per_sample,metadata.batch_size,metadata.train_runtime,resources.gpu_model\n"
+        "hog,0,16,1000,2,m,f,100,8,500,NVIDIA-H100-PCIe\n"
+        "m,1,6,10,1,m,f,100,8,5,NVIDIA-H100-PCIe\n"
+        "late,100,4,100,1,m,f,100,8,50,NVIDIA-H100-PCIe\n"
+        "small,5000,2,10,1,m,f,100,8,5,NVIDIA-H100-PCIe\n"  # 2 GPUs: the fewest of any job, so a candidate size
     )
     try:
         proc = _run_cli(
@@ -1139,6 +1284,8 @@ def test_cli_sends_selection_rule_fraction_and_scheduling_policy(tmp_path: Path)
                 "pick_most_efficient_among_fairest",
                 "--admission-min-efficiency-ratio",
                 "0.2",
+                "--admission-default-gpu-model",
+                "L40S",
                 "--out",
                 str(tmp_path / "out.csv"),
             ]
@@ -1149,6 +1296,11 @@ def test_cli_sends_selection_rule_fraction_and_scheduling_policy(tmp_path: Path)
         assert bodies["/policies/jain-fair"]["scheduling_policy"] == "backfill"  # _COMMON uses consolidated-backfill
         assert bodies["/predictions/duration"]["scheduling_policy"] == "backfill"
         assert "selection_rule" not in bodies["/predictions/duration"]
+        # The option wins over the model in the trace
+        assert {path: body["gpu_model"] for path, body in bodies.items()} == {
+            "/policies/jain-fair": "L40S",
+            "/predictions/duration": "L40S",
+        }
     finally:
         server.shutdown()
         server.server_close()
@@ -1244,6 +1396,14 @@ def test_cli_recommender_flags_need_the_recommender_url(tmp_path: Path) -> None:
     jobs = tmp_path / "jobs.csv"
     jobs.write_text("job_id,submit_s,gpus,duration_s,nodes\na,0,1,10,1\n")
     proc = _run_cli(["--jobs", str(jobs), *_COMMON, "--admission-recommender-flags", "--max-shrink-slowdown 1.5"])
+    assert proc.returncode != 0
+    assert "need --admission-recommender-url" in proc.stderr
+
+
+def test_cli_default_gpu_model_needs_the_recommender_url(tmp_path: Path) -> None:
+    jobs = tmp_path / "jobs.csv"
+    jobs.write_text("job_id,submit_s,gpus,duration_s,nodes\na,0,1,10,1\n")
+    proc = _run_cli(["--jobs", str(jobs), *_COMMON, "--admission-default-gpu-model", "L40S"])
     assert proc.returncode != 0
     assert "need --admission-recommender-url" in proc.stderr
 
@@ -1422,13 +1582,13 @@ def test_admission_gets_only_the_trigger_of_the_scheduling_policy(
     assert seen == {(3, None) if policy.endswith("backfill") else (0, 4)}
 
 
-def test_cli_queue_state_under_fcfs_counts_hol_blocked_jobs(tmp_path: Path) -> None:
+def test_cli_queue_state_under_fcfs_counts_hol_blocked_jobs(tmp_path: Path, run_cli_with_service: Callable) -> None:
     jobs, out = tmp_path / "jobs.csv", tmp_path / "fcfs.csv"
     rows = ["hog,0,16,1000,2", "a,1,6,10,1", "b,2,2,10,1", "c,3,12,10,2", "late,100,3,100,1"]
     jobs.write_text("\n".join(["job_id,submit_s,gpus,duration_s,nodes", *rows]) + "\n")
     args = ["--jobs", str(jobs), *_COMMON, "--policy", "consolidated-fcfs", "--out", str(out)]
     args += ["--admission-policy", "jain-fair-thr-resize", "--admission-policy-action-on", "continuous"]
-    proc = _run_cli([*args, "--enable-queue-snapshots"])
+    proc = run_cli_with_service([*args, "--enable-queue-snapshots"])
     assert proc.returncode == 0, proc.stderr
     details = json.loads((tmp_path / "fcfs-summary-jain-fair-thr-resize-details.json").read_text())
     queues = [detail["queue_state_before_admission"]["job_gpus_wait_hol_blocked"] for detail in details]
@@ -1482,7 +1642,6 @@ def test_max_shrink_factor_reaches_the_policy(policy: str) -> None:
 def test_action_on_continuous_resizes_without_queue_contention(admission: str, policy: str) -> None:
     # The threshold is never reached, so only continuous resizes jobs
     def run(**kw: str) -> list[bool]:
-        client = _FairestClient(1) if "oom" in admission else None
         result = schedule(
             _starvation_jobs(),
             policy=policy,
@@ -1490,7 +1649,6 @@ def test_action_on_continuous_resizes_without_queue_contention(admission: str, p
             node_gpus=8,
             admission=admission,
             admission_base_threshold_s=1e9,
-            admission_recommender_client=client,
             **kw,
         )
         return [r.resized for r in result.jobs]
@@ -1533,10 +1691,10 @@ def test_continuous_is_refused_with_the_hold_policy() -> None:
         )
 
 
-@pytest.mark.parametrize("admission", ["jain-fair-oom-resize", "jain-fair-oom-resize-count-penalty"])
-def test_jain_fair_oom_resize_needs_the_service(admission: str) -> None:
+@pytest.mark.parametrize("admission", _NEED_THE_SERVICE)
+def test_every_policy_needs_the_service(admission: str) -> None:
     with pytest.raises(ValueError, match=f"{admission}.*admission_recommender_client"):
-        schedule(
+        simulator_schedule(
             [{"submit_s": 0.0, "gpus": 1, "duration_s": 1.0, "nodes": 1, "job_id": "a"}],
             num_nodes=1,
             node_gpus=8,
@@ -1544,9 +1702,11 @@ def test_jain_fair_oom_resize_needs_the_service(admission: str) -> None:
         )
 
 
-def test_cli_jain_fair_thr_resize_count_penalty_square_writes_its_own_details_file(tmp_path: Path) -> None:
+def test_cli_jain_fair_thr_resize_count_penalty_square_writes_its_own_details_file(
+    tmp_path: Path, run_cli_with_service: Callable
+) -> None:
     jobs, out = _jobs_file(tmp_path), tmp_path / "square.csv"
-    proc = _run_cli(
+    proc = run_cli_with_service(
         [
             "--jobs",
             str(jobs),
@@ -1572,16 +1732,14 @@ def test_cli_jain_fair_thr_resize_count_penalty_square_writes_its_own_details_fi
     ["jain-fair-thr-resize", "jain-fair-thr-resize-count-penalty", "jain-fair-thr-resize-count-penalty-square"],
 )
 @pytest.mark.parametrize("policy", POLICIES)
-@pytest.mark.parametrize("with_service", [True, False])
-def test_fair_gpu_lets_jobs_with_empty_training_metadata_pass(admission: str, policy: str, with_service: bool) -> None:
+def test_fair_gpu_lets_jobs_with_empty_training_metadata_pass(admission: str, policy: str) -> None:
     # Same trace as the hold tests: jain-fair-thr-resize grows both late jobs, unless their training metadata is empty.
     kw = {"policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0}
     without_columns = schedule(_HOLD_JOBS, admission=admission, **kw)
     assert {r.job_id for r in without_columns.jobs if r.resized} == {"late_s", "late_xs"}
 
     jobs = [{**job, "metadata": dict(_EMPTY_TRAINING)} for job in _HOLD_JOBS]
-    service = {"admission_recommender_client": _unreachable_recommender()} if with_service else {}
-    result = schedule(jobs, admission=admission, **service, **kw)
+    result = schedule(jobs, admission=admission, admission_recommender_client=_unreachable_recommender(), **kw)
     assert not any(r.resized or r.halted for r in result.jobs)
     assert _key(result) == _key(schedule(_HOLD_JOBS, **{k: v for k, v in kw.items() if not k.startswith("admission")}))
 

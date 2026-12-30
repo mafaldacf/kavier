@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import random
 
-from admission_policies.server import NEED_RECOMMENDER, POLICIES, AdmissionService
-from kavier.cli.cluster import _ALPHA_ADMISSIONS, _OOM_FLOOR_ADMISSIONS, _RESIZING_ADMISSIONS
+from admission_policies.server import POLICIES, AdmissionService
+from kavier.cli.cluster import _RESIZING_ADMISSIONS
 from kavier.sdk.cluster.core.engine import Job, _consolidated_feasible
 
 
 def test_server_has_the_resize_policies_of_the_simulator() -> None:
     assert set(POLICIES) == {policy.value for policy in _RESIZING_ADMISSIONS}
-    assert set(NEED_RECOMMENDER) == {policy.value for policy in (*_OOM_FLOOR_ADMISSIONS, *_ALPHA_ADMISSIONS)}
 
 
 def test_server_allows_the_sizes_the_simulator_allows() -> None:

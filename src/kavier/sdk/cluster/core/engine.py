@@ -623,6 +623,13 @@ class _AdmittedJob(NamedTuple):
     job: ClusterJob
 
 
+def _gpu_model(admission: BaseAdmission, idx: int) -> str | None:
+    """The GPU model of job ``idx`` in the trace, for the policy. None when the trace has none."""
+    job_specs = getattr(admission, "job_specs", {})  # ``Observe`` has none
+    metadata = job_specs.get(idx, {}).get("metadata") or {}
+    return metadata.get("resources.gpu_model") or None
+
+
 def _admit_fcfs(
     admission: BaseAdmission,
     log: list[_AdmittedJob],
@@ -648,8 +655,11 @@ def _admit_fcfs(
     log[:] = [entry for entry in log if entry.end_s > submit]
     pending = [entry.job for entry in log if entry.start_s > submit]
     running = [entry.job for entry in log if entry.start_s <= submit]
+    gpu_model = _gpu_model(admission, index)
     policy: Any = admission  # each policy defines its own ``admit``, the base class has none
-    new_gpus, new_duration = policy.admit(submit, index, gpus, duration, pending, running, feasible, quota_gpus)
+    new_gpus, new_duration = policy.admit(
+        submit, index, gpus, duration, pending, running, feasible, quota_gpus, gpu_model
+    )
     admission.record_fairness(submit, index, new_gpus, [job.gpus for job in pending], gpus)
     return new_gpus, new_duration
 
@@ -671,7 +681,7 @@ def _admit_halt(
     released = admission.release_halted(now)
     admitted = []
     for row in arrivals:
-        if admission.should_halt(row[0], row[2], queued):
+        if admission.should_halt(row[0], row[2], queued, gpu_model=_gpu_model(admission, row[0])):
             admission.halt(row, now)
         else:
             admitted.append(row)
@@ -802,9 +812,10 @@ def _admit_backfill(
         row = pending[pos]
         gpus, duration = row[2], row[-1]
         quota_gpus = _quota_of(job_by_idx[row[0]], vc_quotas)
+        gpu_model = _gpu_model(admission, row[0])
         policy: Any = admission  # each policy defines its own ``admit``, the base class has none
         new_gpus, new_duration = policy.admit(
-            time, row[0], gpus, duration, queued, in_use, feasible_for(row), quota_gpus
+            time, row[0], gpus, duration, queued, in_use, feasible_for(row), quota_gpus, gpu_model
         )
         admission.record_fairness(time, row[0], new_gpus, [job.gpus for job in queued], gpus)
         if new_gpus != gpus:

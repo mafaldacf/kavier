@@ -174,8 +174,8 @@ class JobRecord:
     orig_nodes: int = 0  # nodes the job requested in the input (the nodes it was placed on are ``len(nodes)``)
     orig_category: str = ""  # job category of ``orig_gpus`` ("" when no admission policy is active)
     category: str = ""  # job category of ``gpus`` ("" when no admission policy is active)
-    target_gpu: int = 0  # resized jobs: GPU count the policy picked under its limits (before any recommendation)
-    target_nodes: int = 0  # resized jobs: nodes the policy gives the job at ``target_gpu`` (before any recommendation)
+    target_gpu: int = 0  # resized jobs: GPU count the policy picked with the recommender
+    target_nodes: int = 0  # resized jobs: nodes the policy gives the job at ``target_gpu``
     recommendation_used: bool = False  # resized jobs: True when the size came from the recommendation service
     recommendation_source: str = "none"  # "none" | "file" | "service" | "skip"
     # "timeout" | "unavailable" | "service-error" | "invalid-answer"
@@ -380,7 +380,12 @@ def _normalise(jobs: Any) -> list[dict[str, Any]]:
             priority_raw = row.get("priority")
             metadata = row.get("metadata")
             if metadata is None:
-                meta_dict = {str(k): str(v) for k, v in row.items() if str(k).startswith(("metadata.", "resources."))}
+                # Blank, as in a CSV, when missing. The text "nan" would look like a GPU model or a training field
+                meta_dict = {
+                    str(k): "" if v is None or (isinstance(v, float) and math.isnan(v)) else str(v)
+                    for k, v in row.items()
+                    if str(k).startswith(("metadata.", "resources."))
+                }
                 metadata = meta_dict if meta_dict else None
         else:
             priority_raw = None
@@ -454,6 +459,7 @@ def schedule(
     admission_policy_action_on: str = "trigger",
     admission_alpha_ceiling_set_by: str = "pending_jobs_all",
     admission_max_shrink_factor: int | None = None,
+    admission_default_gpu_model: str | None = None,
     enable_queue_snapshots: bool = False,
     record_jain_trace: bool = True,
     record_admission_details: bool = True,
@@ -498,31 +504,34 @@ def schedule(
     ``admission="jain-fair-thr-resize"`` re-sizes each job's GPU count on submission to balance
     per-job queue fairness and normalized throughput gain, weighting each category by its share of the queue time
     (see :mod:`admission_policies`). ``admission="jain-fair-hold"`` (alias ``"job-halt"``) sizes each job like
-    jain-fair-thr-resize (asking ``admission_recommender_client`` if given) but never resizes it: a job whose size
+    jain-fair-thr-resize (asking ``admission_recommender_client``) but never resizes it: a job whose size
     would change (grow or shrink) is held back, with its original size, until policy_action_enabled turns False again.
     ``admission="jain-fair-thr-resize-count-penalty"`` is jain-fair-thr-resize whose category weights are the
     queue time share divided by the share of pending jobs the category holds, penalizing categories with many jobs in
     the queue. ``admission="jain-fair-thr-resize-count-penalty-square"`` divides by the squared share instead,
     penalizing them more strongly.
     ``admission="jain-fair-oom-resize"`` is jain-fair-thr-resize where the recommender
-    (``admission_recommender_client``, required) ignores the throughputs: the job gets the fairest size at or above
+    (``admission_recommender_client``) ignores the throughputs: the job gets the fairest size at or above
     the fewest GPUs it needs to avoid OOM. ``admission="jain-fair-oom-resize-count-penalty"`` is the same with the
     weights of jain-fair-thr-resize-count-penalty.
     ``admission_categories`` is an ordered ``{name: min_gpus}``
     mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is
     ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue
     time of a category's pending jobs exceeds ``admission_base_threshold_s`` (default 10 s; checked at every job
-    arrival), then stays on with epsilon-smoothed category weights. ``admission_policy_action_on="continuous"`` skips
-    that trigger: the policy acts on every arriving job (not with ``jain-fair-hold``, whose held jobs would never be
-    released).
+    arrival), and turns off again once no category does. While it is on, the category weights are epsilon-smoothed.
+    ``admission_policy_action_on="continuous"`` skips that trigger: the policy acts on every arriving job (not with
+    ``jain-fair-hold``, whose held jobs would never be released).
     In the alpha-fair policies, ``admission_alpha_ceiling_set_by`` picks the jobs whose largest gain a new job
     must reach to grow: every queued job with a known gain (``pending_jobs_all``, the default), the queued jobs they
     sized (``pending_jobs_resized``), every queued and running job with a known gain
     (``pending_and_running_jobs_all``), or the queued and running jobs they sized
     (``pending_and_running_jobs_resized``). For the fair-gpu policies, a job may grow to
     ``admission_max_growth_factor`` times its GPUs and shrink to 1/``admission_max_shrink_factor`` of its GPUs,
-    rounded up (-1 = no limit: the cluster capacity, or 1 GPU). There is no OOM check.
-    Its duration scales inversely (``new = old * old_gpus / new_gpus``, so +100% GPUs halves it).
+    rounded up (-1 = no limit: the cluster capacity, or 1 GPU).
+    Every policy except ``"none"`` needs ``admission_recommender_client``. The recommender drops the sizes that run out
+    of memory and estimates the duration. It sizes every job for ``admission_default_gpu_model``, or for the GPU
+    model of the job in the trace (``resources.gpu_model``) when it is None. Without an estimate, the duration scales
+    inversely (``new = old * old_gpus / new_gpus``, so +100% GPUs halves it).
     ``JobRecord.gpus`` / ``runtime_s`` are
     the values actually run; ``resized`` / ``halted`` / ``orig_gpus`` / ``orig_duration_s`` / ``orig_category`` /
     ``category`` record the change.
@@ -679,11 +688,7 @@ def schedule(
             f"'jain-fair-oom-resize-count-penalty', "
             f"'alpha-fair-thr-resize', 'jain-fair-hold'), got {admission!r}"
         )
-    if admission_recommender_client is None and admission in (
-        *_oom_floor_admissions,
-        *_count_penalty_oom_floor_admissions,
-        *_alpha_admissions,
-    ):
+    if admission_recommender_client is None and admission in _all_sizing_admissions:
         # without the recommender the policy cannot check OOM, so it would size jobs by fairness alone
         raise ValueError(f"admission={admission!r} needs admission_recommender_client")
     # The admission policy does not know how the queue is ordered, so it gets only the trigger that fits it
@@ -731,6 +736,7 @@ def schedule(
             max_shrink_factor=admission_max_shrink_factor,
             compute_weights_for_original_sizes=admission_compute_weights_for_original_sizes,
             continuous=admission_policy_action_on == "continuous",
+            default_gpu_model=admission_default_gpu_model,
             **alpha_kwargs,
         )
     else:  # no policy: a passive one that leaves every job unchanged and only records the Jain index

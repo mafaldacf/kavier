@@ -62,6 +62,27 @@ def test_schedule_resizes_every_trained_job_and_drops_none(policy: str) -> None:
     assert [r.new_throughput for r in client.duration_requests] == [60.0, 50.0, 10.0]
 
 
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize(("default", "expected"), [(None, "NVIDIA-H100-PCIe"), ("L40S", "L40S")])
+def test_the_service_sizes_every_job_for_the_default_or_the_gpu_model_in_the_trace(
+    default: str | None, expected: str, policy: str
+) -> None:
+    metadata = {**METADATA, "resources.gpu_model": "NVIDIA-H100-PCIe"}
+    client = _AlphaClient(lambda r: 2)
+    schedule(
+        [{**job, "metadata": metadata} for job in _jobs()],
+        policy=policy,
+        num_nodes=2,
+        node_gpus=8,
+        admission="alpha-fair-thr-resize",
+        admission_recommender_client=client,
+        admission_policy_action_on="continuous",
+        admission_default_gpu_model=default,
+    )
+    assert client.requests and client.duration_requests
+    assert {r.gpu_model for r in [*client.requests, *client.duration_requests]} == {expected}
+
+
 @pytest.mark.parametrize(("quotas", "free"), [(None, [72, 68, 64]), ({"a": 60}, [60, 56, 52])])
 @pytest.mark.parametrize("policy", ["consolidated-fcfs", "consolidated-backfill"])
 def test_free_gpus_follow_the_vc_quota_with_nodes_of_different_sizes(

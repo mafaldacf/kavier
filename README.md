@@ -102,9 +102,9 @@ By default, jobs run exactly as submitted. Add `--admission-policy <name>` to re
 | `jain-fair-thr-resize` | Gets the GPU count that is fairest to the waiting jobs. Categories whose jobs waited longest count more |
 | `jain-fair-thr-resize-count-penalty` | Like `jain-fair-thr-resize`, but categories with many waiting jobs count less |
 | `jain-fair-thr-resize-count-penalty-square` | Like `jain-fair-thr-resize-count-penalty`, but categories with many waiting jobs count even less |
-| `jain-fair-oom-resize` | Like `jain-fair-thr-resize`, but the recommendation service ignores the throughput. It picks the fairest GPU count that avoids OOM, whatever `--admission-selection-rule` says. Needs `--admission-recommender-url` |
-| `jain-fair-oom-resize-count-penalty` | Like `jain-fair-oom-resize`, but with the weights of `jain-fair-thr-resize-count-penalty`. Needs `--admission-recommender-url` |
-| `alpha-fair-thr-resize` | Gets the α-fair size from the recommendation service. It grows one candidate size at a time while it gains as much per GPU as the queued jobs would. It takes the largest candidate within the free GPUs, up to the service's growth limit, when no other job is likely to arrive soon. Has the same trigger as `jain-fair-thr-resize`. Needs `--admission-recommender-url` |
+| `jain-fair-oom-resize` | Like `jain-fair-thr-resize`, but the recommendation service ignores the throughput. It picks the fairest GPU count that avoids OOM, whatever `--admission-selection-rule` says |
+| `jain-fair-oom-resize-count-penalty` | Like `jain-fair-oom-resize`, but with the weights of `jain-fair-thr-resize-count-penalty` |
+| `alpha-fair-thr-resize` | Gets the α-fair size from the recommendation service. It grows one candidate size at a time while it gains as much per GPU as the queued jobs would. It takes the largest candidate within the free GPUs, up to the service's growth limit, when no other job is likely to arrive soon. Has the same trigger as `jain-fair-thr-resize` |
 | `jain-fair-hold` | Waits outside the queue if `jain-fair-thr-resize` would resize it. Never resized |
 
 Jobs are grouped into categories by GPU count. A policy acts only while one category waits too long (`--admission-base-threshold-s`). With `--admission-policy-action-on continuous`, it acts on every new job instead (not with `jain-fair-hold`). To change the categories, pass a file with `--config run.yaml`:
@@ -119,7 +119,7 @@ admission_categories:  # fewest GPUs per category (default values)
   XL: 33
 ```
 
-To let a recommendation service choose the GPU count, set `--admission-recommender-url`. See `kavier cluster --help` for all options.
+Every policy needs a recommendation service, which chooses the GPU count and checks that it avoids OOM. Set its address with `--admission-recommender-url`. It sizes each job for its GPU model in the trace (`resources.gpu_model`), or for its own default when the trace has none. `--admission-default-gpu-model` sizes every job for one model instead. See `kavier cluster --help` for all options.
 
 The policies are in their own package, in the repository that has Kavier as a submodule. `make kavier` of that repository links the package to `.admission`, and a plain `uv sync` fails without that link. To install without the policies, as CI does, run `uv sync --frozen --no-install-package admission-policies` and then use `uv run --no-sync`. Everything but `kavier cluster` works. The package does not need Kavier, so a real scheduler can use it too.
 
