@@ -499,6 +499,7 @@ def _summary(
                 summary_dict["recommender_no_recommendation"] = client.no_recommendation_count
                 summary_dict["recommender_skips"] = dict(client.skips)
                 # Jobs, not requests, because the service can be asked about the same job more than once
+                summary_dict["recommender_asked_jobs"] = cluster.n_recommender_asked
                 summary_dict["recommender_failed_jobs"] = cluster.n_resize_skipped
                 summary_dict["recommender_unknown_min_gpus_jobs"] = cluster.n_unknown_min_gpus
     summary_dict["avg_jain_index"] = cluster.avg_jain_index  # also without an admission policy (recorded passively)

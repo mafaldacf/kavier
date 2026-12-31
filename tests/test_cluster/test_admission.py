@@ -1177,6 +1177,7 @@ def test_cli_with_recommender_service(
         assert summary["recommender_requests"] == 2
         assert summary["recommender_answered"] == 2
         assert summary["recommender_no_recommendation"] == 0
+        assert summary["recommender_asked_jobs"] == 1
         assert (summary["recommender_failed_jobs"], summary["recommender_unknown_min_gpus_jobs"]) == (0, 1)
 
         details = json.loads((tmp_path / "out-summary-jain-fair-thr-resize-details.json").read_text())
@@ -1502,6 +1503,7 @@ def test_cli_with_recommender_service_skip(
         assert summary["recommender_answered"] == 0
         assert summary["recommender_skips"]["service-error"] == (1 if recommend_answer is None else 0)
         assert summary["recommender_no_recommendation"] == (0 if recommend_answer is None else 1)
+        assert summary["recommender_asked_jobs"] == 1
         assert (summary["recommender_failed_jobs"], summary["recommender_unknown_min_gpus_jobs"]) == (1, 0)
 
         assert summary["n_resized"] == 0

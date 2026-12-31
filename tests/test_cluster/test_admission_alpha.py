@@ -187,6 +187,8 @@ def test_schedule_counts_the_jobs_with_unknown_minimum_gpus(policy: str, vc_queu
     )
     assert {r.job_id for r in result.jobs if r.min_gpus_unknown} == {"a", "c"}
     assert result.cluster.n_unknown_min_gpus == 2
+    assert {r.job_id for r in result.jobs if r.recommender_asked} == {r.job_id for r in client.requests if r.free_gpus}
+    assert result.cluster.n_recommender_asked == 3
 
 
 @pytest.mark.parametrize("policy", POLICIES)
@@ -205,6 +207,7 @@ def test_schedule_counts_a_job_without_a_size_once(policy: str) -> None:
     assert [r.job_id for r in client.requests] == ["a", "b", "b", "c"]
     assert [r.job_id for r in result.jobs if r.resize_skipped] == ["b"]
     assert result.cluster.n_resize_skipped == 1
+    assert result.cluster.n_recommender_asked == 3
 
 
 @pytest.mark.parametrize("policy", POLICIES)
