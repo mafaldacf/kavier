@@ -1031,9 +1031,9 @@ def test_cli_jain_fair_oom_resize_with_the_service(tmp_path: Path, minimum: int 
         jobs = tmp_path / "jobs.csv"
         jobs.write_text(  # at t=100 'm' has waited too long, so 'late' is sized (fairness alone grows it to 8 GPUs)
             "job_id,submit_s,gpus,duration_s,nodes,metadata.model_name,metadata.method,metadata.tokens_per_sample,metadata.batch_size\n"
-            "hog,0,16,1000,2,m,f,100,8\n"
-            "m,1,6,10,1,m,f,100,8\n"
-            "late,100,4,100,1,m,f,100,8\n"
+            "hog,0,16,1000,2,m,f,100,64\n"
+            "m,1,6,10,1,m,f,100,64\n"
+            "late,100,4,100,1,m,f,100,64\n"
         )
         proc = _run_cli(
             [
