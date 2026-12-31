@@ -55,8 +55,8 @@ def test_schedule_resizes_every_trained_job_and_drops_none(policy: str) -> None:
     assert [(rec[j].gpus, rec[j].runtime_s) for j in "abc"] == [(12, 25.0), (10, 30.0), (2, 150.0)]
     assert all(rec[j].resized and rec[j].alpha["reason"] == "more-expected" for j in "abc")
     assert not rec["d"].resized and rec["d"].alpha == {} and (rec["d"].gpus, rec["d"].runtime_s) == (2, 50.0)
-    # c gets the gain of the queued job b, not the larger gain of the running job a
-    assert [r.largest_gain for r in client.requests] == [None, None, 1.0]
+    # By default, running jobs count too. Job a runs when b and c arrive, and has the largest gain.
+    assert [r.largest_gain for r in client.requests] == [None, 1.2, 1.2]
     assert [r.free_gpus for r in client.requests] == [16, 4, 0]
     assert [r.recent_submits_s for r in client.requests] == [(), (0.0,), (0.0, 10.0)]
     assert [r.new_throughput for r in client.duration_requests] == [60.0, 50.0, 10.0]
@@ -147,7 +147,7 @@ def test_average_duration_counts_only_the_jobs_finished_at_each_arrival(policy: 
 
 
 @pytest.mark.parametrize("policy", POLICIES)
-def test_schedule_largest_gain_counts_a_queued_job_the_policy_did_not_size_by_default(policy: str) -> None:
+def test_schedule_largest_gain_counts_a_queued_job_the_policy_did_not_size(policy: str) -> None:
     # a gets 13 GPUs and runs until t=23. The service has no size for b, so b keeps 4 GPUs and waits for a.
     def size(r: AlphaSizeRequest) -> int | None:
         if r.free_gpus == 0:  # the gain lookup of b
@@ -163,6 +163,7 @@ def test_schedule_largest_gain_counts_a_queued_job_the_policy_did_not_size_by_de
         admission="alpha-fair-thr-resize",
         admission_recommender_client=client,
         admission_policy_action_on="continuous",
+        admission_alpha_ceiling_set_by="pending_jobs_all",
     )
     # c arrives at t=20: the service is asked for the gain of the queued b at its 4 GPUs, the largest one for c
     assert [(r.job_id, r.free_gpus) for r in client.requests] == [("a", 16), ("b", 3), ("b", 0), ("c", 0)]

@@ -462,7 +462,7 @@ def schedule(
     admission_allow_shrink: bool = True,
     admission_compute_weights_for_original_sizes: bool = False,
     admission_policy_action_on: str = "trigger",
-    admission_alpha_ceiling_set_by: str = "pending_jobs_all",
+    admission_alpha_ceiling_set_by: str = "pending_and_running_jobs_all",
     admission_max_shrink_factor: int | None = None,
     admission_default_gpu_model: str | None = None,
     enable_queue_snapshots: bool = False,
@@ -527,9 +527,9 @@ def schedule(
     ``admission_policy_action_on="continuous"`` skips that trigger: the policy acts on every arriving job (not with
     ``jain-fair-hold``, whose held jobs would never be released).
     In the alpha-fair policies, ``admission_alpha_ceiling_set_by`` picks the jobs whose largest gain a new job
-    must reach to grow: every queued job with a known gain (``pending_jobs_all``, the default), the queued jobs they
-    sized (``pending_jobs_resized``), every queued and running job with a known gain
-    (``pending_and_running_jobs_all``), or the queued and running jobs they sized
+    must exceed to grow: every queued job with a known gain (``pending_jobs_all``), the queued jobs they sized
+    (``pending_jobs_resized``), every queued and running job with a known gain
+    (``pending_and_running_jobs_all``, the default), or the queued and running jobs they sized
     (``pending_and_running_jobs_resized``). For the fair-gpu policies, a job may grow to
     ``admission_max_growth_factor`` times its GPUs and shrink to 1/``admission_max_shrink_factor`` of its GPUs,
     rounded up (-1 = no limit: the cluster capacity, or 1 GPU).

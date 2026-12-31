@@ -315,9 +315,9 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument(
         "--admission-alpha-ceiling-set-by",
         choices=CEILING_SET_BY,
-        default="pending_jobs_all",
-        help="alpha-fair: the jobs whose largest gain a new job must reach to grow. pending_jobs_all: every queued job "
-        "with a known gain (the service is asked once for each job the policy did not size). pending_jobs_resized: "
+        default="pending_and_running_jobs_all",
+        help="alpha-fair: the jobs whose largest gain a new job must exceed to grow. pending_jobs_all: every queued "
+        "job with a known gain (the service is asked once for each job the policy did not size). pending_jobs_resized: "
         "the queued jobs the policy sized. pending_and_running_jobs_all: every queued and running job with a known "
         "gain. pending_and_running_jobs_resized: the queued and running jobs the policy sized (default: %(default)s)",
     )
