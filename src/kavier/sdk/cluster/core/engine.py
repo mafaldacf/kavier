@@ -285,7 +285,12 @@ def run_fcfs(
     # --------------------------------------
     # Scheduling loop (distributed-fcfs)
     # --------------------------------------
-    for (index, submit, gpus, duration), ready in _admit_fcfs_halt(admission, order, admitted_log):
+
+    def feasible_for(row: _Row) -> Callable[[int], bool]:
+        return _distributed_feasible(capacity_gpus, job_by_idx[row[0]], vc_quotas)
+
+    for row, ready in _admit_fcfs_halt(admission, order, admitted_log, feasible_for):
+        index, submit, gpus, duration = row
         if admission is not None:
             gpus, duration = _admit_fcfs(
                 admission,
@@ -294,7 +299,7 @@ def run_fcfs(
                 index,
                 gpus,
                 duration,
-                _distributed_feasible(capacity_gpus, job_by_idx[index], vc_quotas),
+                feasible_for(row),
                 _quota_of(job_by_idx[index], vc_quotas),
             )
             job_by_idx[index] = job_by_idx[index]._replace(gpus=gpus, duration_s=duration)
@@ -491,7 +496,9 @@ def run_backfill(
                     queued_by_vc=queued_by_vc,
                 )
             else:
-                first_new = _admit_backfill_halt(admission, pending, first_new, time, job_by_idx, overtaken)
+                first_new = _admit_backfill_halt(
+                    admission, pending, first_new, time, job_by_idx, feasible_for, overtaken
+                )
                 _admit_backfill(
                     admission,
                     pending,
@@ -669,19 +676,22 @@ def _admit_halt(
     now: float,
     queued: Sequence[ClusterJob],
     arrivals: Sequence[_Row],
+    feasible_for: Callable[[_Row], Callable[[int], bool]],
 ) -> tuple[list[_Row], list[_Row]]:
     """Halt-policy step shared by the FCFS and backfill kernels: returns ``(released, admitted)`` rows.
 
     The policy is refreshed at ``now`` on ``queued`` (the jobs already waiting, before ``arrivals``). While its
     action is off, the halted jobs are
     ``released`` (they re-enter the queue ahead of ``arrivals``); while it is on, the ``arrivals`` it rejects
-    are held back (halted) and the rest are ``admitted``. Rows are ``(idx, submit, gpus, ...)``.
+    are held back (halted) and the rest are ``admitted``. Rows are ``(idx, submit, gpus, ...)``. ``feasible_for``
+    gives the sizes a row can have, so no job is held for a size that can never run.
     """
     admission.check_contention(now, queued)
     released = admission.release_halted(now)
     admitted = []
     for row in arrivals:
-        if admission.should_halt(row[0], row[2], queued, gpu_model=_gpu_model(admission, row[0])):
+        gpu_model = _gpu_model(admission, row[0])
+        if admission.should_halt(row[0], row[2], queued, gpu_model, feasible_for(row)):
             admission.halt(row, now)
         else:
             admitted.append(row)
@@ -692,6 +702,7 @@ def _admit_fcfs_halt(
     admission: BaseAdmission | None,
     order: Sequence[_Row],
     log: list[_AdmittedJob],
+    feasible_for: Callable[[_Row], Callable[[int], bool]],
 ) -> Iterator[tuple[_Row, float]]:
     """Halt-policy step for an FCFS kernel: yield ``(row, ready_s)`` for each job in the order it is processed.
 
@@ -712,14 +723,14 @@ def _admit_fcfs_halt(
 
     for row in order:
         now = row[1]
-        released, admitted = _admit_halt(hold, now, pending_at(now), [row])
+        released, admitted = _admit_halt(hold, now, pending_at(now), [row], feasible_for)
         for job in released + admitted:
             yield job, now
     now = order[-1][1] if order else 0.0
     while hold.halted_queue:
         events = [t for entry in log for t in (entry.start_s, entry.end_s) if t > now]
         now = min(events) if events else now  # nothing pending: a refresh at ``now`` switches the policy off
-        released, _ = _admit_halt(hold, now, pending_at(now), [])
+        released, _ = _admit_halt(hold, now, pending_at(now), [], feasible_for)
         for job in released:
             yield job, now
 
@@ -736,6 +747,7 @@ def _admit_backfill_halt(
     first_new: int,
     time: float,
     job_by_idx: Mapping[int, Job],
+    feasible_for: Callable[[_Row], Callable[[int], bool]],
     overtaken: Mapping[int, int] | None = None,
 ) -> int:
     """Halt-policy step for a backfill kernel; returns the (possibly shifted) ``first_new``. No-op for other policies.
@@ -750,7 +762,7 @@ def _admit_backfill_halt(
     overtaken = overtaken or {}
     queued = [_queued_job(row, job_by_idx, overtaken) for row in pending_without_new_arrivals]
     hold = cast(JainFairHold, admission)
-    released, admitted = _admit_halt(hold, time, queued, arrivals)
+    released, admitted = _admit_halt(hold, time, queued, arrivals, feasible_for)
     pending[first_new:] = released + admitted
     for pos in range(first_new, first_new + len(released)):  # released jobs enter the queue now (they skip ``admit``)
         admission.record_fairness(time, pending[pos][0], pending[pos][2], [row[2] for row in pending[:pos]])
@@ -893,7 +905,7 @@ def _admit_backfill_per_vc(
         vc_queued = queued_by_vc.get(vc, [])
         n_queued = len(vc_queued)
         sub = vc_queued + arrivals_by_vc.get(vc, [])  # a new list, since the steps below edit it in place
-        sub_first_new = _admit_backfill_halt(policy, sub, n_queued, time, job_by_idx, overtaken)
+        sub_first_new = _admit_backfill_halt(policy, sub, n_queued, time, job_by_idx, feasible_for, overtaken)
         vc_running = running_by_vc[vc]
         _admit_backfill(
             policy,
@@ -1220,7 +1232,12 @@ def run_fcfs_consolidated(
     vc_in_use: dict[str, int] = {}  # vc -> GPUs currently running
     admitted_log: list[_AdmittedJob] = []  # admission only
     empty = list(capacities) if heterogeneous else [node_gpus] * num_nodes
-    for (index, submit, gpus, nodes, duration), ready in _admit_fcfs_halt(admission, order, admitted_log):
+
+    def feasible_for(row: _Row) -> Callable[[int], bool]:
+        return _consolidated_feasible(empty, row[3], node_gpus, job_by_idx[row[0]], vc_quotas)
+
+    for row, ready in _admit_fcfs_halt(admission, order, admitted_log, feasible_for):
+        index, submit, gpus, nodes, duration = row
         if admission is not None:
             gpus, duration = _admit_fcfs(
                 admission,
@@ -1229,7 +1246,7 @@ def run_fcfs_consolidated(
                 index,
                 gpus,
                 duration,
-                _consolidated_feasible(empty, nodes, node_gpus, job_by_idx[index], vc_quotas),
+                feasible_for(row),
                 _quota_of(job_by_idx[index], vc_quotas),
             )
             nodes = admission.nodes_after_admit(index, nodes, gpus, empty)
@@ -1416,7 +1433,9 @@ def run_backfill_consolidated(
                     queued_by_vc=queued_by_vc,
                 )
             else:
-                first_new = _admit_backfill_halt(admission, pending, first_new, time, job_by_idx, overtaken)
+                first_new = _admit_backfill_halt(
+                    admission, pending, first_new, time, job_by_idx, feasible_for, overtaken
+                )
                 _admit_backfill(
                     admission,
                     pending,

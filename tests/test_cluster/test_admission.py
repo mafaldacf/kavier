@@ -433,6 +433,33 @@ def test_vc_queues_hold_is_recorded_and_only_the_starved_vc_holds(policy: str) -
 
 
 @pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("vc_queues", [False, True])
+def test_hold_does_not_hold_a_job_for_a_size_above_its_vc_quota(vc_queues: bool, policy: str) -> None:
+    """'late' would grow to 8 GPUs, a candidate because 'big' asks for 16 GPUs in the same VC, but the VC quota is
+    lower. jain-fair-thr-resize keeps its 4 GPUs, so jain-fair-hold must not hold it."""
+    starved_vc = "vc_a" if vc_queues else "vc_b"  # with VC queues, only the jobs of its own VC starve 'late'
+    quotas = {"vc_a": 6} if vc_queues else {"vc_a": 4, "vc_b": 16}
+    jobs = [
+        {"submit_s": 0.0, "gpus": 16, "duration_s": 1000.0, "nodes": 2, "job_id": "hog", "vc": starved_vc},
+        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s1", "vc": starved_vc},
+        {"submit_s": 1.0, "gpus": 6, "duration_s": 10.0, "nodes": 1, "job_id": "s2", "vc": starved_vc},
+        {"submit_s": 100.0, "gpus": 4, "duration_s": 50.0, "nodes": 1, "job_id": "late", "vc": "vc_a"},
+        {"submit_s": 200.0, "gpus": 16, "duration_s": 10.0, "nodes": 2, "job_id": "big", "vc": "vc_a"},
+    ]
+    kw = {"policy": policy, "num_nodes": 2, "node_gpus": 8, "admission_base_threshold_s": 10.0, "vc_queues": vc_queues}
+
+    def late(admission: str, vc_quotas: dict[str, int]) -> Any:
+        result = schedule(jobs, admission=admission, vc_quotas=vc_quotas, **kw)
+        return next(r for r in result.jobs if r.job_id == "late")
+
+    assert not late("jain-fair-thr-resize", quotas).resized
+    assert not late("jain-fair-hold", quotas).halted
+    # With a quota that allows 8 GPUs, the same job is resized or held
+    assert late("jain-fair-thr-resize", _VC_QUOTAS).gpus == 8
+    assert late("jain-fair-hold", _VC_QUOTAS).halted
+
+
+@pytest.mark.parametrize("policy", POLICIES)
 def test_vc_queues_hold_releases_on_a_tick_with_no_arrivals(policy: str) -> None:
     """The per-VC step skips the VCs with no arrivals and no held jobs, but never a VC that holds jobs.
 
