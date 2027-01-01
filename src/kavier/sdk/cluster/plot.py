@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from kavier.sdk.units import SECONDS_PER_HOUR
+
 if TYPE_CHECKING:
     from kavier.sdk.cluster.facade import ClusterSimResult
 
@@ -51,7 +53,9 @@ def plot_timeline(result: ClusterSimResult, output_path: str, *, title: str | No
     from matplotlib.patches import Patch
     from matplotlib.ticker import MaxNLocator
 
-    cluster_gpus = result.cluster.capacity_gpus
+    sizes = [gpus for _, gpus in result.timeline.capacity_steps] or [int(result.cluster.capacity_gpus)]
+    cluster_gpus = max(sizes)
+    gpus_text = f"{min(sizes)}-{max(sizes)}" if min(sizes) < max(sizes) else f"{cluster_gpus}"
     makespan_h = result.cluster.makespan_h
     peak_gpus = result.cluster.peak_gpus
     peak_queue = result.cluster.peak_queue
@@ -63,7 +67,7 @@ def plot_timeline(result: ClusterSimResult, output_path: str, *, title: str | No
 
     if title is None and not _is_pdf(output_path):
         title = (
-            f"Cluster timeline · {n_jobs} jobs · {cluster_gpus} GPUs · "
+            f"Cluster timeline · {n_jobs} jobs · {gpus_text} GPUs · "
             f"makespan {makespan_h:.1f} h · peak queue {peak_queue}"
         )
 
@@ -81,7 +85,11 @@ def plot_timeline(result: ClusterSimResult, output_path: str, *, title: str | No
     # Left axis: GPUs in use, filled area with a darker top edge, plus the capacity line.
     ax.fill_between(gpu_t, gpu_v, color=_GPU_FILL, alpha=0.45, lw=0, zorder=2)
     ax.plot(gpu_t, gpu_v, color=gpu_dark, lw=1.1, alpha=0.9, zorder=2.5)
-    ax.axhline(cluster_gpus, ls=(0, (6, 4)), color=cap_col, lw=1.3, zorder=1)
+    if len(sizes) == 1:
+        ax.axhline(cluster_gpus, ls=(0, (6, 4)), color=cap_col, lw=1.3, zorder=1)
+    else:  # the cluster grows or shrinks
+        cap_t = [time_s / SECONDS_PER_HOUR for time_s, _ in result.timeline.capacity_steps]
+        ax.step([*cap_t, t_end], [*sizes, sizes[-1]], where="post", ls=(0, (6, 4)), color=cap_col, lw=1.3, zorder=1)
     ax.set_ylim(0, cluster_gpus * 1.08)
     ax.set_xlim(0, t_end if t_end > 0 else 1)
     ax.set_yticks(sorted({0, cluster_gpus // 2, cluster_gpus}))

@@ -13,6 +13,8 @@ from fractions import Fraction
 from itertools import accumulate
 from typing import Any
 
+from kavier.sdk.cluster.core.cluster_size_schedule import ClusterSizeSchedule, value_at
+
 # Tunables for the queue-contention measurements in :func:`contention_metrics` (queue_len, queue_gpus,
 # queue_gputime and the three *_growth_rate fields). They are read at call time, so they can be changed
 # at runtime (e.g. ``metrics.QUEUE_COUNT_SELF = False``).
@@ -157,6 +159,7 @@ def contention_metrics(
     window_m: float,
     node_gpus: int | Sequence[int],
     vcs: Sequence[str] | None = None,
+    cluster_size: ClusterSizeSchedule | None = None,
 ) -> list[tuple[int, int, float, int, float | None, float, float, float, float]]:
     """Queue- and resource-contention measurements for every job, in O(n log n).
 
@@ -209,7 +212,17 @@ def contention_metrics(
 
     ``node_gpus`` is the per-node GPU count: an int for a homogeneous cluster, or a sequence indexed
     by node id for a heterogeneous one.
+
+    ``cluster_size`` is the schedule of a cluster that grows and shrinks. ``capacity`` is then the GPUs of its largest
+    size. Nodes that are not in the cluster, or that are being removed, have no idle GPUs.
     """
+    unusable_times, unusable_gpus = cluster_size.unusable_gpus() if cluster_size is not None else ([], [])
+    away: dict[int, list[tuple[float, float]]] = {}  # node_id -> when it takes no jobs
+    for node in cluster_size.away() if cluster_size is not None else []:
+        away.setdefault(node.node_id, []).append((node.removed_s, node.back_s))
+
+    def _takes_jobs(node_id: int, h: float) -> bool:
+        return not any(removed_s <= h < back_s for removed_s, back_s in away.get(node_id, ()))
 
     def _cap(node_id: int) -> int:
         return node_gpus if isinstance(node_gpus, int) else node_gpus[node_id]
@@ -367,6 +380,8 @@ def contention_metrics(
         if start <= head < end:
             running -= gpus
         idle = capacity - running
+        if cluster_size is not None:
+            idle -= value_at(unusable_times, unusable_gpus, head)
         gpu_deficit = gpus - idle
 
         # Both ratios are snapshots at head_of_queue_s, only meaningful when the job waited at the head for
@@ -375,7 +390,9 @@ def contention_metrics(
         # circular with the wait time).
         gpu_fit_ratio = None  # stays None when COMPUTE_GPU_FIT_RATIO is False
         if nodes and start > head:
-            node_idle_at_head = [_cap(node_id) - _node_busy_at(node_id, head) for node_id in all_node_ids]
+            node_idle_at_head = [
+                _cap(node_id) - _node_busy_at(node_id, head) for node_id in all_node_ids if _takes_jobs(node_id, head)
+            ]
             # M10 gpu_fit_ratio, pack view. Nodes whose idle GPUs cover the job's per-node share, divided by
             # req_nodes. E.g. 0.6 means 60% of cluster nodes had enough idle GPUs for the job's per-node share.
             if COMPUTE_GPU_FIT_RATIO:

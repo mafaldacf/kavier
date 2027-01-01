@@ -20,6 +20,8 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple, cast
 
 from admission_policies import BaseAdmission, ClusterJob, JainFairHold, resized_nodes
+from kavier.sdk.cluster.core.cluster_size_schedule import ClusterSizeSchedule
+from kavier.sdk.cluster.core.vc_quota_schedule import VcQuotaChange, VcQuotaSchedule
 from kavier.sdk.cluster.vocab import Oversized
 
 # Tuning switch for ``Placement.fairshare_delay_s`` (see :class:`Placement`). Fair-share delay is the
@@ -1129,6 +1131,7 @@ def _prepare_consolidated(
     heterogeneous: bool = False,
     capacities: Sequence[int] = (),
     vc_quotas: dict[str, int] | None = None,
+    quota_schedule: VcQuotaSchedule | None = None,
 ) -> list[tuple[int, float, int, int, float]]:
     """Apply consolidated oversized handling and return ``(idx, submit, gpus, nodes, duration)`` rows.
 
@@ -1141,6 +1144,8 @@ def _prepare_consolidated(
 
     A job larger than its VC's quota (``vc_quotas``) is likewise dropped or capped to the quota
     (:func:`_apply_vc_quota_oversize`); capping only lowers ``gpus``, so the placement stays feasible.
+    With ``quota_schedule`` it is the quota when the job is submitted. A job of a closed VC (0 GPUs) waits until the VC
+    opens.
 
     Heterogeneous clusters (``heterogeneous=True``; ``capacities`` is the per-node GPU count): the
     even-split share is checked against the real per-node capacities, and ``"cap"`` shrinks the job
@@ -1162,7 +1167,10 @@ def _prepare_consolidated(
             else:
                 gpus = min(gpus, capacity)  # cap: keep it as consolidated as it can be
                 nodes = min(max(nodes, math.ceil(gpus / node_gpus)), num_nodes)
-        quota_gpus = _apply_vc_quota_oversize(job, gpus, vc_quotas, oversized)
+        limits = vc_quotas
+        if quota_schedule is not None and job.vc in quota_schedule.now:
+            limits = {job.vc: quota_schedule.first_open_quota(job.vc, job.submit_s)}
+        quota_gpus = _apply_vc_quota_oversize(job, gpus, limits, oversized)
         if quota_gpus is None:
             continue  # drop: larger than its VC quota
         if quota_gpus < gpus:  # capped to the quota: no point in more nodes than GPUs
@@ -1183,6 +1191,8 @@ def run_fcfs_consolidated(
     vc_quotas: dict[str, int] | None = None,
     vc_queues: bool = False,
     admission: BaseAdmission | None = None,
+    vc_quota_changes: Sequence[VcQuotaChange] = (),
+    cluster_size: ClusterSizeSchedule | None = None,
 ) -> list[Placement]:
     """Strict FCFS timing with consolidated (gang) placement honouring each job's ``nodes`` request.
 
@@ -1200,6 +1210,7 @@ def run_fcfs_consolidated(
     every VC has its own FCFS queue (no order across VCs): delegated to
     :func:`run_backfill_consolidated` with ``fifo=True``. ``admission`` is an optional admission policy
     that may re-size each job's GPU count when it is submitted (see :func:`_admit_fcfs`).
+    ``vc_quota_changes`` and ``cluster_size`` need ``vc_queues`` (see :func:`run_backfill_consolidated`).
     """
     if vc_quotas and vc_queues:
         return run_backfill_consolidated(
@@ -1214,7 +1225,11 @@ def run_fcfs_consolidated(
             vc_queues=vc_queues,
             fifo=True,
             admission=admission,
+            vc_quota_changes=vc_quota_changes,
+            cluster_size=cluster_size,
         )
+    if vc_quota_changes or cluster_size is not None:
+        raise ValueError("vc_quota_changes and cluster_size need vc_quotas and vc_queues")
     capacity_gpus = sum(capacities) if heterogeneous else num_nodes * node_gpus
     prepared = _prepare_consolidated(jobs, num_nodes, node_gpus, oversized, heterogeneous, capacities, vc_quotas)
     if not prepared:
@@ -1345,6 +1360,8 @@ def run_backfill_consolidated(
     vc_queues: bool = False,
     fifo: bool = False,
     admission: BaseAdmission | None = None,
+    vc_quota_changes: Sequence[VcQuotaChange] = (),
+    cluster_size: ClusterSizeSchedule | None = None,
 ) -> list[Placement]:
     """Best-effort FIFO + aggressive backfill with consolidated (gang) placement.
 
@@ -1364,12 +1381,27 @@ def run_backfill_consolidated(
     ``fifo=True`` makes each queue strict (a job never starts before the one ahead of it in its VC);
     :func:`run_fcfs_consolidated` uses it. ``admission`` is an optional admission policy that may
     re-size each job's GPU count when it arrives (see :func:`_admit_backfill`).
+    ``vc_quota_changes`` change the ``vc_quotas`` during the run. Running jobs always finish, so a VC whose quota
+    shrinks starts no job until it is back under it. A waiting job larger than the new quota is capped to it when it
+    starts. A policy sees the quota at the arrival of each job.
+    ``cluster_size`` adds and removes nodes during the run. ``num_nodes`` is then the smallest number of nodes, which
+    limits the size of every job, so a job always fits the cluster again when it is empty.
     """
+    quota_schedule: VcQuotaSchedule | None = None
+    if vc_quota_changes:
+        quota_schedule = VcQuotaSchedule(vc_quotas or {}, vc_quota_changes)
+        vc_quotas = quota_schedule.now  # updated in place on every tick, so the code below reads the current quotas
     per_vc = bool(vc_quotas and vc_queues)  # one queue per VC
     capacity_gpus = sum(capacities) if heterogeneous else num_nodes * node_gpus
-    prepared = _prepare_consolidated(jobs, num_nodes, node_gpus, oversized, heterogeneous, capacities, vc_quotas)
+    if cluster_size is not None:
+        capacity_gpus = cluster_size.largest * node_gpus  # the limit of a VC without a quota
+    prepared = _prepare_consolidated(
+        jobs, num_nodes, node_gpus, oversized, heterogeneous, capacities, vc_quotas, quota_schedule
+    )
     if not prepared:
         return []
+    if cluster_size is not None:  # placement only limits the nodes of a job to the largest size
+        prepared = [(idx, submit, gpus, min(nodes, num_nodes), dur) for idx, submit, gpus, nodes, dur in prepared]
 
     job_by_idx = {job.idx: job for job in jobs}
     for p_idx, _, p_gpus, _, _ in prepared:
@@ -1379,6 +1411,8 @@ def run_backfill_consolidated(
     pending: list[tuple[int, float, int, int, float]] = []
     running: list[tuple[float, int, tuple[tuple[int, int], ...]]] = []  # min-heap of (end_s, idx, assignment)
     free = list(capacities) if heterogeneous else [node_gpus] * num_nodes
+    if cluster_size is not None:
+        free = cluster_size.free
     completed: set[int] = set()
     next_arrival = 0
     done: dict[int, Placement] = {}
@@ -1400,18 +1434,25 @@ def run_backfill_consolidated(
     queued_by_vc: dict[str, list[_Row]] | None = {} if per_vc and admission is not None and not priorities else None
     time = arrivals[0][1]
     while len(done) < n:
+        if quota_schedule is not None:
+            quota_schedule.advance(time)
         first_new = len(pending)
         while next_arrival < n and arrivals[next_arrival][1] <= time:
             pending.append(arrivals[next_arrival])
             next_arrival += 1
         while running and running[0][0] <= time:
-            _, finished_idx, freed = heapq.heappop(running)
+            end_s, finished_idx, freed = heapq.heappop(running)
             for node_id, count in freed:
-                free[node_id] += count
+                if cluster_size is None:
+                    free[node_id] += count
+                else:
+                    cluster_size.release(node_id, count, end_s)
             completed.add(finished_idx)
             _vc_release(vc_quotas, vc_in_use, job_by_idx[finished_idx])
             if admission is not None:
                 admission.job_finished(job_by_idx[finished_idx].duration_s)
+        if cluster_size is not None:
+            cluster_size.advance(time)  # after the jobs above ended, so their nodes count as empty
         if admission is not None:
             feasible_for = lambda row: _consolidated_feasible(  # noqa: E731
                 empty, row[3], node_gpus, job_by_idx[row[0]], vc_quotas
@@ -1474,6 +1515,9 @@ def run_backfill_consolidated(
                 continue
             # Otherwise try to place it, with the same quota and node checks as before.
             job_vc, quota = _job_vc_and_quota(job_by_idx[index], vc_quotas, capacity_gpus)
+            if quota_schedule is not None and job_vc in quota_schedule.now and 0 < quota < gpus:
+                # The VC shrank while the job waited. Without this cap the job could block its VC forever.
+                gpus, nodes = quota, min(nodes, quota)
             # Skip (don't block the queue) a job whose VC quota or node capacity can't take it now
             assigned = _try_place_consolidated_within_quota(
                 free, gpus, nodes, node_gpus, spread, vc_quotas, vc_in_use, job_vc, quota, scan
@@ -1493,6 +1537,8 @@ def run_backfill_consolidated(
             for node_id, count in assigned:
                 free[node_id] -= count
             scan.free_total -= gpus
+            if quota_schedule is not None:
+                job_by_idx[index] = job_by_idx[index]._replace(gpus=gpus)  # VC release must use the placed GPUs
             _vc_charge(vc_quotas, vc_in_use, job_vc, gpus)
             nodes_assignment = tuple(assigned)
             heapq.heappush(running, (time + duration, index, nodes_assignment))
@@ -1526,6 +1572,10 @@ def run_backfill_consolidated(
             candidates.append(arrivals[next_arrival][1])
         if running:
             candidates.append(running[0][0])
+        if quota_schedule is not None and quota_schedule.next_change_s is not None:
+            candidates.append(quota_schedule.next_change_s)
+        if cluster_size is not None and cluster_size.next_change_s is not None:
+            candidates.append(cluster_size.next_change_s)
         if not candidates:
             break
         next_time = max(time, min(candidates))

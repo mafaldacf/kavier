@@ -290,6 +290,41 @@ def test_cluster_cli_vc_queues_without_vc_quotas_errors(tmp_path: Path) -> None:
     assert "vc_quotas" in proc.stderr
 
 
+def test_cluster_cli_vc_quotas_that_change_during_the_run(tmp_path: Path) -> None:
+    """A quotas CSV with ``start_s``. The second job waits for the quota of 8 GPUs at t=6, not for the first job."""
+    jobs = _write_vc_jobs(tmp_path)
+    quotas = tmp_path / "quotas.csv"
+    quotas.write_text("start_s,vc,quota_gpus\n0,vc_a,4\n6,vc_a,8\n")
+    out = tmp_path / "per_job.csv"
+    args = ["--jobs", str(jobs), "--num-nodes", "1", "--node-gpus", "8", "--vc-quotas", str(quotas), "--out", str(out)]
+    proc = _run([*args, "--vc-queues"])
+    assert proc.returncode == 0, proc.stderr
+    rows = list(csv.DictReader(out.read_text().splitlines()))
+    assert [float(row["start_s"]) for row in rows] == [0, 6]
+    proc = _run(args)
+    assert proc.returncode == 2
+    assert "vc_queues" in proc.stderr
+
+
+def test_cluster_cli_cluster_size_that_changes_during_the_run(tmp_path: Path) -> None:
+    """``--cluster-size``. The second job (4 GPUs) waits for the second 4-GPU node at t=6."""
+    jobs = _write_vc_jobs(tmp_path)
+    quotas = tmp_path / "quotas.csv"
+    quotas.write_text("vc,quota_gpus\nvc_a,8\n")
+    size = tmp_path / "size.csv"
+    size.write_text("start_s,gpus\n0,4\n6,8\n")
+    out = tmp_path / "per_job.csv"
+    args = ["--jobs", str(jobs), "--node-gpus", "4", "--vc-quotas", str(quotas), "--vc-queues", "--out", str(out)]
+    proc = _run([*args, "--num-nodes", "1", "--cluster-size", str(size)])
+    assert proc.returncode == 0, proc.stderr
+    assert [float(row["start_s"]) for row in csv.DictReader(out.read_text().splitlines())] == [0, 6]
+    # 4 GPUs for 6 s and 8 GPUs for 5 s, over 11 s
+    assert json.loads(proc.stdout)["capacity_gpus"] == pytest.approx(64 / 11)
+    proc = _run([*args, "--num-nodes", "2", "--cluster-size", str(size)])
+    assert proc.returncode == 2
+    assert "starts with 4 GPUs" in proc.stderr
+
+
 def test_cluster_cli_reports_drop_reason_in_summary_and_csv(tmp_path: Path) -> None:
     """With ``--oversized drop`` a job bigger than its VC quota is dropped; the reason is in the JSON and the CSV."""
     jobs = tmp_path / "jobs.csv"

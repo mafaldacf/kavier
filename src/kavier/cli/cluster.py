@@ -374,7 +374,17 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         help="Optional path to a VC quotas CSV (columns: vc, quota_gpus). When provided, each VC's "
         "in-flight GPU count is capped to its quota; jobs that would exceed the cap are held until "
         "enough VC GPUs free up. A warning is emitted for VCs with GPU jobs but no matching entry "
-        "(their jobs are uncapped).",
+        "(their jobs are uncapped). With a start_s column the quotas change during the run. Each row is the quota "
+        "of a VC from start_s on, in the time of submit_s. The first row of a VC also covers the time before it. "
+        "Changing quotas need --vc-queues, a consolidated policy and --oversized cap.",
+    )
+    parser.add_argument(
+        "--cluster-size",
+        default=None,
+        help="Optional path to a CSV with the GPUs of the cluster over time (columns: start_s, gpus), for a cluster "
+        "that grows and shrinks. Each row is the size from start_s on, in the time of submit_s. The first row also "
+        "covers the time before it, and must be --num-nodes x --node-gpus. Running jobs always finish. A removed node "
+        "takes no new jobs and leaves when its last job ends. Needs --vc-queues and a consolidated policy.",
     )
     parser.add_argument(
         "--vc-queues",
@@ -438,9 +448,14 @@ def _optional_int(value: str | None) -> int | None:
     return None if value is None or value == "" else int(float(value))
 
 
-def _load_vc_quotas(path: Path) -> dict[str, int]:
-    """Load a VC quotas CSV (columns: ``vc``, ``quota_gpus``) into ``{vc: gpus}``."""
+def _load_vc_quotas(path: Path) -> tuple[dict[str, int], list[tuple[float, str, int]]]:
+    """Load a VC quotas CSV (columns: ``vc``, ``quota_gpus`` and optionally ``start_s``).
+
+    Returns the quotas at the start, ``{vc: gpus}``, and their changes, ``[(start_s, vc, gpus)]`` in time order. Without
+    ``start_s`` the quotas never change. With it, the first row of a VC also covers the time before it.
+    """
     quotas: dict[str, int] = {}
+    rows: dict[tuple[float, str], int] = {}
     with path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
         fieldnames = reader.fieldnames or []
@@ -451,9 +466,50 @@ def _load_vc_quotas(path: Path) -> dict[str, int]:
         for row in reader:
             vc = row["vc"].strip()
             quota = float(row["quota_gpus"])  # parse via float so "8.0" is accepted, then truncate to int
-            if vc:  # skip rows with a blank VC name
+            if not vc:  # skip rows with a blank VC name
+                continue
+            if "start_s" not in fieldnames:
                 quotas[vc] = int(quota)
-    return quotas
+                continue
+            start_s = float(row["start_s"])
+            if (start_s, vc) in rows:
+                raise ValueError(f"VC quotas CSV has two rows for VC {vc!r} at start_s {start_s:g}")
+            rows[start_s, vc] = int(quota)
+    changes: list[tuple[float, str, int]] = []
+    for start_s, vc in sorted(rows):
+        gpus = rows[start_s, vc]
+        if vc in quotas:
+            changes.append((start_s, vc, gpus))
+        else:
+            quotas[vc] = gpus
+    return quotas, changes
+
+
+def _load_cluster_size(path: Path, num_nodes: int | None, node_gpus: int | None) -> list[tuple[float, int]]:
+    """Load a cluster size CSV (columns: ``start_s``, ``gpus``) into its changes, ``[(start_s, nodes)]``.
+
+    The first row is not a change. It is the size at the start, which ``num_nodes`` must match.
+    """
+    if num_nodes is None or not node_gpus:
+        raise ValueError("--cluster-size needs --num-nodes and --node-gpus")
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        missing = {"start_s", "gpus"} - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f"cluster size CSV missing required column(s): {', '.join(sorted(missing))}")
+        sizes = sorted((float(row["start_s"]), int(float(row["gpus"]))) for row in reader)
+    if not sizes:
+        raise ValueError("cluster size CSV has no rows")
+    for (start_s, gpus), (next_start_s, _) in zip(sizes, [*sizes[1:], (math.inf, 0)]):
+        if start_s == next_start_s:
+            raise ValueError(f"cluster size CSV has two rows at start_s {start_s:g}")
+        if gpus % node_gpus:
+            raise ValueError(f"cluster size CSV has {gpus} GPUs, which is not a whole number of {node_gpus}-GPU nodes")
+    if sizes[0][1] != num_nodes * node_gpus:
+        raise ValueError(
+            f"cluster size CSV starts with {sizes[0][1]} GPUs, but --num-nodes x --node-gpus is {num_nodes * node_gpus}"
+        )
+    return [(start_s, gpus // node_gpus) for start_s, gpus in sizes[1:]]
 
 
 def _summary(
@@ -885,7 +941,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             job["job_id"]: job.get("metadata", {}) for job in jobs if "metadata" in job and "job_id" in job
         }
         node_capacities = parse_node_capacities(args.node_capacities) if args.node_capacities else None
-        vc_quotas = _load_vc_quotas(Path(args.vc_quotas).expanduser()) if args.vc_quotas else None
+        vc_quotas, vc_quota_changes = (
+            _load_vc_quotas(Path(args.vc_quotas).expanduser()) if args.vc_quotas else (None, None)
+        )
+        cluster_size_changes = (
+            _load_cluster_size(Path(args.cluster_size).expanduser(), args.num_nodes, args.node_gpus)
+            if args.cluster_size
+            else None
+        )
         admission_categories = _load_admission_categories(args.admission_categories)
         _fair_gpu_policies = (
             Admission.JAIN_FAIR_THR_RESIZE,
@@ -965,6 +1028,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             enable_priorities=args.enable_priorities,
             queue_growth_window_m=args.queue_growth_window_m,
             vc_quotas=vc_quotas,
+            vc_quota_changes=vc_quota_changes,
+            cluster_size_changes=cluster_size_changes,
             vc_queues=args.vc_queues,
             admission=args.admission_policy,
             admission_base_threshold_s=args.admission_base_threshold_s,

@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any
 import admission_policies as _admission
 from kavier.sdk.cluster.core import engine
 from kavier.sdk.cluster.core import metrics as _metrics
+from kavier.sdk.cluster.core.cluster_size_schedule import ClusterSizeChange, ClusterSizeSchedule
+from kavier.sdk.cluster.core.vc_quota_schedule import VcQuotaChange
 from kavier.sdk.cluster.vocab import Admission, Oversized, PlacementStrategy, Policy
 from kavier.sdk.units import SECONDS_PER_HOUR, WS_PER_KWH
 
@@ -230,7 +232,7 @@ class ClusterMetrics:
     """Per-cluster aggregate metrics over the scheduled jobs."""
 
     n_jobs: int
-    capacity_gpus: int
+    capacity_gpus: float  # the time-weighted average over the makespan when the cluster grows or shrinks, else an int
     makespan_s: float
     avg_wait_s: float
     avg_run_s: float
@@ -274,9 +276,9 @@ class NodeRecord:
     gpus: int  # GPUs on this node (its capacity; uniform = node_gpus, per-node on a heterogeneous cluster)
     jobs_hosted: int  # jobs that placed >=1 GPU on this node
     busy_gpu_s: float  # sum( (gpus-on-node x runtime_s) over hosted jobs
-    utilization: float  # busy_gpu_s / (gpus x makespan_s)
+    utilization: float  # busy_gpu_s / (gpus x the part of makespan_s that the node was in the cluster)
     peak_gpus_used: int  # max concurrent GPUs in use on this node
-    idle_s: float  # wall-seconds with zero GPUs in use over the makespan window
+    idle_s: float  # wall-seconds in the cluster with zero GPUs in use over the makespan window
     energy_kwh: float | None  # apportioned per-job energy; None when no hosted job had power
 
 
@@ -287,6 +289,8 @@ class Timeline:
     times_s: list[float]
     gpus_in_use: list[float]
     queue_depth: list[float]
+    # ``(time_s, GPUs in the cluster from then on)``, on the same time axis. One entry when the size never changes.
+    capacity_steps: list[tuple[float, int]] = field(default_factory=list)
 
     @property
     def times_h(self) -> list[float]:
@@ -436,6 +440,46 @@ def _validate_dependencies(jobs: list[dict[str, Any]]) -> None:
                 )
 
 
+def _normalise_quota_changes(
+    changes: Sequence[tuple[float, str, int]] | None, policy: str, oversized: str, vc_queues: bool
+) -> list[VcQuotaChange]:
+    """The changes of the VC quotas in time order. Raises when the run does not support them."""
+    if not changes:
+        return []
+    if policy not in (Policy.CONSOLIDATED_FCFS, Policy.CONSOLIDATED_BACKFILL):
+        raise ValueError(f"vc_quota_changes needs a consolidated policy, got {policy!r}")
+    if not vc_queues:
+        raise ValueError("vc_quota_changes requires vc_queues=True")
+    if oversized != Oversized.CAP:
+        raise ValueError(f"vc_quota_changes requires oversized='cap', got {oversized!r}")
+    quota_changes = [VcQuotaChange(float(time_s), vc, int(gpus)) for time_s, vc, gpus in changes]
+    if any(change.gpus < 0 for change in quota_changes):
+        raise ValueError("vc_quota_changes: a quota must be >= 0 GPUs")
+    return sorted(quota_changes, key=lambda change: change.time_s)
+
+
+def _cluster_size_schedule(
+    changes: Sequence[tuple[float, int]] | None,
+    num_nodes: int,
+    node_gpus: int,
+    policy: str,
+    heterogeneous: bool,
+    vc_queues: bool,
+) -> ClusterSizeSchedule | None:
+    """The nodes of the cluster over time, None when they never change. Raises when the run does not support changes."""
+    if not changes:
+        return None
+    if policy not in (Policy.CONSOLIDATED_FCFS, Policy.CONSOLIDATED_BACKFILL):
+        raise ValueError(f"cluster_size_changes needs a consolidated policy, got {policy!r}")
+    if heterogeneous:
+        raise ValueError("cluster_size_changes is not supported with heterogeneous node_capacities")
+    if not vc_queues:
+        raise ValueError("cluster_size_changes requires vc_queues=True")
+    return ClusterSizeSchedule(
+        num_nodes, node_gpus, [ClusterSizeChange(float(time_s), int(nodes)) for time_s, nodes in changes]
+    )
+
+
 def schedule(
     jobs: Any,
     *,
@@ -449,6 +493,8 @@ def schedule(
     enable_priorities: bool = False,
     queue_growth_window_m: float = 60.0,
     vc_quotas: Mapping[str, int] | None = None,
+    vc_quota_changes: Sequence[tuple[float, str, int]] | None = None,
+    cluster_size_changes: Sequence[tuple[float, int]] | None = None,
     vc_queues: bool = False,
     admission: str = Admission.NONE,
     admission_base_threshold_s: float = _admission.DEFAULT_BASE_THRESHOLD_S,
@@ -504,6 +550,18 @@ def schedule(
     ``wait_gpus_s``) and the queue measurements (``queue_len``, ``queue_gpus``, ``queue_gputime`` and
     their growth rates) are per VC, and a blocked job only holds back its own VC. The queues share the
     cluster's GPUs. With ``vc_queues=False`` (default) quotas only cap each VC's in-flight GPUs.
+
+    **Quotas that change.** ``vc_quota_changes`` is a list of ``(time_s, vc, gpus)``. From ``time_s`` on, the quota of
+    ``vc`` is ``gpus``. ``vc_quotas`` has the quotas at the start. Running jobs always finish, so a VC whose quota
+    shrinks starts no job until it is back under it. A job larger than the quota is capped to it, when it is submitted
+    and again when it starts. Needs ``vc_queues=True``, a ``consolidated-*`` policy and ``oversized="cap"``.
+
+    **A cluster that grows and shrinks.** ``cluster_size_changes`` is a list of ``(time_s, nodes)``. From ``time_s`` on,
+    the cluster has ``nodes`` nodes. ``num_nodes`` is the size at the start. Running jobs always finish. A removed node
+    takes no new jobs and leaves the cluster when its last job ends. The size of a job, and the sizes that a policy can
+    give it, are limited to the smallest size of the cluster. ``capacity_gpus`` and ``utilization`` use the
+    time-weighted average of the GPUs in the cluster. Needs ``vc_queues=True``, a ``consolidated-*`` policy and nodes
+    with the same number of GPUs.
 
     **Admission policy.** ``admission="none"`` (default) runs every job as submitted.
     ``admission="jain-fair-thr-resize"`` re-sizes each job's GPU count on submission to balance
@@ -565,6 +623,7 @@ def schedule(
         )
     if vc_queues and not vc_quotas:
         raise ValueError("vc_queues=True requires vc_quotas")
+    quota_changes = _normalise_quota_changes(vc_quota_changes, policy, oversized, vc_queues)
     heterogeneous = node_capacities is not None
     capacities: list[int] = []
     if node_capacities is not None:
@@ -598,6 +657,9 @@ def schedule(
     node_gpus = int(node_gpus)
     if num_nodes < 1 or node_gpus < 1:
         raise ValueError(f"num_nodes and node_gpus must be >= 1, got {num_nodes} and {node_gpus}")
+    cluster_size = _cluster_size_schedule(cluster_size_changes, num_nodes, node_gpus, policy, heterogeneous, vc_queues)
+    if cluster_size is not None:
+        num_nodes = cluster_size.smallest  # limits the size of the jobs, the kernel adds the other nodes
     capacity = sum(capacities) if heterogeneous else num_nodes * node_gpus
 
     norm = _normalise(jobs)
@@ -796,6 +858,8 @@ def schedule(
             vc_quotas=vc_quotas_int,
             vc_queues=vc_queues,
             admission=admission_policy,
+            vc_quota_changes=quota_changes,
+            cluster_size=cluster_size,
         )
     else:  # consolidated-backfill
         placements = engine.run_backfill_consolidated(
@@ -810,6 +874,8 @@ def schedule(
             vc_quotas=vc_quotas_int,
             vc_queues=vc_queues,
             admission=admission_policy,
+            vc_quota_changes=quota_changes,
+            cluster_size=cluster_size,
         )
 
     placed = {p.idx: p for p in placements}
@@ -1007,10 +1073,11 @@ def schedule(
             (r.submit_s, r.start_s, r.end_s, r.gpus, h, r.nodes, rn)
             for r, h, rn in zip(records, head_times, requested_nodes)
         ],
-        capacity,
+        cluster_size.largest * node_gpus if cluster_size is not None else capacity,
         queue_growth_window_m,
         capacities if heterogeneous else node_gpus,
         vcs=record_vcs if vc_quotas_int and vc_queues else None,  # per-VC queue measurements only with VC queues
+        cluster_size=cluster_size,
     )
     records = [
         replace(
@@ -1048,6 +1115,8 @@ def schedule(
     empty = list(capacities) if heterogeneous else [node_gpus] * num_nodes
     consolidated = policy in (Policy.CONSOLIDATED_FCFS, Policy.CONSOLIDATED_BACKFILL)
     drop_reasons: dict[Any, str] = {}
+    last_quotas = dict(vc_quotas_int or {})  # with changing quotas, a job is only dropped when its VC closes for good
+    last_quotas.update({change.vc: change.gpus for change in quota_changes})
     for job in norm:
         if job["index"] in placed:
             continue
@@ -1055,7 +1124,7 @@ def schedule(
             infeasible = engine.place_consolidated(empty, job["gpus"], max(1, int(job["nodes"])), node_gpus) is None
         else:
             infeasible = job["gpus"] > capacity
-        quota = vc_quotas_int.get(job["vc"]) if vc_quotas_int else None
+        quota = last_quotas.get(job["vc"])
         resize = resizes.get(job["index"])
         job_gpus = resize.new_gpus if resize else job["gpus"]  # a resized job is placed with its new size
         requested = min(job_gpus, capacity)  # what the engine actually tries to place after capping
@@ -1068,8 +1137,9 @@ def schedule(
             drop_reasons[job["job_id"]] = f"vc quota: requests {requested} GPUs but VC {job['vc']!r} quota is {quota}"
         else:
             drop_reasons[job["job_id"]] = "dropped: could not be scheduled"
-    cluster, timeline = _summarise(records, capacity)
-    nodes = _node_records(records, capacities if heterogeneous else [node_gpus] * num_nodes)
+    cluster, timeline = _summarise(records, capacity, cluster_size)
+    all_nodes = num_nodes if cluster_size is None else cluster_size.largest
+    nodes = _node_records(records, capacities if heterogeneous else [node_gpus] * all_nodes, cluster_size)
     jain_trace = (
         sorted(admission_policy.jain_trace or [], key=lambda point: point[0]) if admission_policy is not None else []
     )
@@ -1098,12 +1168,15 @@ def _validate_heterogeneous_jobs(jobs: list[dict[str, Any]]) -> None:
             raise ValueError(f"job {j['job_id']!r}: 'nodes' is required on a heterogeneous cluster")
 
 
-def _node_records(records: list[JobRecord], capacities: Sequence[int]) -> list[NodeRecord]:
+def _node_records(
+    records: list[JobRecord], capacities: Sequence[int], cluster_size: ClusterSizeSchedule | None = None
+) -> list[NodeRecord]:
     """Per-node aggregates over the makespan window ``[min start, max end]``.
 
     Node energy is the per-job energy apportioned by GPU fraction (``energy_kwh x gpus_on_node /
     gpus``), so per-node energies sum to the cluster total and a job with unknown power contributes
-    nothing (never a poisoned NaN). ``capacities[n]`` is node ``n``'s GPU count.
+    nothing (never a poisoned NaN). ``capacities[n]`` is node ``n``'s GPU count. The time that a node was not in the
+    cluster (``cluster_size``) does not count.
     """
     num_nodes = len(capacities)
     if not records:
@@ -1136,11 +1209,14 @@ def _node_records(records: list[JobRecord], capacities: Sequence[int]) -> list[N
             if r.energy_kwh is not None and r.gpus > 0:
                 energy[node_id] += r.energy_kwh * count / r.gpus
                 energy_known[node_id] = True
+    absent_s = cluster_size.absent_s(t0, t_end) if cluster_size is not None else [0.0] * num_nodes
     out: list[NodeRecord] = []
     for node_id in range(num_nodes):
         node_gpus = capacities[node_id]
+        present_s = makespan_s - absent_s[node_id]
         peak, idle = _metrics.node_activity(intervals[node_id], t0, t_end)
-        util = busy_gpu_s[node_id] / (node_gpus * makespan_s) if node_gpus > 0 and makespan_s > 0 else 0.0
+        idle = max(0.0, idle - absent_s[node_id])
+        util = busy_gpu_s[node_id] / (node_gpus * present_s) if node_gpus > 0 and present_s > 0 else 0.0
         out.append(
             NodeRecord(
                 node_id=node_id,
@@ -1156,8 +1232,13 @@ def _node_records(records: list[JobRecord], capacities: Sequence[int]) -> list[N
     return out
 
 
-def _summarise(records: list[JobRecord], capacity_gpus: int) -> tuple[ClusterMetrics, Timeline]:
-    """Per-cluster metrics + the aligned GPUs-in-use / queue-depth timeline over the scheduled jobs."""
+def _summarise(
+    records: list[JobRecord], capacity_gpus: float, cluster_size: ClusterSizeSchedule | None = None
+) -> tuple[ClusterMetrics, Timeline]:
+    """Per-cluster metrics + the aligned GPUs-in-use / queue-depth timeline over the scheduled jobs.
+
+    With ``cluster_size`` the capacity is the time-weighted average of the GPUs in the cluster over the makespan.
+    """
     if not records:
         empty = ClusterMetrics(
             n_jobs=0,
@@ -1175,7 +1256,11 @@ def _summarise(records: list[JobRecord], capacity_gpus: int) -> tuple[ClusterMet
         return empty, Timeline(times_s=[], gpus_in_use=[], queue_depth=[])
 
     n = len(records)
-    makespan_s = max(r.end_s for r in records) - min(r.start_s for r in records)
+    first_start_s, last_end_s = min(r.start_s for r in records), max(r.end_s for r in records)
+    makespan_s = last_end_s - first_start_s
+    if cluster_size is not None and makespan_s > 0:
+        absent_s = sum(cluster_size.absent_s(first_start_s, last_end_s))
+        capacity_gpus = cluster_size.node_gpus * (cluster_size.largest - absent_s / makespan_s)
     avg_wait_s = sum(r.wait_s for r in records) / n
     avg_run_s = sum(r.runtime_s for r in records) / n
     avg_turnaround_s = sum(r.turnaround_s for r in records) / n
@@ -1219,4 +1304,8 @@ def _summarise(records: list[JobRecord], capacity_gpus: int) -> tuple[ClusterMet
         n_recommender_asked=sum(r.recommender_asked for r in records),
         n_halted=sum(r.halted for r in records),
     )
-    return metrics, Timeline(times_s=times, gpus_in_use=gpus_series, queue_depth=queue_series)
+    capacity_steps = [(0.0, int(capacity_gpus))]
+    if cluster_size is not None:
+        capacity_steps = [(time_s - t0, gpus) for time_s, gpus in cluster_size.gpus_over_time(t0, t0 + t_end)]
+    timeline = Timeline(times_s=times, gpus_in_use=gpus_series, queue_depth=queue_series, capacity_steps=capacity_steps)
+    return metrics, timeline
