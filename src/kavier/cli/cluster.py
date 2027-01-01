@@ -42,13 +42,17 @@ _RESIZING_ADMISSIONS = (
     Admission.JAIN_FAIR_OOM_RESIZE,
     Admission.JAIN_FAIR_OOM_RESIZE_COUNT_PENALTY,
     Admission.ALPHA_FAIR_THR_RESIZE,
+    Admission.MIN_GPUS,
+    Admission.PREFER_8_GPUS,
 )
 # Alpha-fair policies, which get each size from the recommendation service
 _ALPHA_ADMISSIONS = (Admission.ALPHA_FAIR_THR_RESIZE,)
-# Policies that resize to the fairest size at or above the minimum GPUs of a job
-_OOM_FLOOR_ADMISSIONS = (
+# Policies that keep the minimum GPUs of each job they size, for the details file
+_MIN_GPUS_ADMISSIONS = (
     Admission.JAIN_FAIR_OOM_RESIZE,
     Admission.JAIN_FAIR_OOM_RESIZE_COUNT_PENALTY,
+    Admission.MIN_GPUS,
+    Admission.PREFER_8_GPUS,
 )
 
 _PER_JOB_FIELDS = (
@@ -178,7 +182,9 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "alpha-fair-thr-resize, with the same trigger, gives each "
         "arriving job the "
         "prediction-aware α-fair size of the recommendation service, set with --admission-recommender-flags such as "
-        "--alpha-threshold. Every policy except none needs --admission-recommender-url. "
+        "--alpha-threshold; min-gpus gives each arriving job the fewest GPUs that avoid OOM; prefer-8-gpus gives it "
+        "8 GPUs, or the closest size it can run with (see --admission-prefer-8-gpus-allow-shrink); these two always "
+        "act on every arriving job. Every policy except none needs --admission-recommender-url. "
         "--admission-policy-action-on continuous skips the trigger (default: none)",
     )
     parser.add_argument(
@@ -309,8 +315,8 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         choices=ACTION_ON,
         default="trigger",
         help="when the policy acts. trigger: once a category is starved (the queue contention trigger). continuous: on "
-        "every arriving job; not with the jain-fair-hold policy, whose held jobs would never be released "
-        "(default: %(default)s)",
+        "every arriving job; not with the jain-fair-hold policy, whose held jobs would never be released. min-gpus and "
+        "prefer-8-gpus are always continuous (default: %(default)s)",
     )
     parser.add_argument(
         "--admission-alpha-ceiling-set-by",
@@ -320,6 +326,13 @@ def add_cluster_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "job with a known gain (the service is asked once for each job the policy did not size). pending_jobs_resized: "
         "the queued jobs the policy sized. pending_and_running_jobs_all: every queued and running job with a known "
         "gain. pending_and_running_jobs_resized: the queued and running jobs the policy sized (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--admission-prefer-8-gpus-allow-shrink",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="prefer-8-gpus: a job that asks for more than 8 GPUs may get fewer; "
+        "--no-admission-prefer-8-gpus-allow-shrink keeps its request (default: allowed)",
     )
     parser.add_argument(
         "--enable-priorities",
@@ -665,7 +678,7 @@ def _resized_details(
         if job.recommendation_skip_reason:
             admission_policy_dict["recommendation_skip_reason"] = job.recommendation_skip_reason
 
-        if result.admission in _OOM_FLOOR_ADMISSIONS:
+        if result.admission in _MIN_GPUS_ADMISSIONS:
             admission_policy_dict["min_gpus"] = job.min_gpus  # fewest GPUs to avoid OOM (null: no answer)
         if job.alpha:
             # the /policies/alpha-fair answer: free GPUs, largest gain, fair size, prediction
@@ -957,6 +970,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             Admission.JAIN_FAIR_OOM_RESIZE,
             Admission.JAIN_FAIR_OOM_RESIZE_COUNT_PENALTY,
             *_ALPHA_ADMISSIONS,
+            Admission.MIN_GPUS,
+            Admission.PREFER_8_GPUS,
             Admission.JAIN_FAIR_HOLD,
             Admission.POLICY_JOB_HALT,
             Admission.POLICY_HALT,
@@ -969,7 +984,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "--admission-recommender-url needs --admission-policy jain-fair-thr-resize (or "
                 "jain-fair-thr-resize-count-penalty, "
                 "jain-fair-thr-resize-count-penalty-square, jain-fair-oom-resize, jain-fair-oom-resize-count-penalty, "
-                "alpha-fair-thr-resize, jain-fair-hold)"
+                "alpha-fair-thr-resize, min-gpus, prefer-8-gpus, jain-fair-hold)"
             )
         if args.admission_policy in _fair_gpu_policies and not args.admission_recommender_url:
             # without the service the policy cannot check OOM, so it would size jobs by fairness alone
@@ -1045,6 +1060,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             admission_trigger_hol_blocked_jobs=args.admission_trigger_hol_blocked_jobs,
             admission_policy_action_on=args.admission_policy_action_on,
             admission_alpha_ceiling_set_by=args.admission_alpha_ceiling_set_by,
+            admission_prefer_8_gpus_allow_shrink=args.admission_prefer_8_gpus_allow_shrink,
             admission_default_gpu_model=args.admission_default_gpu_model,
             enable_queue_snapshots=args.enable_queue_snapshots,
             record_jain_trace=args.write_jain_index,

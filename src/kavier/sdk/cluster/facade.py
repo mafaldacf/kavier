@@ -193,7 +193,8 @@ class JobRecord:
     queue_job_gpus: list[tuple[str, int, float, int]] = field(default_factory=list)
     # resized jobs: throughput (samples/s) of the new GPU count, when the service gave it
     new_throughput: float | None = None
-    min_gpus: int | None = None  # jobs an oom-resize policy sized: fewest GPUs to avoid OOM (None: unknown)
+    # Fewest GPUs to avoid OOM (None: unknown), for the jobs sized by an oom-resize policy, min-gpus or prefer-8-gpus
+    min_gpus: int | None = None
     min_gpus_unknown: bool = False  # True when the service did not know the job's minimum GPUs (any resizing policy)
     recommender_asked: bool = False  # True when the service was asked to size the job (any resizing policy)
     # jobs alpha-fair-thr-resize sized: the /policies/alpha-fair answer
@@ -509,6 +510,7 @@ def schedule(
     admission_compute_weights_for_original_sizes: bool = False,
     admission_policy_action_on: str = "trigger",
     admission_alpha_ceiling_set_by: str = "pending_and_running_jobs_all",
+    admission_prefer_8_gpus_allow_shrink: bool = True,
     admission_max_shrink_factor: int | None = None,
     admission_default_gpu_model: str | None = None,
     enable_queue_snapshots: bool = False,
@@ -577,6 +579,9 @@ def schedule(
     (``admission_recommender_client``) ignores the throughputs: the job gets the fairest size at or above
     the fewest GPUs it needs to avoid OOM. ``admission="jain-fair-oom-resize-count-penalty"`` is the same with the
     weights of jain-fair-thr-resize-count-penalty.
+    ``admission="min-gpus"`` gives each job the fewest GPUs that avoid OOM, and ``admission="prefer-8-gpus"`` gives it 8
+    GPUs, or the closest size it can run with. Both act on every arriving job and ignore the size limits below. With
+    ``admission_prefer_8_gpus_allow_shrink=False``, prefer-8-gpus keeps the request of a job that asks for more than 8.
     ``admission_categories`` is an ordered ``{name: min_gpus}``
     mapping (the first is 1; a category ends before the next one's minimum, the last is unbounded); the default is
     ``XS: 1, S: 3, M: 9, L: 17, XL: 33``. The policy is dormant until the ``admission_percentile`` (default 90) queue
@@ -730,6 +735,8 @@ def schedule(
         "jain-fair-oom-resize-count-penalty",
     )
     _alpha_admissions = (Admission.ALPHA_FAIR_THR_RESIZE, "alpha-fair-thr-resize")
+    _min_gpus_admissions = (Admission.MIN_GPUS, "min-gpus")
+    _prefer_8_gpus_admissions = (Admission.PREFER_8_GPUS, "prefer-8-gpus")
     _hold_admissions = (
         Admission.JAIN_FAIR_HOLD,
         Admission.POLICY_JOB_HALT,
@@ -745,6 +752,8 @@ def schedule(
         *_oom_floor_admissions,
         *_count_penalty_oom_floor_admissions,
         *_alpha_admissions,
+        *_min_gpus_admissions,
+        *_prefer_8_gpus_admissions,
         *_hold_admissions,
     )
     if admission_recommender_client is not None and admission not in _all_sizing_admissions:
@@ -753,7 +762,7 @@ def schedule(
             f"(or 'jain-fair-thr-resize-count-penalty', "
             f"'jain-fair-thr-resize-count-penalty-square', 'jain-fair-oom-resize', "
             f"'jain-fair-oom-resize-count-penalty', "
-            f"'alpha-fair-thr-resize', 'jain-fair-hold'), got {admission!r}"
+            f"'alpha-fair-thr-resize', 'min-gpus', 'prefer-8-gpus', 'jain-fair-hold'), got {admission!r}"
         )
     if admission_recommender_client is None and admission in _all_sizing_admissions:
         # without the recommender the policy cannot check OOM, so it would size jobs by fairness alone
@@ -775,6 +784,10 @@ def schedule(
             fair_gpu_class = _admission.JainFairOOMResizeCountPenalty
         elif admission in _alpha_admissions:
             fair_gpu_class = _admission.AlphaFairThrResize
+        elif admission in _min_gpus_admissions:
+            fair_gpu_class = _admission.MinGpusPolicy
+        elif admission in _prefer_8_gpus_admissions:
+            fair_gpu_class = _admission.Prefer8GpusPolicy
         elif admission in _hold_admissions:
             fair_gpu_class = _admission.JainFairHold
         else:
@@ -799,7 +812,9 @@ def schedule(
             percentile=admission_percentile,
             trigger_overtaken=trigger_overtaken,
             trigger_hol_blocked_jobs=trigger_hol_blocked_jobs,
-            allow_shrink=admission_allow_shrink,
+            allow_shrink=admission_prefer_8_gpus_allow_shrink
+            if fair_gpu_class is _admission.Prefer8GpusPolicy
+            else admission_allow_shrink,
             max_shrink_factor=admission_max_shrink_factor,
             compute_weights_for_original_sizes=admission_compute_weights_for_original_sizes,
             continuous=admission_policy_action_on == "continuous",
@@ -1034,11 +1049,7 @@ def schedule(
                 new_throughput=admission_policy.new_throughput.get(job["index"])
                 if isinstance(admission_policy, _admission.ResizingPolicy)
                 else None,
-                min_gpus=(
-                    admission_policy.min_gpus.get(job["index"])
-                    if isinstance(admission_policy, _admission.JainFairOOMResize)
-                    else None
-                ),
+                min_gpus=getattr(admission_policy, "min_gpus", {}).get(job["index"]),
                 min_gpus_unknown=isinstance(admission_policy, _admission.ResizingPolicy)
                 and job["index"] in admission_policy.unknown_min_gpus,
                 recommender_asked=isinstance(admission_policy, _admission.ResizingPolicy)

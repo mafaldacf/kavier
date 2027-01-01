@@ -557,6 +557,8 @@ _NEED_THE_SERVICE = [
     "jain-fair-oom-resize",
     "jain-fair-oom-resize-count-penalty",
     "alpha-fair-thr-resize",
+    "min-gpus",
+    "prefer-8-gpus",
     "jain-fair-hold",
     "job-halt",
 ]
@@ -1849,6 +1851,8 @@ def test_zero_gpu_jobs_with_training_metadata_skip_the_service(admission: str, p
         "jain-fair-thr-resize-count-penalty-square",
         "jain-fair-oom-resize",
         "jain-fair-oom-resize-count-penalty",
+        "min-gpus",
+        "prefer-8-gpus",
         "jain-fair-hold",
     ],
 )

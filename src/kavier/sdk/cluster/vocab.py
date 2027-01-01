@@ -60,6 +60,9 @@ class Admission(StrEnum):
     of the recommendation service (``POST /policies/alpha-fair``): it grows one candidate size at a time while it gains
     as much log throughput per GPU as a queued job would, and takes the largest candidate within the free GPUs, up to
     the service's growth limit, when no other arrival is expected. It needs the service.
+    ``"min-gpus"`` gives each arriving job the fewest GPUs that avoid OOM (``POST /predictions/min-gpus``), and
+    ``"prefer-8-gpus"`` gives it 8 GPUs, or the closest size it can run with. Both ignore the queue and the trigger, and
+    need the service.
     """
 
     NONE = "none"
@@ -70,6 +73,8 @@ class Admission(StrEnum):
     JAIN_FAIR_OOM_RESIZE_COUNT_PENALTY = "jain-fair-oom-resize-count-penalty"
     JAIN_FAIR_HOLD = "jain-fair-hold"
     ALPHA_FAIR_THR_RESIZE = "alpha-fair-thr-resize"
+    MIN_GPUS = "min-gpus"
+    PREFER_8_GPUS = "prefer-8-gpus"
     POLICY_JOB_HALT = "job-halt"
     POLICY_HALT = "job-halt"
 

@@ -105,9 +105,11 @@ By default, jobs run exactly as submitted. Add `--admission-policy <name>` to re
 | `jain-fair-oom-resize` | Like `jain-fair-thr-resize`, but the recommendation service ignores the throughput. It picks the fairest GPU count that avoids OOM, whatever `--admission-selection-rule` says |
 | `jain-fair-oom-resize-count-penalty` | Like `jain-fair-oom-resize`, but with the weights of `jain-fair-thr-resize-count-penalty` |
 | `alpha-fair-thr-resize` | Gets the α-fair size from the recommendation service. It grows one candidate size at a time while it gains as much per GPU as the queued jobs would. It takes the largest candidate within the free GPUs, up to the service's growth limit, when no other job is likely to arrive soon. Has the same trigger as `jain-fair-thr-resize` |
+| `min-gpus` | Gets the fewest GPUs that avoid OOM. Acts on every new job |
+| `prefer-8-gpus` | Gets 8 GPUs, or the closest size it can run with. The size must avoid OOM, split the batch size, and fit the VC quota. It does not look at the free GPUs, so the job may wait. With `--no-admission-prefer-8-gpus-allow-shrink`, a job that asks for more than 8 GPUs keeps its request. Acts on every new job |
 | `jain-fair-hold` | Waits outside the queue if `jain-fair-thr-resize` would resize it. Never resized |
 
-Jobs are grouped into categories by GPU count. A policy acts only while one category waits too long (`--admission-base-threshold-s`). With `--admission-policy-action-on continuous`, it acts on every new job instead (not with `jain-fair-hold`). To change the categories, pass a file with `--config run.yaml`:
+Jobs are grouped into categories by GPU count. A policy acts only while one category waits too long (`--admission-base-threshold-s`). With `--admission-policy-action-on continuous`, it acts on every new job instead (not with `jain-fair-hold`). `min-gpus` and `prefer-8-gpus` always do. To change the categories, pass a file with `--config run.yaml`:
 
 ```yaml
 admission_policy: jain-fair-thr-resize
